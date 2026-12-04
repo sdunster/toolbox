@@ -953,26 +953,83 @@ pub struct ListBillableItemsPage {
     pub limit: i32,
 }
 
+/// The line of the ATO's *Business and professional items* schedule (the
+/// sole trader's business schedule on an individual return) an expense's
+/// deduction is reported under. Only the expense labels a small
+/// business actually uses are here — no wages, super, foreign-resident
+/// withholding or payments to associated persons. Every
+/// [`ExpenseCategory`] belongs to exactly one ([`ExpenseCategory::tax_label`]),
+/// which is what lets the tax-year workbook total expenses the way the
+/// schedule asks for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TaxLabel {
+    CostOfSales,
+    Contractors,
+    LeaseExpenses,
+    RentExpenses,
+    InterestExpenses,
+    MotorVehicle,
+    RepairsMaintenance,
+    AllOther,
+}
+
+impl TaxLabel {
+    /// In the schedule's own order.
+    pub const ALL: [Self; 8] = [
+        Self::CostOfSales,
+        Self::Contractors,
+        Self::LeaseExpenses,
+        Self::RentExpenses,
+        Self::InterestExpenses,
+        Self::MotorVehicle,
+        Self::RepairsMaintenance,
+        Self::AllOther,
+    ];
+
+    /// The schedule's wording — the same labels as the web app's
+    /// `lib/expenses.ts`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CostOfSales => "Cost of sales",
+            Self::Contractors => "Contractor, sub-contractor and commission expenses",
+            Self::LeaseExpenses => "Lease expenses",
+            Self::RentExpenses => "Rent expenses",
+            Self::InterestExpenses => "Interest expenses",
+            Self::MotorVehicle => "Motor vehicle expenses",
+            Self::RepairsMaintenance => "Repairs and maintenance",
+            Self::AllOther => "All other expenses",
+        }
+    }
+}
+
 /// `expense.category`: one of a fixed list, built into the code rather than
 /// configured per instance so totals stay comparable — see CLAUDE.md's
-/// "Expenses" house rule. Stored as [`Self::as_str`]. [`Self::VehicleKm`]
-/// is the one category with a different shape: a cents-per-km trip
-/// ([`ExpenseDetail::VehicleKm`]) rather than a purchase.
+/// "Expenses" house rule. Stored as [`Self::as_str`]. Organised around the
+/// ATO's business schedule: each category reports under exactly one
+/// [`TaxLabel`], and the labels that are a single kind of spending are a
+/// single category; only "All other expenses" is broken down further,
+/// because that's where an accountant still wants to see what's what.
+/// [`Self::VehicleKm`] is the one category with a different shape: a
+/// cents-per-km trip ([`ExpenseDetail::VehicleKm`]) rather than a purchase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExpenseCategory {
     Materials,
     Subcontractors,
-    ToolsEquipment,
+    Lease,
+    Rent,
+    Interest,
     VehicleFuel,
     VehicleKm,
+    RepairsMaintenance,
+    ToolsEquipment,
     Travel,
     MealsEntertainment,
     SoftwareSubscriptions,
     PhoneInternet,
+    Utilities,
     OfficeSupplies,
     ProfessionalFees,
     Insurance,
-    RentUtilities,
     AdvertisingMarketing,
     BankFees,
     Training,
@@ -982,20 +1039,25 @@ pub enum ExpenseCategory {
 }
 
 impl ExpenseCategory {
-    pub const ALL: [Self; 19] = [
+    /// In picker order: grouped by [`TaxLabel`], in the schedule's order.
+    pub const ALL: [Self; 23] = [
         Self::Materials,
         Self::Subcontractors,
-        Self::ToolsEquipment,
+        Self::Lease,
+        Self::Rent,
+        Self::Interest,
         Self::VehicleFuel,
         Self::VehicleKm,
+        Self::RepairsMaintenance,
+        Self::ToolsEquipment,
         Self::Travel,
         Self::MealsEntertainment,
         Self::SoftwareSubscriptions,
         Self::PhoneInternet,
+        Self::Utilities,
         Self::OfficeSupplies,
         Self::ProfessionalFees,
         Self::Insurance,
-        Self::RentUtilities,
         Self::AdvertisingMarketing,
         Self::BankFees,
         Self::Training,
@@ -1008,17 +1070,21 @@ impl ExpenseCategory {
         match self {
             Self::Materials => "materials",
             Self::Subcontractors => "subcontractors",
-            Self::ToolsEquipment => "tools_equipment",
+            Self::Lease => "lease",
+            Self::Rent => "rent",
+            Self::Interest => "interest",
             Self::VehicleFuel => "vehicle_fuel",
             Self::VehicleKm => "vehicle_km",
+            Self::RepairsMaintenance => "repairs_maintenance",
+            Self::ToolsEquipment => "tools_equipment",
             Self::Travel => "travel",
             Self::MealsEntertainment => "meals_entertainment",
             Self::SoftwareSubscriptions => "software_subscriptions",
             Self::PhoneInternet => "phone_internet",
+            Self::Utilities => "utilities",
             Self::OfficeSupplies => "office_supplies",
             Self::ProfessionalFees => "professional_fees",
             Self::Insurance => "insurance",
-            Self::RentUtilities => "rent_utilities",
             Self::AdvertisingMarketing => "advertising_marketing",
             Self::BankFees => "bank_fees",
             Self::Training => "training",
@@ -1028,27 +1094,65 @@ impl ExpenseCategory {
         }
     }
 
+    /// The stored string back to a category. `rent_utilities` was split
+    /// into [`Self::Rent`] and [`Self::Utilities`]; a row written before
+    /// that reads as utilities (the wider of the two), so it still loads.
     pub fn parse(s: &str) -> Option<Self> {
+        if s == "rent_utilities" {
+            return Some(Self::Utilities);
+        }
         Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
+    /// Where the ATO's business schedule reports it.
+    pub fn tax_label(self) -> TaxLabel {
+        match self {
+            Self::Materials => TaxLabel::CostOfSales,
+            Self::Subcontractors => TaxLabel::Contractors,
+            Self::Lease => TaxLabel::LeaseExpenses,
+            Self::Rent => TaxLabel::RentExpenses,
+            Self::Interest => TaxLabel::InterestExpenses,
+            Self::VehicleFuel | Self::VehicleKm => TaxLabel::MotorVehicle,
+            Self::RepairsMaintenance => TaxLabel::RepairsMaintenance,
+            Self::ToolsEquipment
+            | Self::Travel
+            | Self::MealsEntertainment
+            | Self::SoftwareSubscriptions
+            | Self::PhoneInternet
+            | Self::Utilities
+            | Self::OfficeSupplies
+            | Self::ProfessionalFees
+            | Self::Insurance
+            | Self::AdvertisingMarketing
+            | Self::BankFees
+            | Self::Training
+            | Self::LicencesMemberships
+            | Self::PostageFreight
+            | Self::Other => TaxLabel::AllOther,
+        }
     }
 
     /// What the CSV export and a re-billed line call it — the same labels
     /// as the web app's `lib/expenses.ts`.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Materials => "Materials & supplies",
-            Self::Subcontractors => "Subcontractors",
-            Self::ToolsEquipment => "Tools & equipment",
-            Self::VehicleFuel => "Vehicle & fuel",
+            Self::Materials => "Stock & materials for sale",
+            Self::Subcontractors => "Contractors & subcontractors",
+            Self::Lease => "Equipment & vehicle leases",
+            Self::Rent => "Rent",
+            Self::Interest => "Interest",
+            Self::VehicleFuel => "Vehicle running costs",
             Self::VehicleKm => "Vehicle trip (cents per km)",
+            Self::RepairsMaintenance => "Repairs & maintenance",
+            Self::ToolsEquipment => "Small tools & equipment",
             Self::Travel => "Travel",
             Self::MealsEntertainment => "Meals & entertainment",
             Self::SoftwareSubscriptions => "Software & subscriptions",
             Self::PhoneInternet => "Phone & internet",
+            Self::Utilities => "Utilities",
             Self::OfficeSupplies => "Office supplies",
             Self::ProfessionalFees => "Professional fees",
             Self::Insurance => "Insurance",
-            Self::RentUtilities => "Rent & utilities",
             Self::AdvertisingMarketing => "Advertising & marketing",
             Self::BankFees => "Bank & merchant fees",
             Self::Training => "Training & education",
@@ -1201,10 +1305,13 @@ impl Expense {
         )
     }
 
-    /// The GST the business can claim back: none when it isn't claimable,
-    /// else the business share of [`Self::gst_cents`], rounded half-up.
-    pub fn claimable_gst_cents(&self) -> i64 {
+    /// The GST the business can claim back: none when the instance isn't
+    /// registered for GST (`gst_registered`, [`Instance::gst_registered`])
+    /// or the GST is marked not claimable, else the business share of
+    /// [`Self::gst_cents`], rounded half-up.
+    pub fn claimable_gst_cents(&self, gst_registered: bool) -> i64 {
         match &self.fields.detail {
+            _ if !gst_registered => 0,
             ExpenseDetail::Purchase {
                 gst_not_claimable: true,
                 ..
@@ -1215,6 +1322,15 @@ impl Expense {
                 100,
             ),
         }
+    }
+
+    /// The income-tax deduction: the business share of what was paid,
+    /// less the GST claimed back on the BAS (claiming it twice would be
+    /// double-dipping). For a business that isn't registered for GST that's
+    /// the business share of the GST-inclusive amount; for a vehicle trip,
+    /// distance × rate.
+    pub fn deductible_cents(&self, gst_registered: bool) -> i64 {
+        self.business_total_cents() - self.claimable_gst_cents(gst_registered)
     }
 
     /// Whether this is a cents-per-km vehicle trip rather than a purchase.
@@ -3919,5 +4035,79 @@ mod tests {
             m.instance_assignee, None,
             "a deleted ticket must never carry an instance_assignee marker, even if it has an assignee_user_id"
         );
+    }
+
+    fn expense(detail: ExpenseDetail) -> Expense {
+        Expense {
+            id: "e".into(),
+            instance_id: "i".into(),
+            fields: ExpenseFields {
+                project_id: None,
+                date: "2026-07-01".into(),
+                category: ExpenseCategory::PhoneInternet,
+                description: None,
+                detail,
+                brand_id: None,
+            },
+            billable_item_id: None,
+            receipts: vec![],
+            created_by_user_id: "u".into(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn expense_categories_round_trip_and_group_by_tax_label() {
+        for c in ExpenseCategory::ALL {
+            assert_eq!(ExpenseCategory::parse(c.as_str()), Some(c));
+        }
+        // The pre-split category still loads.
+        assert_eq!(
+            ExpenseCategory::parse("rent_utilities"),
+            Some(ExpenseCategory::Utilities)
+        );
+        assert_eq!(ExpenseCategory::parse("nope"), None);
+        // `ALL` is in picker order: grouped by label, in the schedule's
+        // order, and every label is reachable.
+        let labels: Vec<TaxLabel> = ExpenseCategory::ALL.iter().map(|c| c.tax_label()).collect();
+        assert!(labels.windows(2).all(|w| w[0] <= w[1]), "{labels:?}");
+        for l in TaxLabel::ALL {
+            assert!(labels.contains(&l), "{l:?} has no category");
+        }
+    }
+
+    #[test]
+    fn deductible_is_the_business_share_less_gst_claimed_back() {
+        let half_phone = expense(ExpenseDetail::Purchase {
+            supplier: "Telco".into(),
+            total_cents: 11_000,
+            gst_cents: Some(1_000),
+            business_use_percent: Some(50),
+            gst_not_claimable: false,
+        });
+        // Registered: half the GST comes back on the BAS, so it isn't also
+        // deducted.
+        assert_eq!(half_phone.claimable_gst_cents(true), 500);
+        assert_eq!(half_phone.deductible_cents(true), 5_000);
+        // Not registered: nothing comes back; the GST is part of the cost.
+        assert_eq!(half_phone.claimable_gst_cents(false), 0);
+        assert_eq!(half_phone.deductible_cents(false), 5_500);
+
+        let lunch = expense(ExpenseDetail::Purchase {
+            supplier: "Cafe".into(),
+            total_cents: 2_200,
+            gst_cents: Some(200),
+            business_use_percent: None,
+            gst_not_claimable: true,
+        });
+        assert_eq!(lunch.deductible_cents(true), 2_200);
+
+        let trip = expense(ExpenseDetail::VehicleKm {
+            distance_tenths_km: 1_000,
+            rate_cents_per_km: 88,
+        });
+        assert_eq!(trip.deductible_cents(true), 8_800);
+        assert_eq!(trip.deductible_cents(false), 8_800);
     }
 }

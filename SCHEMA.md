@@ -973,7 +973,9 @@ created_by_user_id = :me`) — bounded by one person's trips in one year.
 
 - `date` (S) — canonical `YYYY-MM-DD` (`finance::validate_item_date`); a reserved word, aliased `#d`.
 - `category` (S) — one of a fixed list (`db::ExpenseCategory::as_str`, e.g. `materials`,
-  `vehicle_km`). `vehicle_km` decides the row's shape: a trip carries `distance_tenths_km` and
+  `vehicle_km`), each reporting under one line of the ATO business schedule (`tax_label`, derived,
+  not stored). `rent_utilities`, from before it was split into `rent` and `utilities`, still reads
+  as `utilities`. `vehicle_km` decides the row's shape: a trip carries `distance_tenths_km` and
   `rate_cents_per_km` and never `supplier`/`total_cents`/`gst_cents`/`business_use_percent`/
   `gst_not_claimable`; every other category is the
   reverse. `updateExpense` can change category, and `REMOVE`s whichever set no longer applies.

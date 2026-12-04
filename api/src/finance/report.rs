@@ -76,6 +76,8 @@ pub fn apportion(amount: i64, part: i64, whole: i64) -> i64 {
 /// The GST summary for `from..=to` (`YYYY-MM-DD`). `invoices` must be
 /// finalized; `expenses` are counted by their own date on either basis
 /// (Toolbox records when an expense happened, not when it was paid).
+/// `gst_registered` is the instance's [`db::Instance::gst_registered`]: a
+/// business that isn't registered claims no GST on purchases (1B is zero).
 ///
 /// - **Accrual:** each invoice issued in the period adds its total and GST;
 ///   each credit note issued in the period subtracts its own.
@@ -91,6 +93,7 @@ pub fn gst_summary(
     invoices: &[db::Invoice],
     credit_notes: &[db::CreditNote],
     expenses: &[db::Expense],
+    gst_registered: bool,
 ) -> GstSummary {
     let mut out = GstSummary::default();
     match basis {
@@ -139,7 +142,7 @@ pub fn gst_summary(
         .filter(|e| !e.is_vehicle_trip() && in_range(&e.fields.date, from, to))
     {
         out.purchases_cents += e.business_total_cents();
-        out.gst_on_purchases_cents += e.claimable_gst_cents();
+        out.gst_on_purchases_cents += e.claimable_gst_cents(gst_registered);
         out.expense_count += 1;
     }
     out
@@ -417,6 +420,7 @@ mod tests {
             &invoices,
             &notes,
             &expenses,
+            true,
         );
         assert_eq!(s.sales_cents, 9_900);
         assert_eq!(s.gst_on_sales_cents, 900);
@@ -433,7 +437,15 @@ mod tests {
     fn cash_apportions_gst_to_each_payment() {
         let mut inv = invoice("2026-06-20", "2026-07-04", 11_000, 1_000);
         inv.payments = vec![payment("2026-06-30", 5_500), payment("2026-07-02", 5_500)];
-        let s = gst_summary(Basis::Cash, "2026-07-01", "2026-09-30", &[inv], &[], &[]);
+        let s = gst_summary(
+            Basis::Cash,
+            "2026-07-01",
+            "2026-09-30",
+            &[inv],
+            &[],
+            &[],
+            true,
+        );
         assert_eq!(s.sales_cents, 5_500);
         assert_eq!(s.gst_on_sales_cents, 500);
         assert_eq!((s.invoice_count, s.payment_count), (1, 1));
@@ -445,7 +457,15 @@ mod tests {
         inv.credited_cents = 5_500;
         inv.credited_gst_cents = 500;
         inv.payments = vec![payment("2026-07-10", 5_500)];
-        let s = gst_summary(Basis::Cash, "2026-07-01", "2026-09-30", &[inv], &[], &[]);
+        let s = gst_summary(
+            Basis::Cash,
+            "2026-07-01",
+            "2026-09-30",
+            &[inv],
+            &[],
+            &[],
+            true,
+        );
         assert_eq!(s.sales_cents, 5_500);
         assert_eq!(s.gst_on_sales_cents, 500);
     }
@@ -531,10 +551,26 @@ mod tests {
             &[],
             &[],
             &[half, lunch, trip],
+            true,
         );
         assert_eq!(s.purchases_cents, 5_500 + 2_200);
         assert_eq!(s.gst_on_purchases_cents, 500);
         assert_eq!(s.expense_count, 2);
+    }
+
+    #[test]
+    fn an_unregistered_business_claims_no_gst_on_purchases() {
+        let s = gst_summary(
+            Basis::Accrual,
+            "2026-07-01",
+            "2026-09-30",
+            &[],
+            &[],
+            &[purchase("2026-07-10", 11_000, Some(1_000))],
+            false,
+        );
+        assert_eq!(s.purchases_cents, 11_000);
+        assert_eq!(s.gst_on_purchases_cents, 0);
     }
 
     #[test]

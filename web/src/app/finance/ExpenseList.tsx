@@ -54,6 +54,7 @@ export function ExpenseList({
   brandId = null,
   showProject,
   currency,
+  gstRegistered,
   projects,
   brands,
   emptyMessage,
@@ -65,6 +66,8 @@ export function ExpenseList({
   brandId?: string | null;
   showProject: boolean;
   currency: string;
+  /** The instance's — see `ExpenseForm`. */
+  gstRegistered: boolean;
   projects?: ReadonlyArray<ExpenseProjectOption>;
   brands?: ReadonlyArray<BrandOption>;
   emptyMessage: string;
@@ -121,6 +124,7 @@ export function ExpenseList({
                 expense={edge.node}
                 showProject={showProject}
                 currency={currency}
+                gstRegistered={gstRegistered}
                 projects={projects}
                 brands={brands}
                 connectionId={connection.__id}

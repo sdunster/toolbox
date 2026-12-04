@@ -516,15 +516,28 @@ local setup, and `SCHEMA.md` for the data model.
     or one over 20 MB. The list is written conditioned on the value read (`CONFLICT` otherwise).
     Files are kept forever, like invoice PDFs: they back a tax claim.
   - **Categories are a fixed list in code** (`db::ExpenseCategory`/`ExpenseCategoryType`, labels in
-    `web/src/lib/expenses.ts`), not per-instance configuration, so totals stay comparable. Adding
-    one is adding an enum value in all three places.
+    `web/src/lib/expenses.ts`, the MCP tools' `EXPENSE_CATEGORIES`), not per-instance
+    configuration, so totals stay comparable. **They're organised around the ATO's Business and
+    professional items schedule** (the sole trader's business schedule): every category reports
+    under exactly one `db::TaxLabel` (`ExpenseCategory::tax_label`, `Expense.taxLabel`), a
+    schedule line that is one kind of spending (cost of sales, rent, interest…) is one category,
+    and only "All other expenses" is broken down further. The schedule line is derived, never
+    stored. Adding a category is an enum value in all four places *and* its tax label in both
+    mirrors; renaming or removing one needs `ExpenseCategory::parse` to keep reading the old
+    string (as it does for the pre-split `rent_utilities`).
   - **A purchase stores its GST-inclusive `total_cents` plus an optional `gst_cents`** (the GST
     in it; absent = GST-free). The web form pre-fills total ÷ 11 until the user overrides it; the
     API only checks `0 ≤ gst ≤ total`. A purchase may also be part private
     (`business_use_percent`, 1–99, absent = 100) or carry GST that can't be claimed
     (`gst_not_claimable`, e.g. entertainment — the web ticks it by default for meals). The GST
     report's G11 counts the business share of purchases only (km trips aren't purchases), and
-    1B only the business share of claimable GST (`Expense::claimable_gst_cents`).
+    1B only the business share of claimable GST (`Expense::claimable_gst_cents`) — **none at
+    all when the instance isn't `gst_registered`**.
+  - **The deductible amount is the business share less the GST claimed back**
+    (`Expense::deductible_cents`, `Expense.deductibleCents`, the CSV's "Deductible"): for a
+    GST-registered business that's ex-GST, otherwise the GST is part of the cost. Registration is
+    the instance's *current* flag applied to every date — a purchase from before registration is
+    marked `gst_not_claimable`.
   - **`VEHICLE_KM` is a cents-per-km trip, not a purchase**: `distanceKm` (≤ 1 dp, ≤ 5,000) plus a
     required business-purpose `description`; supplier/amount/GST are refused. The rate is **never
     taken from the caller** — `finance::vehicle::ATO_RATES` maps a financial year (1 July start)

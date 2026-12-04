@@ -7,11 +7,13 @@ import { blankExpense } from "./expenseFormDefaults";
 function renderForm(
   onSubmit = vi.fn(),
   initial = blankExpense("2026-07-15", null),
+  gstRegistered = true,
 ) {
   render(
     <ExpenseForm
       idPrefix="t"
       currency="AUD"
+      gstRegistered={gstRegistered}
       initial={initial}
       projects={[{ id: "p1", name: "Fictional Job" }]}
       submitLabel="Add expense"
@@ -121,9 +123,9 @@ describe("ExpenseForm", () => {
     await user.type(screen.getByLabelText("Supplier"), "Fictional Telco");
     await user.type(screen.getByLabelText("Amount incl. GST (AUD)"), "110");
     await user.type(screen.getByLabelText("Business use (%)"), "60");
-    expect(
-      screen.getByText(/claims 6\.00 AUD of GST \(60% business use\)/),
-    ).toBeInTheDocument();
+    expect(screen.getByTestId("t-deductible")).toHaveTextContent(
+      "Deductible: 60.00 AUD (60% business use). The GST report claims 6.00 AUD of GST.",
+    );
     await user.click(screen.getByRole("button", { name: "Add expense" }));
     expect(onSubmit).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -140,6 +142,35 @@ describe("ExpenseForm", () => {
     await user.click(screen.getByRole("button", { name: "Add expense" }));
     expect(onSubmit).toHaveBeenLastCalledWith(
       expect.objectContaining({ gstNotClaimable: true }),
+    );
+  });
+
+  it("deducts the GST too when the business isn't registered for GST", async () => {
+    const user = UserEvent.setup();
+    renderForm(vi.fn(), blankExpense("2026-07-15", null), false);
+    await user.type(screen.getByLabelText("Supplier"), "Fictional Telco");
+    await user.type(screen.getByLabelText("Amount incl. GST (AUD)"), "110");
+    await user.type(screen.getByLabelText("Business use (%)"), "60");
+    expect(screen.getByTestId("t-deductible")).toHaveTextContent(
+      "Deductible: 66.00 AUD (60% business use). Not registered for GST, so the GST is part of the cost.",
+    );
+    expect(
+      screen.queryByLabelText("GST can't be claimed"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("groups categories by tax-return line and names the line", async () => {
+    const user = UserEvent.setup();
+    renderForm();
+    expect(
+      screen.getByRole("group", { name: "Cost of sales" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("t-tax-label")).toHaveTextContent(
+      "Tax return: Cost of sales",
+    );
+    await user.selectOptions(screen.getByLabelText("Category"), "BANK_FEES");
+    expect(screen.getByTestId("t-tax-label")).toHaveTextContent(
+      "Tax return: All other expenses",
     );
   });
 
@@ -164,6 +195,7 @@ describe("ExpenseForm", () => {
       <ExpenseForm
         idPrefix="t"
         currency="AUD"
+        gstRegistered
         initial={blankExpense("2026-07-15", null)}
         projects={[
           { id: "p1", name: "Fictional Job", brand: { brandId: "b1" } },

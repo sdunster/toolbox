@@ -64,7 +64,7 @@ const ITEM_FIELDS: &str = "id kind date description quantity unit unitPriceCents
      gstFree status project { id name }";
 
 const EXPENSE_FIELDS: &str = "id date category description supplier amountCents gstCents \
-     businessUsePercent gstNotClaimable claimableGstCents distanceKm rateCentsPerKm \
+     businessUsePercent gstNotClaimable claimableGstCents taxLabel deductibleCents distanceKm rateCentsPerKm \
      project { id name } brand { brandId name } rebilledItem { id status } \
      receipts { id filename contentType size uploadedAt }";
 
@@ -73,20 +73,24 @@ const CREDIT_NOTE_FIELDS: &str = "id displayNumber issueDate reason title subtot
      lines { description amountCents discount gstFree }";
 
 /// `ExpenseCategoryType`'s values, for the tools' input schemas.
-const EXPENSE_CATEGORIES: [&str; 19] = [
+const EXPENSE_CATEGORIES: [&str; 23] = [
     "MATERIALS",
     "SUBCONTRACTORS",
-    "TOOLS_EQUIPMENT",
+    "LEASE",
+    "RENT",
+    "INTEREST",
     "VEHICLE_FUEL",
     "VEHICLE_KM",
+    "REPAIRS_MAINTENANCE",
+    "TOOLS_EQUIPMENT",
     "TRAVEL",
     "MEALS_ENTERTAINMENT",
     "SOFTWARE_SUBSCRIPTIONS",
     "PHONE_INTERNET",
+    "UTILITIES",
     "OFFICE_SUPPLIES",
     "PROFESSIONAL_FEES",
     "INSURANCE",
-    "RENT_UTILITIES",
     "ADVERTISING_MARKETING",
     "BANK_FEES",
     "TRAINING",
@@ -105,7 +109,11 @@ const EXPENSE_WRITE_DESCRIPTION: &str = "Record an expense in a FINANCE instance
      VEHICLE_KM trip needs `distanceKm` and a `description` of its business \
      purpose, and must not have supplier/amount/GST/business use — its amount is distance x the ATO \
      cents-per-km rate for the trip date's financial year, looked up for you. A car claimed \
-     by cents per km can't also claim its fuel (VEHICLE_FUEL). Expenses are never \
+     by cents per km can't also claim its fuel (VEHICLE_FUEL). Each category reports under one \
+     line of the ATO business schedule (`taxLabel`): MATERIALS is cost of sales (stock and \
+     materials that go into what's sold), SUBCONTRACTORS contractors, LEASE/RENT/INTEREST/\
+     REPAIRS_MAINTENANCE their own lines, VEHICLE_FUEL/VEHICLE_KM motor vehicle, and the \
+     rest all other expenses. Expenses are never \
      invoiced; one on a project can be passed on to the client with `rebill_expense`. \
      Sends no email.";
 

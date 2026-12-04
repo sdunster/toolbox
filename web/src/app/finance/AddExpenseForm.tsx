@@ -22,6 +22,7 @@ import type { ExpenseProjectOption } from "./ExpenseForm";
 export function AddExpenseForm({
   instanceId,
   currency,
+  gstRegistered,
   projectId = null,
   brandId,
   projects,
@@ -30,6 +31,7 @@ export function AddExpenseForm({
 }: {
   instanceId: string;
   currency: string;
+  gstRegistered: boolean;
   projectId?: string | null;
   brandId?: string;
   projects?: ReadonlyArray<ExpenseProjectOption>;
@@ -59,6 +61,7 @@ export function AddExpenseForm({
         key={formKey}
         idPrefix="new-expense"
         currency={currency}
+        gstRegistered={gstRegistered}
         initial={last}
         projects={projects}
         brands={brands}

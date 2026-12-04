@@ -5,35 +5,47 @@ import TextInput from "../../components/ui/TextInput";
 import { inputBase } from "../../components/ui/inputStyles";
 import { centsToInput, formatCents, parsePriceToCents } from "../../lib/money";
 import {
-  EXPENSE_CATEGORIES,
+  CATEGORY_GROUPS,
   VEHICLE_KM,
   type ExpenseCategory,
   claimableGstCents,
+  deductibleCents,
   defaultGstCents,
   formatFinancialYear,
   gstUsuallyNotClaimable,
   financialYearOf,
   parseDistanceToTenths,
   rateForDate,
+  taxLabelOf,
   tripAmountCents,
 } from "../../lib/expenses";
 import { type BrandOption, DEFAULT_BRAND_ID } from "../../lib/brands";
 import { BrandSelect } from "./BrandSelect";
 
-/** What the GST report will claim back, as a sentence for the form. */
-function claimablePreview(
+/** What the expense deducts — and, for a GST-registered business, what
+ * the GST report claims back — as a sentence for the form. */
+function deductiblePreview(
+  amountCents: number | null,
   gstCents: number | null,
   businessUse: string,
   notClaimable: boolean,
+  gstRegistered: boolean,
   currency: string,
 ): string {
-  if (gstCents === null) return "No GST to claim.";
+  if (amountCents === null) return "";
   const use = businessUse.trim() === "" ? 100 : Number(businessUse.trim());
   if (!Number.isInteger(use) || use < 1 || use > 100) return "";
-  const claimable = claimableGstCents(gstCents, use, notClaimable);
+  const gst = gstCents ?? 0;
+  const deducts = `Deductible: ${formatCents(deductibleCents(amountCents, gst, use, notClaimable, gstRegistered))} ${currency}${use < 100 ? ` (${use}% business use)` : ""}.`;
+  if (!gstRegistered) {
+    return gst > 0
+      ? `${deducts} Not registered for GST, so the GST is part of the cost.`
+      : deducts;
+  }
+  if (gstCents === null) return `${deducts} No GST to claim.`;
   return notClaimable
-    ? "None of the GST is claimed in the GST report."
-    : `The GST report claims ${formatCents(claimable)} ${currency} of GST${use < 100 ? ` (${use}% business use)` : ""}.`;
+    ? `${deducts} None of the GST is claimed in the GST report.`
+    : `${deducts} The GST report claims ${formatCents(claimableGstCents(gst, use, notClaimable, gstRegistered))} ${currency} of GST.`;
 }
 
 /** What `createExpense`/`updateExpense` take as `input` — the fields the
@@ -93,6 +105,10 @@ export interface ExpenseFormInitial {
  *   table; the server looks it up again from the date and is the one that
  *   counts.
  *
+ * `gstRegistered` is the instance's: an unregistered business claims no
+ * GST back, so its GST is part of what it deducts, and the "GST can't be
+ * claimed" choice is hidden.
+ *
  * `projects` is the instance's project list for the "Project" picker; omit
  * it on a project's own page, where `initial.projectId` is fixed. `brands`
  * feeds the "Brand" picker (hidden unless the instance has more than one);
@@ -101,6 +117,7 @@ export interface ExpenseFormInitial {
 export function ExpenseForm({
   idPrefix,
   currency,
+  gstRegistered,
   initial,
   projects,
   brands,
@@ -113,6 +130,7 @@ export function ExpenseForm({
 }: {
   idPrefix: string;
   currency: string;
+  gstRegistered: boolean;
   initial: ExpenseFormInitial;
   projects?: ReadonlyArray<ExpenseProjectOption>;
   brands?: ReadonlyArray<BrandOption>;
@@ -237,12 +255,22 @@ export function ExpenseForm({
             value={category}
             onChange={(e) => setCategory(e.target.value as ExpenseCategory)}
           >
-            {EXPENSE_CATEGORIES.map((c) => (
-              <option key={c.value} value={c.value}>
-                {c.label}
-              </option>
+            {CATEGORY_GROUPS.map((g) => (
+              <optgroup key={g.value} label={g.label}>
+                {g.categories.map((c) => (
+                  <option key={c.value} value={c.value}>
+                    {c.label}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
+          <p
+            className="mt-1 text-xs text-ink-muted"
+            data-testid={id("tax-label")}
+          >
+            Tax return: {taxLabelOf(category)}
+          </p>
         </FormField>
         {projects && (
           <FormField label="Project" htmlFor={id("project")}>
@@ -390,7 +418,7 @@ export function ExpenseForm({
                 placeholder="100"
               />
             </FormField>
-            {!gstFree && (
+            {gstRegistered && !gstFree && (
               <label className="col-span-2 flex items-center gap-2 text-sm text-ink sm:col-span-1 sm:pb-2">
                 <input
                   type="checkbox"
@@ -405,12 +433,14 @@ export function ExpenseForm({
           <p
             className="-mt-2 text-xs text-ink-muted"
             aria-live="polite"
-            data-testid={id("claimable")}
+            data-testid={id("deductible")}
           >
-            {claimablePreview(
+            {deductiblePreview(
+              amountCents,
               gstFree ? null : parsePriceToCents(gstValue),
               businessUse,
               gstNotClaimable,
+              gstRegistered,
               currency,
             )}
           </p>

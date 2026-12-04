@@ -636,10 +636,20 @@ type Expense {
 	"""
 	gstNotClaimable: Boolean!
 	"""
+	The business-schedule line it's reported under, from its category.
+	"""
+	taxLabel: TaxLabelType!
+	"""
 	The GST the GST report claims for it: the business share of
-	`gstCents`, or `0` when it isn't claimable.
+	`gstCents`, or `0` when it isn't claimable — including whenever the
+	instance isn't registered for GST.
 	"""
 	claimableGstCents: Int!
+	"""
+	The income-tax deduction: the business share of `amountCents`, less
+	`claimableGstCents`. For a trip, `amountCents`.
+	"""
+	deductibleCents: Int!
 	"""
 	A trip's distance, as its shortest decimal string (`"12.5"`) —
 	the form `ExpenseInput.distanceKm` accepts. `null` for a purchase.
@@ -669,23 +679,29 @@ type Expense {
 }
 
 """
-`expense.category` — the fixed list (CLAUDE.md's "Expenses" house rule).
-`VEHICLE_KM` is a cents-per-km trip; every other value is a purchase.
+`expense.category` — the fixed list (CLAUDE.md's "Expenses" house rule),
+in picker order: grouped by the business-schedule line each reports
+under (`Expense.taxLabel`). `VEHICLE_KM` is a cents-per-km trip; every
+other value is a purchase.
 """
 enum ExpenseCategoryType {
 	MATERIALS
 	SUBCONTRACTORS
-	TOOLS_EQUIPMENT
+	LEASE
+	RENT
+	INTEREST
 	VEHICLE_FUEL
 	VEHICLE_KM
+	REPAIRS_MAINTENANCE
+	TOOLS_EQUIPMENT
 	TRAVEL
 	MEALS_ENTERTAINMENT
 	SOFTWARE_SUBSCRIPTIONS
 	PHONE_INTERNET
+	UTILITIES
 	OFFICE_SUPPLIES
 	PROFESSIONAL_FEES
 	INSURANCE
-	RENT_UTILITIES
 	ADVERTISING_MARKETING
 	BANK_FEES
 	TRAINING
@@ -2731,6 +2747,22 @@ enum SuppressionReasonType {
 	The recipient marked our mail as spam.
 	"""
 	COMPLAINT
+}
+
+"""
+The line of the ATO's Business and professional items schedule an
+expense is reported under — see `db::TaxLabel`. Derived from the
+category, never stored.
+"""
+enum TaxLabelType {
+	COST_OF_SALES
+	CONTRACTORS
+	LEASE_EXPENSES
+	RENT_EXPENSES
+	INTEREST_EXPENSES
+	MOTOR_VEHICLE
+	REPAIRS_MAINTENANCE
+	ALL_OTHER
 }
 
 type Ticket {

@@ -25,6 +25,7 @@ const expenseRowFragment = graphql`
     businessUsePercent
     gstNotClaimable
     claimableGstCents
+    deductibleCents
     distanceKm
     rateCentsPerKm
     project {
@@ -94,6 +95,7 @@ export function ExpenseRow({
   expense,
   showProject,
   currency,
+  gstRegistered,
   projects,
   brands,
   connectionId,
@@ -102,6 +104,7 @@ export function ExpenseRow({
   expense: ExpenseRow_expense$key;
   showProject: boolean;
   currency: string;
+  gstRegistered: boolean;
   projects?: ReadonlyArray<ExpenseProjectOption>;
   brands?: ReadonlyArray<BrandOption>;
   connectionId: string;
@@ -140,6 +143,7 @@ export function ExpenseRow({
         <ExpenseForm
           idPrefix={`edit-${data.id}`}
           currency={currency}
+          gstRegistered={gstRegistered}
           projects={projects}
           brands={brands}
           initial={{
@@ -251,16 +255,15 @@ export function ExpenseRow({
               ? "GST-free"
               : `incl. ${formatCents(data.gstCents)} GST`}
         </p>
-        {!isTrip &&
-          (data.businessUsePercent < 100 ||
-            (data.gstCents != null &&
-              data.claimableGstCents !== data.gstCents)) && (
-            <p className="text-xs text-ink-muted">
-              {data.businessUsePercent < 100 &&
-                `${data.businessUsePercent}% business · `}
-              claims {formatCents(data.claimableGstCents)} GST
-            </p>
-          )}
+        {!isTrip && data.deductibleCents !== data.amountCents && (
+          <p className="text-xs text-ink-muted">
+            {data.businessUsePercent < 100 &&
+              `${data.businessUsePercent}% business · `}
+            deducts {formatCents(data.deductibleCents)}
+            {data.claimableGstCents > 0 &&
+              ` · claims ${formatCents(data.claimableGstCents)} GST`}
+          </p>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-1 lg:-my-1 lg:justify-end">

@@ -691,6 +691,21 @@ pub(crate) async fn load_brand<A: App + HasDb + Send + Sync + 'static>(
     Ok(brand_for(&instance, brand_id))
 }
 
+/// Whether the instance is registered for GST — what decides whether an
+/// expense's GST is claimed back or is part of its cost. Dataloaded.
+pub(crate) async fn instance_gst_registered<A: App + HasDb + Send + Sync + 'static>(
+    ctx: &Context<'_>,
+    instance_id: &str,
+) -> Result<bool> {
+    let loader = ctx.data_unchecked::<DataLoader<DatabaseLoader<A>>>();
+    let instance = loader
+        .load_one(InstanceId(ID(instance_id.to_string())))
+        .await
+        .map_err(|e| anyhow!("Failed to load instance via DataLoader: {}", e))?
+        .ok_or_else(|| anyhow!("Instance with ID {instance_id} missing"))?;
+    Ok(instance.gst_registered)
+}
+
 /// Validate an optional `brandId` filter argument against `instance`.
 pub(crate) fn brand_filter_arg<'a>(
     instance: &db::Instance,
@@ -2831,23 +2846,29 @@ fn decode_billable_item_cursor(cursor: &str) -> Result<db::BillableItemCursor> {
     })
 }
 
-/// `expense.category` — the fixed list (CLAUDE.md's "Expenses" house rule).
-/// `VEHICLE_KM` is a cents-per-km trip; every other value is a purchase.
+/// `expense.category` — the fixed list (CLAUDE.md's "Expenses" house rule),
+/// in picker order: grouped by the business-schedule line each reports
+/// under (`Expense.taxLabel`). `VEHICLE_KM` is a cents-per-km trip; every
+/// other value is a purchase.
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ExpenseCategoryType {
     Materials,
     Subcontractors,
-    ToolsEquipment,
+    Lease,
+    Rent,
+    Interest,
     VehicleFuel,
     VehicleKm,
+    RepairsMaintenance,
+    ToolsEquipment,
     Travel,
     MealsEntertainment,
     SoftwareSubscriptions,
     PhoneInternet,
+    Utilities,
     OfficeSupplies,
     ProfessionalFees,
     Insurance,
-    RentUtilities,
     AdvertisingMarketing,
     BankFees,
     Training,
@@ -2862,17 +2883,21 @@ impl From<ExpenseCategoryType> for db::ExpenseCategory {
         match c {
             T::Materials => Self::Materials,
             T::Subcontractors => Self::Subcontractors,
-            T::ToolsEquipment => Self::ToolsEquipment,
+            T::Lease => Self::Lease,
+            T::Rent => Self::Rent,
+            T::Interest => Self::Interest,
             T::VehicleFuel => Self::VehicleFuel,
             T::VehicleKm => Self::VehicleKm,
+            T::RepairsMaintenance => Self::RepairsMaintenance,
+            T::ToolsEquipment => Self::ToolsEquipment,
             T::Travel => Self::Travel,
             T::MealsEntertainment => Self::MealsEntertainment,
             T::SoftwareSubscriptions => Self::SoftwareSubscriptions,
             T::PhoneInternet => Self::PhoneInternet,
+            T::Utilities => Self::Utilities,
             T::OfficeSupplies => Self::OfficeSupplies,
             T::ProfessionalFees => Self::ProfessionalFees,
             T::Insurance => Self::Insurance,
-            T::RentUtilities => Self::RentUtilities,
             T::AdvertisingMarketing => Self::AdvertisingMarketing,
             T::BankFees => Self::BankFees,
             T::Training => Self::Training,
@@ -2889,23 +2914,58 @@ impl From<db::ExpenseCategory> for ExpenseCategoryType {
         match c {
             C::Materials => Self::Materials,
             C::Subcontractors => Self::Subcontractors,
-            C::ToolsEquipment => Self::ToolsEquipment,
+            C::Lease => Self::Lease,
+            C::Rent => Self::Rent,
+            C::Interest => Self::Interest,
             C::VehicleFuel => Self::VehicleFuel,
             C::VehicleKm => Self::VehicleKm,
+            C::RepairsMaintenance => Self::RepairsMaintenance,
+            C::ToolsEquipment => Self::ToolsEquipment,
             C::Travel => Self::Travel,
             C::MealsEntertainment => Self::MealsEntertainment,
             C::SoftwareSubscriptions => Self::SoftwareSubscriptions,
             C::PhoneInternet => Self::PhoneInternet,
+            C::Utilities => Self::Utilities,
             C::OfficeSupplies => Self::OfficeSupplies,
             C::ProfessionalFees => Self::ProfessionalFees,
             C::Insurance => Self::Insurance,
-            C::RentUtilities => Self::RentUtilities,
             C::AdvertisingMarketing => Self::AdvertisingMarketing,
             C::BankFees => Self::BankFees,
             C::Training => Self::Training,
             C::LicencesMemberships => Self::LicencesMemberships,
             C::PostageFreight => Self::PostageFreight,
             C::Other => Self::Other,
+        }
+    }
+}
+
+/// The line of the ATO's Business and professional items schedule an
+/// expense is reported under — see `db::TaxLabel`. Derived from the
+/// category, never stored.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum TaxLabelType {
+    CostOfSales,
+    Contractors,
+    LeaseExpenses,
+    RentExpenses,
+    InterestExpenses,
+    MotorVehicle,
+    RepairsMaintenance,
+    AllOther,
+}
+
+impl From<db::TaxLabel> for TaxLabelType {
+    fn from(l: db::TaxLabel) -> Self {
+        use db::TaxLabel as L;
+        match l {
+            L::CostOfSales => Self::CostOfSales,
+            L::Contractors => Self::Contractors,
+            L::LeaseExpenses => Self::LeaseExpenses,
+            L::RentExpenses => Self::RentExpenses,
+            L::InterestExpenses => Self::InterestExpenses,
+            L::MotorVehicle => Self::MotorVehicle,
+            L::RepairsMaintenance => Self::RepairsMaintenance,
+            L::AllOther => Self::AllOther,
         }
     }
 }
@@ -3043,10 +3103,22 @@ impl<A: App + HasDb + Send + Sync + 'static> Expense<A> {
             }
         )
     }
+    /// The business-schedule line it's reported under, from its category.
+    async fn tax_label(&self) -> TaxLabelType {
+        self.rec.fields.category.tax_label().into()
+    }
     /// The GST the GST report claims for it: the business share of
-    /// `gstCents`, or `0` when it isn't claimable.
-    async fn claimable_gst_cents(&self) -> i64 {
-        self.rec.claimable_gst_cents()
+    /// `gstCents`, or `0` when it isn't claimable — including whenever the
+    /// instance isn't registered for GST.
+    async fn claimable_gst_cents(&self, ctx: &Context<'_>) -> Result<i64> {
+        let registered = instance_gst_registered::<A>(ctx, &self.rec.instance_id).await?;
+        Ok(self.rec.claimable_gst_cents(registered))
+    }
+    /// The income-tax deduction: the business share of `amountCents`, less
+    /// `claimableGstCents`. For a trip, `amountCents`.
+    async fn deductible_cents(&self, ctx: &Context<'_>) -> Result<i64> {
+        let registered = instance_gst_registered::<A>(ctx, &self.rec.instance_id).await?;
+        Ok(self.rec.deductible_cents(registered))
     }
     /// A trip's distance, as its shortest decimal string (`"12.5"`) —
     /// the form `ExpenseInput.distanceKm` accepts. `null` for a purchase.
@@ -4110,6 +4182,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             &invoices,
             &credit_notes,
             &expenses,
+            instance.gst_registered,
         );
         Ok(GstReport {
             net_gst_cents: summary.net_gst_cents(),
@@ -4227,7 +4300,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
                     .list_expenses_in_range(&instance.id, &from, &to)
                     .await?;
                 expenses.retain(|e| in_brand(e.fields.brand_id.as_deref()));
-                finance::csv::expenses(&expenses, &directory, &from, &to)
+                finance::csv::expenses(&expenses, &directory, &from, &to, instance.gst_registered)
             }
             export => {
                 let invoices = app

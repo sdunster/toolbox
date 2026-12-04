@@ -32,6 +32,7 @@ const expenseListPageQuery = graphql`
       id
       financeSettings {
         currency
+        gstRegistered
       }
       brands {
         brandId
@@ -86,6 +87,7 @@ function Content({
     { instanceId, slug, category: initialCategory, brandId: initialBrandId },
   );
   const currency = data.instance?.financeSettings?.currency ?? "AUD";
+  const gstRegistered = data.instance?.financeSettings?.gstRegistered ?? false;
   const brands = data.instance?.brands;
   // The edit form lists every project, archived included, so an expense on
   // a since-archived job keeps its project; a new expense can only pick an
@@ -113,6 +115,7 @@ function Content({
         <AddExpenseForm
           instanceId={instanceId}
           currency={currency}
+          gstRegistered={gstRegistered}
           projects={activeProjects}
           brands={brands}
           onCreated={bump}
@@ -124,6 +127,7 @@ function Content({
         brandId={brandId}
         showProject
         currency={currency}
+        gstRegistered={gstRegistered}
         projects={allProjects}
         brands={brands}
         emptyMessage={

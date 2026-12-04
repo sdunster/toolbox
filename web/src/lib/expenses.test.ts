@@ -1,21 +1,45 @@
 import { describe, expect, it } from "vitest";
 import {
+  CATEGORY_GROUPS,
   EXPENSE_CATEGORIES,
+  TAX_LABELS,
   categoryLabel,
+  deductibleCents,
   defaultGstCents,
   financialYearOf,
   formatFinancialYear,
   kmCapStatus,
   parseDistanceToTenths,
   rateForDate,
+  taxLabelOf,
   tripAmountCents,
 } from "./expenses";
 
 describe("categories", () => {
-  it("lists all 19 and labels them", () => {
-    expect(EXPENSE_CATEGORIES).toHaveLength(19);
+  it("lists all 23 and labels them", () => {
+    expect(EXPENSE_CATEGORIES).toHaveLength(23);
     expect(categoryLabel("VEHICLE_KM")).toBe("Vehicle trip (cents per km)");
     expect(categoryLabel("UNKNOWN")).toBe("UNKNOWN");
+  });
+
+  it("groups every category under a schedule line, in picker order", () => {
+    expect(CATEGORY_GROUPS.flatMap((g) => g.categories)).toEqual([
+      ...EXPENSE_CATEGORIES,
+    ]);
+    expect(CATEGORY_GROUPS.every((g) => g.categories.length > 0)).toBe(true);
+    expect(TAX_LABELS).toHaveLength(8);
+    expect(taxLabelOf("MATERIALS")).toBe("Cost of sales");
+    expect(taxLabelOf("VEHICLE_KM")).toBe("Motor vehicle expenses");
+    expect(taxLabelOf("SOFTWARE_SUBSCRIPTIONS")).toBe("All other expenses");
+  });
+});
+
+describe("deductibleCents", () => {
+  it("takes the business share, less GST claimed back when registered", () => {
+    // $110 incl. $10 GST, 60% business.
+    expect(deductibleCents(11_000, 1_000, 60, false, true)).toBe(6_000);
+    expect(deductibleCents(11_000, 1_000, 60, false, false)).toBe(6_600);
+    expect(deductibleCents(11_000, 1_000, 100, true, true)).toBe(11_000);
   });
 });
 

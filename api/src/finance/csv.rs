@@ -217,12 +217,21 @@ pub fn payments(invoices: &[db::Invoice], directory: &Directory, from: &str, to:
     out
 }
 
-/// Expenses dated `from..=to`, oldest first.
-pub fn expenses(expenses: &[db::Expense], directory: &Directory, from: &str, to: &str) -> String {
+/// Expenses dated `from..=to`, oldest first. `gst_registered` is the
+/// instance's: it decides whether GST is claimed back or part of the
+/// deductible cost (`db::Expense::deductible_cents`).
+pub fn expenses(
+    expenses: &[db::Expense],
+    directory: &Directory,
+    from: &str,
+    to: &str,
+    gst_registered: bool,
+) -> String {
     let mut out = line(
         &[
             "Date",
             "Category",
+            "Tax label",
             "Supplier",
             "Description",
             "Project",
@@ -231,6 +240,7 @@ pub fn expenses(expenses: &[db::Expense], directory: &Directory, from: &str, to:
             "Amount ex GST",
             "Business use %",
             "Claimable GST",
+            "Deductible",
             "Distance (km)",
             "Rate (c/km)",
             "Re-billed",
@@ -265,6 +275,7 @@ pub fn expenses(expenses: &[db::Expense], directory: &Directory, from: &str, to:
         out.push_str(&line(&[
             e.fields.date.clone(),
             text(e.fields.category.label()),
+            text(e.fields.category.tax_label().label()),
             supplier,
             text(e.fields.description.as_deref().unwrap_or("")),
             project,
@@ -272,7 +283,8 @@ pub fn expenses(expenses: &[db::Expense], directory: &Directory, from: &str, to:
             plain_cents(e.gst_cents()),
             plain_cents(e.amount_ex_gst_cents()),
             e.business_use_percent().to_string(),
-            plain_cents(e.claimable_gst_cents()),
+            plain_cents(e.claimable_gst_cents(gst_registered)),
+            plain_cents(e.deductible_cents(gst_registered)),
             distance,
             rate,
             if e.billable_item_id.is_some() {
@@ -336,12 +348,27 @@ mod tests {
             &Directory::default(),
             "2026-07-01",
             "2026-07-31",
+            true,
         );
         let lines: Vec<&str> = csv.split("\r\n").filter(|l| !l.is_empty()).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[1],
-            "2026-07-01,Materials & supplies,Hardware Co,\"Timber, treated\",,110.00,10.00,100.00,100,10.00,,,yes"
+            "2026-07-01,Stock & materials for sale,Cost of sales,Hardware Co,\"Timber, treated\",,110.00,10.00,100.00,100,10.00,100.00,,,yes"
+        );
+
+        // Not registered for GST: nothing is claimed back, so the GST is
+        // part of the deductible cost.
+        let unregistered = expenses(
+            &[mk("2026-07-01", false)],
+            &Directory::default(),
+            "2026-07-01",
+            "2026-07-31",
+            false,
+        );
+        assert!(
+            unregistered.contains(",100,0.00,110.00,,,\r\n"),
+            "{unregistered}"
         );
     }
 }

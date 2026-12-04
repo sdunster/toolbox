@@ -774,7 +774,7 @@ async fn rebilling_an_expense_links_one_item_at_a_time() {
     assert_eq!(created["unitPriceCents"], json!(11_000)); // 100.00 ex GST + 10%
     assert_eq!(
         created["description"],
-        json!("Materials & supplies: Hardware Co")
+        json!("Stock & materials for sale: Hardware Co")
     );
     assert_eq!(created["sourceExpense"]["id"], json!(id));
 

@@ -19,11 +19,13 @@ function Expenses({
   instanceId,
   projectId,
   currency,
+  gstRegistered,
   refreshKey,
 }: {
   instanceId: string;
   projectId: string;
   currency: string;
+  gstRegistered: boolean;
   refreshKey: number;
 }) {
   const data = useRetryableLazyLoadQuery<ProjectExpensesQuery>(
@@ -36,6 +38,7 @@ function Expenses({
       category={null}
       showProject={false}
       currency={currency}
+      gstRegistered={gstRegistered}
       emptyMessage="No expenses on this project yet."
       refreshKey={refreshKey}
     />
@@ -52,12 +55,14 @@ export function ProjectExpenses({
   instanceId,
   projectId,
   currency,
+  gstRegistered,
   archived,
   brandId,
 }: {
   instanceId: string;
   projectId: string;
   currency: string;
+  gstRegistered: boolean;
   archived: boolean;
   brandId: string;
 }) {
@@ -79,6 +84,7 @@ export function ProjectExpenses({
             instanceId={instanceId}
             projectId={projectId}
             currency={currency}
+            gstRegistered={gstRegistered}
             refreshKey={refreshKey}
           />
         </Suspense>
@@ -92,6 +98,7 @@ export function ProjectExpenses({
           <AddExpenseForm
             instanceId={instanceId}
             currency={currency}
+            gstRegistered={gstRegistered}
             projectId={projectId}
             brandId={brandId}
             onCreated={() => setRefreshKey((k) => k + 1)}

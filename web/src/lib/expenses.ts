@@ -6,28 +6,113 @@
  * parsing here mirror `api/src/finance/vehicle.rs` for live previews only.
  */
 
-/** `ExpenseCategoryType`, in the order the category picker lists them. */
-export const EXPENSE_CATEGORIES = [
-  { value: "MATERIALS", label: "Materials & supplies" },
-  { value: "SUBCONTRACTORS", label: "Subcontractors" },
-  { value: "TOOLS_EQUIPMENT", label: "Tools & equipment" },
-  { value: "VEHICLE_FUEL", label: "Vehicle & fuel" },
-  { value: "VEHICLE_KM", label: "Vehicle trip (cents per km)" },
-  { value: "TRAVEL", label: "Travel" },
-  { value: "MEALS_ENTERTAINMENT", label: "Meals & entertainment" },
-  { value: "SOFTWARE_SUBSCRIPTIONS", label: "Software & subscriptions" },
-  { value: "PHONE_INTERNET", label: "Phone & internet" },
-  { value: "OFFICE_SUPPLIES", label: "Office supplies" },
-  { value: "PROFESSIONAL_FEES", label: "Professional fees" },
-  { value: "INSURANCE", label: "Insurance" },
-  { value: "RENT_UTILITIES", label: "Rent & utilities" },
-  { value: "ADVERTISING_MARKETING", label: "Advertising & marketing" },
-  { value: "BANK_FEES", label: "Bank & merchant fees" },
-  { value: "TRAINING", label: "Training & education" },
-  { value: "LICENCES_MEMBERSHIPS", label: "Licences & memberships" },
-  { value: "POSTAGE_FREIGHT", label: "Postage & freight" },
-  { value: "OTHER", label: "Other" },
+/**
+ * `TaxLabelType`: the lines of the ATO's Business and professional items
+ * schedule an expense can be reported under, in the schedule's order.
+ * Mirrors `db::TaxLabel::label`.
+ */
+export const TAX_LABELS = [
+  { value: "COST_OF_SALES", label: "Cost of sales" },
+  {
+    value: "CONTRACTORS",
+    label: "Contractor, sub-contractor and commission expenses",
+  },
+  { value: "LEASE_EXPENSES", label: "Lease expenses" },
+  { value: "RENT_EXPENSES", label: "Rent expenses" },
+  { value: "INTEREST_EXPENSES", label: "Interest expenses" },
+  { value: "MOTOR_VEHICLE", label: "Motor vehicle expenses" },
+  { value: "REPAIRS_MAINTENANCE", label: "Repairs and maintenance" },
+  { value: "ALL_OTHER", label: "All other expenses" },
 ] as const;
+
+export type TaxLabel = (typeof TAX_LABELS)[number]["value"];
+
+/**
+ * `ExpenseCategoryType`, in the order the category picker lists them —
+ * grouped by the schedule line each reports under (`taxLabel`). Mirrors
+ * `db::ExpenseCategory::label`/`tax_label`.
+ */
+export const EXPENSE_CATEGORIES = [
+  {
+    value: "MATERIALS",
+    label: "Stock & materials for sale",
+    taxLabel: "COST_OF_SALES",
+  },
+  {
+    value: "SUBCONTRACTORS",
+    label: "Contractors & subcontractors",
+    taxLabel: "CONTRACTORS",
+  },
+  {
+    value: "LEASE",
+    label: "Equipment & vehicle leases",
+    taxLabel: "LEASE_EXPENSES",
+  },
+  { value: "RENT", label: "Rent", taxLabel: "RENT_EXPENSES" },
+  { value: "INTEREST", label: "Interest", taxLabel: "INTEREST_EXPENSES" },
+  {
+    value: "VEHICLE_FUEL",
+    label: "Vehicle running costs",
+    taxLabel: "MOTOR_VEHICLE",
+  },
+  {
+    value: "VEHICLE_KM",
+    label: "Vehicle trip (cents per km)",
+    taxLabel: "MOTOR_VEHICLE",
+  },
+  {
+    value: "REPAIRS_MAINTENANCE",
+    label: "Repairs & maintenance",
+    taxLabel: "REPAIRS_MAINTENANCE",
+  },
+  {
+    value: "TOOLS_EQUIPMENT",
+    label: "Small tools & equipment",
+    taxLabel: "ALL_OTHER",
+  },
+  { value: "TRAVEL", label: "Travel", taxLabel: "ALL_OTHER" },
+  {
+    value: "MEALS_ENTERTAINMENT",
+    label: "Meals & entertainment",
+    taxLabel: "ALL_OTHER",
+  },
+  {
+    value: "SOFTWARE_SUBSCRIPTIONS",
+    label: "Software & subscriptions",
+    taxLabel: "ALL_OTHER",
+  },
+  { value: "PHONE_INTERNET", label: "Phone & internet", taxLabel: "ALL_OTHER" },
+  { value: "UTILITIES", label: "Utilities", taxLabel: "ALL_OTHER" },
+  { value: "OFFICE_SUPPLIES", label: "Office supplies", taxLabel: "ALL_OTHER" },
+  {
+    value: "PROFESSIONAL_FEES",
+    label: "Professional fees",
+    taxLabel: "ALL_OTHER",
+  },
+  { value: "INSURANCE", label: "Insurance", taxLabel: "ALL_OTHER" },
+  {
+    value: "ADVERTISING_MARKETING",
+    label: "Advertising & marketing",
+    taxLabel: "ALL_OTHER",
+  },
+  { value: "BANK_FEES", label: "Bank & merchant fees", taxLabel: "ALL_OTHER" },
+  { value: "TRAINING", label: "Training & education", taxLabel: "ALL_OTHER" },
+  {
+    value: "LICENCES_MEMBERSHIPS",
+    label: "Licences & memberships",
+    taxLabel: "ALL_OTHER",
+  },
+  {
+    value: "POSTAGE_FREIGHT",
+    label: "Postage & freight",
+    taxLabel: "ALL_OTHER",
+  },
+  { value: "OTHER", label: "Other", taxLabel: "ALL_OTHER" },
+] as const satisfies ReadonlyArray<{
+  value: string;
+  label: string;
+  taxLabel: TaxLabel;
+}>;
 
 export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number]["value"];
 
@@ -36,6 +121,18 @@ export const VEHICLE_KM = "VEHICLE_KM" satisfies ExpenseCategory;
 export function categoryLabel(value: string): string {
   return EXPENSE_CATEGORIES.find((c) => c.value === value)?.label ?? value;
 }
+
+/** The schedule line a category reports under, as the schedule words it. */
+export function taxLabelOf(category: string): string {
+  const value = EXPENSE_CATEGORIES.find((c) => c.value === category)?.taxLabel;
+  return TAX_LABELS.find((l) => l.value === value)?.label ?? "";
+}
+
+/** The categories grouped under their schedule lines, for `<optgroup>`s. */
+export const CATEGORY_GROUPS = TAX_LABELS.map((l) => ({
+  ...l,
+  categories: EXPENSE_CATEGORIES.filter((c) => c.taxLabel === l.value),
+}));
 
 /** The GST in a GST-inclusive Australian price: a eleventh, rounded to the
  * cent. What the form pre-fills until the user overrides it. */
@@ -49,15 +146,32 @@ export function gstUsuallyNotClaimable(category: string): boolean {
   return category === "MEALS_ENTERTAINMENT";
 }
 
-/** The GST the GST report claims for a purchase: none when it can't be
- * claimed, else the business share (rounded half-up, as the API does). */
+/** The GST the GST report claims for a purchase: none when the business
+ * isn't registered for GST or it can't be claimed, else the business share
+ * (rounded half-up, as the API does). */
 export function claimableGstCents(
   gstCents: number,
   businessUsePercent: number,
   notClaimable: boolean,
+  gstRegistered: boolean,
 ): number {
-  if (notClaimable) return 0;
+  if (!gstRegistered || notClaimable) return 0;
   return Math.round((gstCents * businessUsePercent) / 100);
+}
+
+/** Mirrors `Expense::deductible_cents`: the business share of what was
+ * paid, less the GST claimed back. */
+export function deductibleCents(
+  amountCents: number,
+  gstCents: number,
+  businessUsePercent: number,
+  notClaimable: boolean,
+  gstRegistered: boolean,
+): number {
+  return (
+    Math.round((amountCents * businessUsePercent) / 100) -
+    claimableGstCents(gstCents, businessUsePercent, notClaimable, gstRegistered)
+  );
 }
 
 /** The ATO cap the running total is measured against. */

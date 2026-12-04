@@ -33,6 +33,7 @@ const projectDetailPageQuery = graphql`
         id
         financeSettings {
           currency
+          gstRegistered
         }
       }
       ...ProjectEditForm_project
@@ -112,6 +113,7 @@ function Content({ id }: { id: string }) {
         instanceId={project.instance.id}
         projectId={project.id}
         currency={project.instance.financeSettings?.currency ?? "AUD"}
+        gstRegistered={project.instance.financeSettings?.gstRegistered ?? false}
         archived={project.archived}
         brandId={project.brand.brandId}
       />
