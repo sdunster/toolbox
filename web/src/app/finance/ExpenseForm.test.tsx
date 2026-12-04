@@ -46,6 +46,7 @@ describe("ExpenseForm", () => {
       gstCents: 1_000,
       businessUsePercent: 100,
       gstNotClaimable: false,
+      asset: false,
       distanceKm: null,
     });
 
@@ -113,6 +114,7 @@ describe("ExpenseForm", () => {
       gstCents: null,
       businessUsePercent: null,
       gstNotClaimable: false,
+      asset: false,
       distanceKm: "12.5",
     });
   });
@@ -157,6 +159,30 @@ describe("ExpenseForm", () => {
     expect(
       screen.queryByLabelText("GST can't be claimed"),
     ).not.toBeInTheDocument();
+  });
+
+  it("marks an asset, suggesting it for a purchase over $300", async () => {
+    const user = UserEvent.setup();
+    const onSubmit = renderForm();
+    await user.selectOptions(
+      screen.getByLabelText("Category"),
+      "TOOLS_EQUIPMENT",
+    );
+    await user.type(screen.getByLabelText("Supplier"), "Fictional Computers");
+    await user.type(screen.getByLabelText("Amount incl. GST (AUD)"), "299");
+    expect(screen.queryByTestId("t-asset-hint")).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Amount incl. GST (AUD)"), "9");
+    expect(screen.getByTestId("t-asset-hint")).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/^Asset/));
+    expect(screen.queryByTestId("t-asset-hint")).not.toBeInTheDocument();
+    expect(screen.getByTestId("t-deductible")).toHaveTextContent(
+      "Listed as an asset",
+    );
+    await user.click(screen.getByRole("button", { name: "Add expense" }));
+    expect(onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amountCents: 299_900, asset: true }),
+    );
   });
 
   it("groups categories by tax-return line and names the line", async () => {

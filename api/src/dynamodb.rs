@@ -655,6 +655,7 @@ impl TryInto<db::Expense> for Item {
                 gst_cents: self.i64_field("gst_cents")?,
                 business_use_percent: self.i64_field("business_use_percent")?.map(|p| p as u32),
                 gst_not_claimable: self.bool_field("gst_not_claimable")?.unwrap_or(false),
+                asset: self.bool_field("asset")?.unwrap_or(false),
             }
         };
         Ok(db::Expense {
@@ -699,7 +700,7 @@ impl TryInto<db::Expense> for Item {
 fn expense_attributes(fields: &db::ExpenseFields) -> Vec<(&'static str, Option<AttributeValue>)> {
     let s = |v: &str| Some(AttributeValue::S(v.to_string()));
     let n = |v: i64| Some(AttributeValue::N(v.to_string()));
-    let mut purchase = (None, None, None, None, None);
+    let mut purchase = (None, None, None, None, None, None);
     let mut trip = (None, None);
     match &fields.detail {
         db::ExpenseDetail::Purchase {
@@ -708,6 +709,7 @@ fn expense_attributes(fields: &db::ExpenseFields) -> Vec<(&'static str, Option<A
             gst_cents,
             business_use_percent,
             gst_not_claimable,
+            asset,
         } => {
             purchase = (
                 s(supplier),
@@ -715,6 +717,7 @@ fn expense_attributes(fields: &db::ExpenseFields) -> Vec<(&'static str, Option<A
                 gst_cents.and_then(n),
                 business_use_percent.and_then(|p| n(i64::from(p))),
                 gst_not_claimable.then_some(AttributeValue::Bool(true)),
+                asset.then_some(AttributeValue::Bool(true)),
             );
         }
         db::ExpenseDetail::VehicleKm {
@@ -722,7 +725,7 @@ fn expense_attributes(fields: &db::ExpenseFields) -> Vec<(&'static str, Option<A
             rate_cents_per_km,
         } => trip = (n(*distance_tenths_km), n(*rate_cents_per_km)),
     }
-    let (supplier, total, gst, business_use, not_claimable) = purchase;
+    let (supplier, total, gst, business_use, not_claimable, asset) = purchase;
     let (distance, rate) = trip;
     vec![
         ("project_id", fields.project_id.as_deref().and_then(s)),
@@ -734,6 +737,7 @@ fn expense_attributes(fields: &db::ExpenseFields) -> Vec<(&'static str, Option<A
         ("gst_cents", gst),
         ("business_use_percent", business_use),
         ("gst_not_claimable", not_claimable),
+        ("asset", asset),
         ("distance_tenths_km", distance),
         ("rate_cents_per_km", rate),
         ("brand_id", fields.brand_id.as_deref().and_then(s)),

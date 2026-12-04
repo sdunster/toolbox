@@ -32,17 +32,21 @@ pub struct GstSummary {
     pub sales_cents: i64,
     /// 1A: GST on those sales.
     pub gst_on_sales_cents: i64,
-    /// G11: the business share of every purchase in the period,
-    /// GST-inclusive. Vehicle trips are left out: a cents-per-km claim is an
-    /// income-tax deduction, not something bought.
+    /// G11: the business share of every non-capital purchase in the
+    /// period, GST-inclusive. Vehicle trips are left out: a cents-per-km
+    /// claim is an income-tax deduction, not something bought. Assets are
+    /// left out too — they're G10.
     pub purchases_cents: i64,
+    /// G10: the business share of every asset bought in the period
+    /// ([`db::Expense::is_asset`]), GST-inclusive.
+    pub capital_purchases_cents: i64,
     /// 1B: the GST in those purchases that can be claimed back — none where
     /// it's marked not claimable, and only the business share otherwise.
     pub gst_on_purchases_cents: i64,
     pub invoice_count: usize,
     pub credit_note_count: usize,
     pub payment_count: usize,
-    /// Purchases counted in `purchases_cents`.
+    /// Purchases counted in `purchases_cents` or `capital_purchases_cents`.
     pub expense_count: usize,
 }
 
@@ -141,7 +145,11 @@ pub fn gst_summary(
         .iter()
         .filter(|e| !e.is_vehicle_trip() && in_range(&e.fields.date, from, to))
     {
-        out.purchases_cents += e.business_total_cents();
+        if e.is_asset() {
+            out.capital_purchases_cents += e.business_total_cents();
+        } else {
+            out.purchases_cents += e.business_total_cents();
+        }
         out.gst_on_purchases_cents += e.claimable_gst_cents(gst_registered);
         out.expense_count += 1;
     }
@@ -396,6 +404,7 @@ mod tests {
                     gst_cents: gst,
                     business_use_percent: None,
                     gst_not_claimable: false,
+                    asset: false,
                 },
             },
             billable_item_id: None,
@@ -559,6 +568,27 @@ mod tests {
         );
         assert_eq!(s.purchases_cents, 5_500 + 2_200);
         assert_eq!(s.gst_on_purchases_cents, 500);
+        assert_eq!(s.expense_count, 2);
+    }
+
+    #[test]
+    fn assets_are_capital_purchases_with_claimable_gst() {
+        let mut laptop = purchase("2026-07-10", 220_000, Some(20_000));
+        if let db::ExpenseDetail::Purchase { asset, .. } = &mut laptop.fields.detail {
+            *asset = true;
+        }
+        let s = gst_summary(
+            Basis::Accrual,
+            "2026-07-01",
+            "2026-09-30",
+            &[],
+            &[],
+            &[laptop, purchase("2026-07-11", 1_100, Some(100))],
+            true,
+        );
+        assert_eq!(s.capital_purchases_cents, 220_000);
+        assert_eq!(s.purchases_cents, 1_100);
+        assert_eq!(s.gst_on_purchases_cents, 20_000 + 100);
         assert_eq!(s.expense_count, 2);
     }
 

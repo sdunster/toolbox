@@ -18,5 +18,6 @@ export const blankExpense = (
   gst: undefined,
   businessUse: "",
   gstNotClaimable: undefined,
+  asset: false,
   distanceKm: "",
 });

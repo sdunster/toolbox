@@ -359,6 +359,7 @@ async fn validate_expense<A: App + HasDb + Send + Sync>(
         gst_cents: input.gst_cents,
         business_use_percent: input.business_use_percent,
         gst_not_claimable: input.gst_not_claimable,
+        asset: input.asset,
         distance_km: input.distance_km.as_deref(),
     })
     .map_err(|e| anyhow!(e))

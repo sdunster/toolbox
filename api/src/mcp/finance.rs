@@ -64,7 +64,7 @@ const ITEM_FIELDS: &str = "id kind date description quantity unit unitPriceCents
      gstFree status project { id name }";
 
 const EXPENSE_FIELDS: &str = "id date category description supplier amountCents gstCents \
-     businessUsePercent gstNotClaimable claimableGstCents taxLabel deductibleCents distanceKm rateCentsPerKm \
+     businessUsePercent gstNotClaimable asset claimableGstCents taxLabel deductibleCents distanceKm rateCentsPerKm \
      project { id name } brand { brandId name } rebilledItem { id status } \
      receipts { id filename contentType size uploadedAt }";
 
@@ -298,6 +298,7 @@ pub fn catalogue() -> Vec<Value> {
         "gstCents": { "type": "integer", "description": "Purchases only: GST included in amountCents (usually amount / 11). Omit if GST-free." },
         "businessUsePercent": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Purchases only: the share that was for the business; default 100." },
         "gstNotClaimable": { "type": "boolean", "default": false, "description": "Purchases only: GST was paid but can't be claimed back (entertainment, or bought before GST registration)." },
+        "asset": { "type": "boolean", "default": false, "description": "Purchases only: a depreciating asset — something durable (laptop, tool, desk; typically over $300), not a running cost. Kept out of expense totals and listed for the accountant to write off or depreciate; a G10 capital purchase on the BAS." },
         "distanceKm": { "type": "string", "description": "VEHICLE_KM only: km, at most 1 decimal place, up to 5000. e.g. \"12.5\"." },
     });
     let mut create_expense_props = expense_props.clone();
@@ -997,8 +998,9 @@ pub fn catalogue() -> Vec<Value> {
             "description": "The BAS figures for a FINANCE instance over `from`..`to` \
                 (YYYY-MM-DD, at most two years): G1 total sales and 1A GST on sales (from \
                 finalized invoices and credit notes by issue date for ACCRUAL, or from payments \
-                received for CASH, with GST apportioned per payment), and G11 purchases (the \
-                business share of each purchase; vehicle trips aren't purchases) and 1B GST on \
+                received for CASH, with GST apportioned per payment), G11 non-capital purchases (the \
+                business share of each purchase; vehicle trips aren't purchases), G10 capital \
+                purchases (expenses marked as assets) and 1B GST on \
                 purchases (only the claimable part) from expenses by date. Figures are in cents. Informational — check \
                 with an accountant before lodging.",
             "inputSchema": {
@@ -1666,7 +1668,7 @@ where
                     "query McpGst($i: ID!, $from: String!, $to: String!, $basis: ReportBasisType!, \
                      $brandId: ID) { gstReport(instanceId: $i, from: $from, to: $to, basis: $basis, \
                      brandId: $brandId) { from to basis \
-                     gstRegistered currency salesCents gstOnSalesCents purchasesCents \
+                     gstRegistered currency salesCents gstOnSalesCents purchasesCents capitalPurchasesCents \
                      gstOnPurchasesCents netGstCents invoiceCount creditNoteCount paymentCount \
                      expenseCount } }",
                     json!({
@@ -2031,7 +2033,10 @@ fn expense_schema() -> Value {
             "gstCents": { "type": ["integer", "null"], "description": "GST included in amountCents; null when GST-free or a trip." },
             "businessUsePercent": { "type": "integer", "description": "The share that was for the business, 1-100." },
             "gstNotClaimable": { "type": "boolean" },
+            "asset": { "type": "boolean", "description": "A depreciating asset, listed apart from expenses." },
             "claimableGstCents": { "type": "integer", "description": "The GST the GST report claims for it." },
+            "taxLabel": { "type": "string", "description": "The ATO business-schedule line it's reported under." },
+            "deductibleCents": { "type": "integer", "description": "The business share less GST claimed back; for an asset, its cost for the accountant to depreciate." },
             "distanceKm": { "type": ["string", "null"], "description": "A trip's km, e.g. \"12.5\"; null for a purchase." },
             "rateCentsPerKm": { "type": ["integer", "null"], "description": "The ATO rate the trip was claimed at." },
             "project": { "type": ["object", "null"], "properties": { "id": { "type": "string" }, "name": { "type": "string" } } },
@@ -2080,6 +2085,7 @@ fn expense_input(arguments: &Value) -> Value {
         "gstCents": arguments.get("gstCents").and_then(Value::as_i64),
         "businessUsePercent": arguments.get("businessUsePercent").and_then(Value::as_i64),
         "gstNotClaimable": arguments.get("gstNotClaimable").and_then(Value::as_bool).unwrap_or(false),
+        "asset": arguments.get("asset").and_then(Value::as_bool).unwrap_or(false),
         "distanceKm": distance_km,
     })
 }

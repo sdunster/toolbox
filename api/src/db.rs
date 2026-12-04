@@ -1184,6 +1184,13 @@ pub enum ExpenseDetail {
         /// The GST was paid but can't be claimed back (entertainment, or
         /// bought before GST registration). Only ever written `true`.
         gst_not_claimable: bool,
+        /// A depreciating asset — something durable (a laptop, a tool, a
+        /// desk), not a running cost. Kept out of the expense totals: the
+        /// accountant decides whether it's written off at once or
+        /// depreciated, from the tax-year workbook's assets list. A capital
+        /// purchase (G10) on the BAS. Stored as `asset`, only ever written
+        /// `true`.
+        asset: bool,
     },
     /// A business trip claimed by the ATO's cents-per-km method. Carries no
     /// GST. The amount is derived, never stored —
@@ -1339,8 +1346,21 @@ impl Expense {
     /// double-dipping). For a business that isn't registered for GST that's
     /// the business share of the GST-inclusive amount; for a vehicle trip,
     /// distance × rate.
+    ///
+    /// For an [asset](Self::is_asset) it's the business share of its cost:
+    /// what the accountant writes off or depreciates, not necessarily this
+    /// year's deduction.
     pub fn deductible_cents(&self, gst_registered: bool) -> i64 {
         self.business_total_cents() - self.claimable_gst_cents(gst_registered)
+    }
+
+    /// Whether this purchase is a depreciating asset — see
+    /// [`ExpenseDetail::Purchase::asset`]. Never true for a trip.
+    pub fn is_asset(&self) -> bool {
+        matches!(
+            self.fields.detail,
+            ExpenseDetail::Purchase { asset: true, .. }
+        )
     }
 
     /// Whether this is a cents-per-km vehicle trip rather than a purchase.
@@ -4095,6 +4115,7 @@ mod tests {
             gst_cents: Some(1_000),
             business_use_percent: None,
             gst_not_claimable: false,
+            asset: false,
         });
         assert_eq!(materials.cost_cents(true), 10_000);
         assert_eq!(materials.cost_cents(false), 11_000);
@@ -4104,6 +4125,7 @@ mod tests {
             gst_cents: Some(200),
             business_use_percent: None,
             gst_not_claimable: true,
+            asset: false,
         });
         // Registered, but this GST never comes back.
         assert_eq!(lunch.cost_cents(true), 2_200);
@@ -4117,6 +4139,7 @@ mod tests {
             gst_cents: Some(1_000),
             business_use_percent: Some(50),
             gst_not_claimable: false,
+            asset: false,
         });
         // Registered: half the GST comes back on the BAS, so it isn't also
         // deducted.
@@ -4132,6 +4155,7 @@ mod tests {
             gst_cents: Some(200),
             business_use_percent: None,
             gst_not_claimable: true,
+            asset: false,
         });
         assert_eq!(lunch.deductible_cents(true), 2_200);
 

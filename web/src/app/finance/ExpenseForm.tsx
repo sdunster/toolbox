@@ -8,6 +8,7 @@ import {
   CATEGORY_GROUPS,
   VEHICLE_KM,
   type ExpenseCategory,
+  ASSET_HINT_CENTS,
   claimableGstCents,
   deductibleCents,
   defaultGstCents,
@@ -63,6 +64,8 @@ export interface ExpenseFormValues {
   /** `1..=100`; `null` for a trip (wholly business by definition). */
   businessUsePercent: number | null;
   gstNotClaimable: boolean;
+  /** A depreciating asset — always `false` for a trip. */
+  asset: boolean;
   /** Sent as typed (trimmed) — the API is the one distance parser. */
   distanceKm: string | null;
 }
@@ -90,6 +93,7 @@ export interface ExpenseFormInitial {
   businessUse: string;
   /** `undefined` means "not chosen yet" — follow the category's default. */
   gstNotClaimable: boolean | undefined;
+  asset: boolean;
   distanceKm: string;
 }
 
@@ -164,6 +168,7 @@ export function ExpenseForm({
   );
   const gstNotClaimable =
     notClaimableChoice ?? gstUsuallyNotClaimable(category);
+  const [asset, setAsset] = useState(initial.asset);
   const [distanceKm, setDistanceKm] = useState(initial.distanceKm);
   const [fieldError, setFieldError] = useState<string | null>(null);
 
@@ -196,6 +201,7 @@ export function ExpenseForm({
         gstCents: null,
         businessUsePercent: null,
         gstNotClaimable: false,
+        asset: false,
         distanceKm: distanceKm.trim(),
       });
       return;
@@ -230,6 +236,7 @@ export function ExpenseForm({
       gstCents,
       businessUsePercent: use,
       gstNotClaimable: gstFree ? false : gstNotClaimable,
+      asset,
       distanceKm: null,
     });
   }
@@ -430,19 +437,40 @@ export function ExpenseForm({
               </label>
             )}
           </div>
+          <label className="flex items-center gap-2 text-sm text-ink">
+            <input
+              type="checkbox"
+              checked={asset}
+              onChange={(e) => setAsset(e.target.checked)}
+              className="size-4 rounded-sm border-line text-accent focus:ring-2 focus:ring-accent/25"
+            />
+            Asset (something durable, not a running cost)
+          </label>
+          {!asset && amountCents !== null && amountCents > ASSET_HINT_CENTS && (
+            <p
+              className="-mt-2 text-xs text-amber-700 dark:text-amber-400"
+              data-testid={id("asset-hint")}
+            >
+              Over $300 — if it&apos;s equipment that lasts (a laptop, a tool,
+              furniture), tick &ldquo;Asset&rdquo; so your accountant can write
+              it off or depreciate it.
+            </p>
+          )}
           <p
             className="-mt-2 text-xs text-ink-muted"
             aria-live="polite"
             data-testid={id("deductible")}
           >
-            {deductiblePreview(
-              amountCents,
-              gstFree ? null : parsePriceToCents(gstValue),
-              businessUse,
-              gstNotClaimable,
-              gstRegistered,
-              currency,
-            )}
+            {asset
+              ? "Listed as an asset, apart from expenses: your accountant decides how it's written off."
+              : deductiblePreview(
+                  amountCents,
+                  gstFree ? null : parsePriceToCents(gstValue),
+                  businessUse,
+                  gstNotClaimable,
+                  gstRegistered,
+                  currency,
+                )}
           </p>
           <FormField label="Notes (optional)" htmlFor={id("description")}>
             <TextInput

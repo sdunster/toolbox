@@ -44,6 +44,7 @@ const gstQuery = graphql`
       salesCents
       gstOnSalesCents
       purchasesCents
+      capitalPurchasesCents
       gstOnPurchasesCents
       netGstCents
       invoiceCount
@@ -165,7 +166,12 @@ function GstReport({
         <Row label="Total sales" hint="G1, incl. GST" cents={r.salesCents} />
         <Row label="GST on sales" hint="1A" cents={r.gstOnSalesCents} />
         <Row
-          label="Purchases"
+          label="Capital purchases"
+          hint="G10, assets, business share incl. GST"
+          cents={r.capitalPurchasesCents}
+        />
+        <Row
+          label="Other purchases"
           hint="G11, business share incl. GST"
           cents={r.purchasesCents}
         />

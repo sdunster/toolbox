@@ -539,6 +539,12 @@ local setup, and `SCHEMA.md` for the data model.
     GST-registered business that's ex-GST, otherwise the GST is part of the cost. Registration is
     the instance's *current* flag applied to every date — a purchase from before registration is
     marked `gst_not_claimable`.
+  - **Assets are purchases flagged `asset`** (purchases only, only ever written `true`; the form
+    suggests it over $300): something durable rather than a running cost. Toolbox doesn't
+    depreciate — an asset is kept out of expense totals and listed on its own for the accountant
+    to write off or depreciate, and its `deductibleCents` is the business share of its cost, not
+    this year's deduction. In the GST report it's a G10 capital purchase, not G11; its GST is
+    claimed in 1B like any other.
   - **`VEHICLE_KM` is a cents-per-km trip, not a purchase**: `distanceKm` (≤ 1 dp, ≤ 5,000) plus a
     required business-purpose `description`; supplier/amount/GST are refused. The rate is **never
     taken from the caller** — `finance::vehicle::ATO_RATES` maps a financial year (1 July start)

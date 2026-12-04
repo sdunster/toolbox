@@ -246,8 +246,12 @@ pub struct GstReport {
     pub sales_cents: i64,
     /// 1A: GST on sales.
     pub gst_on_sales_cents: i64,
-    /// Every expense in the period, GST-inclusive.
+    /// G11: non-capital purchases in the period — the business share,
+    /// GST-inclusive. Vehicle trips and assets aren't counted.
     pub purchases_cents: i64,
+    /// G10: assets bought in the period (`Expense.asset`) — the business
+    /// share, GST-inclusive.
+    pub capital_purchases_cents: i64,
     /// 1B: GST on purchases.
     pub gst_on_purchases_cents: i64,
     /// 1A − 1B: positive is GST payable, negative a refund.

@@ -241,6 +241,7 @@ pub fn expenses(
             "Business use %",
             "Claimable GST",
             "Deductible",
+            "Asset",
             "Distance (km)",
             "Rate (c/km)",
             "Re-billed",
@@ -285,6 +286,7 @@ pub fn expenses(
             e.business_use_percent().to_string(),
             plain_cents(e.claimable_gst_cents(gst_registered)),
             plain_cents(e.deductible_cents(gst_registered)),
+            if e.is_asset() { "yes" } else { "" }.to_string(),
             distance,
             rate,
             if e.billable_item_id.is_some() {
@@ -335,6 +337,7 @@ mod tests {
                     gst_cents: Some(1_000),
                     business_use_percent: None,
                     gst_not_claimable: false,
+                    asset: false,
                 },
             },
             billable_item_id: rebilled.then(|| "item".to_string()),
@@ -354,7 +357,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[1],
-            "2026-07-01,Stock & materials for sale,Cost of sales,Hardware Co,\"Timber, treated\",,110.00,10.00,100.00,100,10.00,100.00,,,yes"
+            "2026-07-01,Stock & materials for sale,Cost of sales,Hardware Co,\"Timber, treated\",,110.00,10.00,100.00,100,10.00,100.00,,,,yes"
         );
 
         // Not registered for GST: nothing is claimed back, so the GST is
@@ -367,7 +370,7 @@ mod tests {
             false,
         );
         assert!(
-            unregistered.contains(",100,0.00,110.00,,,\r\n"),
+            unregistered.contains(",100,0.00,110.00,,,,\r\n"),
             "{unregistered}"
         );
     }

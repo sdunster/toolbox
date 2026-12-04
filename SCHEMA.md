@@ -988,6 +988,9 @@ created_by_user_id = :me`) — bounded by one person's trips in one year.
 - `gst_not_claimable` (Bool) — optional, purchases only, only ever written `true`: GST was paid but
   can't be claimed (e.g. entertainment). Its purchase still counts in G11; its GST never counts in
   1B.
+- `asset` (Bool) — optional, purchases only, only ever written `true`: a depreciating asset, listed
+  apart from expenses and counted in G10 (capital purchases) instead of G11. An update without it
+  `REMOVE`s it.
 - `distance_tenths_km` (N) — trips only; km × 10, `0 < d ≤ 50,000` (5,000 km).
 - `rate_cents_per_km` (N) — trips only; the ATO rate for the trip date's financial year
   (`finance::vehicle::ATO_RATES`), looked up on every write and stored, so a later table change

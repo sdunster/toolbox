@@ -31,6 +31,8 @@ pub struct ExpenseInput<'a> {
     /// `1..=100`; `None` means 100.
     pub business_use_percent: Option<i32>,
     pub gst_not_claimable: bool,
+    /// A depreciating asset — purchases only.
+    pub asset: bool,
     pub distance_km: Option<&'a str>,
 }
 
@@ -46,11 +48,11 @@ fn non_blank(raw: Option<&str>) -> Option<&str> {
 /// - A purchase: `supplier` (≤ 200 chars) and `amountCents` (GST-inclusive,
 ///   `0 < a ≤ 1,000,000,000`) are required; `gstCents` is optional,
 ///   `0 ≤ g ≤ amountCents`; `businessUsePercent` is optional, `1..=100`
-///   (100, wholly for the business, is stored as absent);
-///   `distanceKm` is refused.
+///   (100, wholly for the business, is stored as absent); `asset` marks a
+///   depreciating asset; `distanceKm` is refused.
 /// - A vehicle trip: `distanceKm` and `description` (its business purpose)
 ///   are required; `supplier`/`amountCents`/`gstCents`, a business use
-///   below 100% and `gstNotClaimable` are refused (a trip's distance is
+///   below 100%, `gstNotClaimable` and `asset` are refused (a trip's distance is
 ///   already only the business kilometres, and it carries no GST) — the
 ///   amount comes from distance × the ATO rate for the date's financial
 ///   year, which is looked up here and never accepted from the caller.
@@ -71,6 +73,9 @@ pub fn validate_expense_input(input: ExpenseInput<'_>) -> Result<db::ExpenseFiel
             return Err(
                 "A vehicle trip takes a distance, not a supplier, amount or GST".to_string(),
             );
+        }
+        if input.asset {
+            return Err("A vehicle trip can't be an asset".to_string());
         }
         if input.business_use_percent.is_some_and(|p| p != 100) || input.gst_not_claimable {
             return Err(
@@ -123,6 +128,7 @@ pub fn validate_expense_input(input: ExpenseInput<'_>) -> Result<db::ExpenseFiel
             gst_cents: input.gst_cents,
             business_use_percent,
             gst_not_claimable: input.gst_not_claimable,
+            asset: input.asset,
         }
     };
 
@@ -173,8 +179,28 @@ mod tests {
                 gst_cents: Some(1_000),
                 business_use_percent: None,
                 gst_not_claimable: false,
+                asset: false,
             }
         );
+    }
+
+    #[test]
+    fn a_purchase_can_be_an_asset_but_a_trip_cannot() {
+        let f = validate_expense_input(ExpenseInput {
+            asset: true,
+            ..purchase()
+        })
+        .unwrap();
+        assert!(matches!(
+            f.detail,
+            db::ExpenseDetail::Purchase { asset: true, .. }
+        ));
+        let err = validate_expense_input(ExpenseInput {
+            asset: true,
+            ..trip()
+        })
+        .unwrap_err();
+        assert!(err.contains("asset"), "{err}");
     }
 
     #[test]

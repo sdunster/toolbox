@@ -636,6 +636,14 @@ type Expense {
 	"""
 	gstNotClaimable: Boolean!
 	"""
+	A depreciating asset: something durable bought for the business
+	rather than a running cost. Left out of the expense totals and
+	listed separately for the accountant to write off or depreciate;
+	a capital purchase (G10) in the GST report. Always `false` for a
+	trip.
+	"""
+	asset: Boolean!
+	"""
 	The business-schedule line it's reported under, from its category.
 	"""
 	taxLabel: TaxLabelType!
@@ -647,7 +655,9 @@ type Expense {
 	claimableGstCents: Int!
 	"""
 	The income-tax deduction: the business share of `amountCents`, less
-	`claimableGstCents`. For a trip, `amountCents`.
+	`claimableGstCents`. For a trip, `amountCents`. For an `asset`, the
+	business share of its cost — for the accountant to write off or
+	depreciate, not necessarily this year's deduction.
 	"""
 	deductibleCents: Int!
 	"""
@@ -751,7 +761,7 @@ omit it for a GST-free purchase; `businessUsePercent` (`1..=100`,
 default 100) is the share that was for the business, scaling what the
 GST report counts; `gstNotClaimable` marks GST that was paid but can't
 be claimed back (entertainment, or bought before GST registration);
-`distanceKm` is refused.
+`asset` marks a depreciating asset; `distanceKm` is refused.
 - A vehicle trip (`VEHICLE_KM`): `distanceKm` (a decimal string, ≤ 1 dp,
 `0 < d ≤ 5000`) and `description` (the trip's business purpose) are
 required; `supplier`/`amountCents`/`gstCents` are refused — the
@@ -775,6 +785,10 @@ input ExpenseInput {
 	gstCents: Int
 	businessUsePercent: Int
 	gstNotClaimable: Boolean! = false
+	"""
+	A depreciating asset (purchases only) — see `Expense.asset`.
+	"""
+	asset: Boolean! = false
 	distanceKm: String
 }
 
@@ -888,9 +902,15 @@ type GstReport {
 	"""
 	gstOnSalesCents: Int!
 	"""
-	Every expense in the period, GST-inclusive.
+	G11: non-capital purchases in the period — the business share,
+	GST-inclusive. Vehicle trips and assets aren't counted.
 	"""
 	purchasesCents: Int!
+	"""
+	G10: assets bought in the period (`Expense.asset`) — the business
+	share, GST-inclusive.
+	"""
+	capitalPurchasesCents: Int!
 	"""
 	1B: GST on purchases.
 	"""

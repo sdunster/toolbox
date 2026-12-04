@@ -174,6 +174,12 @@ export function deductibleCents(
   );
 }
 
+/** Above this a durable purchase is usually an asset the accountant
+ * depreciates rather than an expense — the form suggests ticking "Asset".
+ * A prompt only: the instant asset write-off threshold changes, and the
+ * accountant decides. */
+export const ASSET_HINT_CENTS = 30_000;
+
 /** The ATO cap the running total is measured against. */
 export const ANNUAL_CAP_KM = 5_000;
 

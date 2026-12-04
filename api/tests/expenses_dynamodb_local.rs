@@ -243,7 +243,7 @@ async fn raw_row(prefix: &str, id: &str) -> std::collections::HashMap<String, At
         .expect("row exists")
 }
 
-const EXPENSE_FIELDS: &str = "id date category description supplier amountCents gstCents \
+const EXPENSE_FIELDS: &str = "id date category description supplier amountCents gstCents asset \
                               distanceKm rateCentsPerKm createdAt updatedAt \
                               project { id } createdBy { id }";
 
@@ -446,8 +446,10 @@ async fn an_update_removes_cleared_attributes_instead_of_writing_null() {
 
     let mut input = purchase("2026-08-19", Some(&project_id));
     input["description"] = json!("Timber");
+    input["asset"] = json!(true);
     let id = create_id(&schema, &instance_id, input, auth()).await;
     let row = raw_row(&prefix, &id).await;
+    assert_eq!(row.get("asset"), Some(&AttributeValue::Bool(true)));
     for present in ["project_id", "gst_cents", "description", "supplier"] {
         assert!(
             row.contains_key(present),
@@ -468,8 +470,9 @@ async fn an_update_removes_cleared_attributes_instead_of_writing_null() {
     let updated = expect_data(&response, "updateExpense");
     assert_eq!(updated["project"], Value::Null);
     assert_eq!(updated["gstCents"], Value::Null);
+    assert_eq!(updated["asset"], json!(false));
     let row = raw_row(&prefix, &id).await;
-    for absent in ["project_id", "gst_cents", "description"] {
+    for absent in ["project_id", "gst_cents", "description", "asset"] {
         assert!(
             !row.contains_key(absent),
             "{absent} should be absent: {row:?}"

@@ -24,6 +24,7 @@ const expenseRowFragment = graphql`
     gstCents
     businessUsePercent
     gstNotClaimable
+    asset
     claimableGstCents
     deductibleCents
     distanceKm
@@ -161,6 +162,7 @@ export function ExpenseRow({
                 : centsToInput(data.gstCents),
             businessUse: String(data.businessUsePercent),
             gstNotClaimable: data.gstNotClaimable,
+            asset: data.asset,
             distanceKm: data.distanceKm ?? "",
           }}
           submitLabel="Save"
@@ -212,6 +214,11 @@ export function ExpenseRow({
           ))}
         <span className="text-sm text-ink-muted">
           {categoryLabel(data.category)}
+          {data.asset && (
+            <span className="ml-2 rounded-sm bg-surface-raised px-1.5 py-0.5 text-xs font-medium text-ink">
+              Asset
+            </span>
+          )}
         </span>
       </div>
 

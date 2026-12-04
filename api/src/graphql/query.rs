@@ -2982,7 +2982,7 @@ impl From<db::TaxLabel> for TaxLabelType {
 ///   default 100) is the share that was for the business, scaling what the
 ///   GST report counts; `gstNotClaimable` marks GST that was paid but can't
 ///   be claimed back (entertainment, or bought before GST registration);
-///   `distanceKm` is refused.
+///   `asset` marks a depreciating asset; `distanceKm` is refused.
 /// - A vehicle trip (`VEHICLE_KM`): `distanceKm` (a decimal string, ≤ 1 dp,
 ///   `0 < d ≤ 5000`) and `description` (the trip's business purpose) are
 ///   required; `supplier`/`amountCents`/`gstCents` are refused — the
@@ -3005,6 +3005,9 @@ pub struct ExpenseInput {
     pub business_use_percent: Option<i32>,
     #[graphql(default)]
     pub gst_not_claimable: bool,
+    /// A depreciating asset (purchases only) — see `Expense.asset`.
+    #[graphql(default)]
+    pub asset: bool,
     pub distance_km: Option<String>,
 }
 
@@ -3104,6 +3107,14 @@ impl<A: App + HasDb + Send + Sync + 'static> Expense<A> {
             }
         )
     }
+    /// A depreciating asset: something durable bought for the business
+    /// rather than a running cost. Left out of the expense totals and
+    /// listed separately for the accountant to write off or depreciate;
+    /// a capital purchase (G10) in the GST report. Always `false` for a
+    /// trip.
+    async fn asset(&self) -> bool {
+        self.rec.is_asset()
+    }
     /// The business-schedule line it's reported under, from its category.
     async fn tax_label(&self) -> TaxLabelType {
         self.rec.fields.category.tax_label().into()
@@ -3116,7 +3127,9 @@ impl<A: App + HasDb + Send + Sync + 'static> Expense<A> {
         Ok(self.rec.claimable_gst_cents(registered))
     }
     /// The income-tax deduction: the business share of `amountCents`, less
-    /// `claimableGstCents`. For a trip, `amountCents`.
+    /// `claimableGstCents`. For a trip, `amountCents`. For an `asset`, the
+    /// business share of its cost — for the accountant to write off or
+    /// depreciate, not necessarily this year's deduction.
     async fn deductible_cents(&self, ctx: &Context<'_>) -> Result<i64> {
         let registered = instance_gst_registered::<A>(ctx, &self.rec.instance_id).await?;
         Ok(self.rec.deductible_cents(registered))
@@ -4195,6 +4208,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             sales_cents: summary.sales_cents,
             gst_on_sales_cents: summary.gst_on_sales_cents,
             purchases_cents: summary.purchases_cents,
+            capital_purchases_cents: summary.capital_purchases_cents,
             gst_on_purchases_cents: summary.gst_on_purchases_cents,
             invoice_count: summary.invoice_count as i32,
             credit_note_count: summary.credit_note_count as i32,
