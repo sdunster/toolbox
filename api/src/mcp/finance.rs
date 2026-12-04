@@ -37,7 +37,16 @@
 //! `setNextInvoiceNumber`/`setNextCreditNoteNumber` and `setNumberFormat`
 //! (owner-level instance settings — change them in the web app;
 //! `finalize_invoice`'s and `issue_credit_note`'s `number` cover what an import
-//! needs), receipt files, and the raw invoice snapshot.
+//! needs), and the raw invoice snapshot.
+//!
+//! **Receipts** take two tools around an upload the agent makes itself:
+//! `create_expense_receipt_upload` returns a short-lived presigned PUT (the
+//! same `createExpenseReceiptUpload` the web app uses), the agent PUTs the
+//! file there with the `Content-Type` it named, and
+//! `attach_expense_receipt` attaches the key. The tools accept only
+//! `RECEIPT_CONTENT_TYPES` (checked again on attach); the server checks the
+//! upload exists, is at most 20 MB, and belongs to that expense. Detaching
+//! and downloading stay in the web app.
 //!
 //! Money is integers: `unitPriceCents` is GST-exclusive cents, and a quantity is
 //! a decimal **string** with at most 2 decimal places (`"1.5"`) that only the
@@ -98,6 +107,21 @@ const EXPENSE_CATEGORIES: [&str; 23] = [
     "POSTAGE_FREIGHT",
     "OTHER",
 ];
+
+/// The receipt file types the MCP tools accept — what the web app's file
+/// picker offers (`image/*,application/pdf`), narrowed to formats a receipt
+/// realistically comes in.
+const RECEIPT_CONTENT_TYPES: [&str; 6] = [
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/heic",
+    "image/webp",
+    "image/gif",
+];
+
+/// How long `create_expense_receipt_upload`'s URL lasts, for its output.
+const RECEIPT_UPLOAD_EXPIRY_SECS: u64 = crate::storage::PRESIGN_EXPIRY.as_secs();
 
 const EXPENSE_WRITE_DESCRIPTION: &str = "Record an expense in a FINANCE instance, \
      optionally against one of its projects. Two shapes, chosen by `category`: a PURCHASE \
@@ -585,6 +609,67 @@ pub fn catalogue() -> Vec<Value> {
             },
             "outputSchema": wrap("deletedId", json!({ "type": "string" })),
             "annotations": { "title": "Delete expense", "destructiveHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "create_expense_receipt_upload",
+            "title": "Start a receipt upload",
+            "description": format!(
+                "Step 1 of attaching a receipt file to an expense in a FINANCE instance. \
+                 Returns `uploadUrl`, a presigned URL that EXPIRES IN {} MINUTES, and the \
+                 `key` to pass to attach_expense_receipt. Upload the file yourself with an \
+                 HTTP PUT to `uploadUrl`: the raw file bytes as the body and a `Content-Type` \
+                 header exactly equal to the `contentType` you gave here (the URL is signed \
+                 for it, so a different header is rejected). Then call attach_expense_receipt \
+                 (step 2) — an upload isn't on the expense until it's attached. `contentType` \
+                 must be one of the listed types, and is checked again on attach; the file must \
+                 be at most 20 MB, and an expense holds at most {} receipts. If the URL has \
+                 expired, call this again for a new one. Sends no email.",
+                RECEIPT_UPLOAD_EXPIRY_SECS / 60,
+                crate::db::MAX_EXPENSE_RECEIPTS
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expenseId": { "type": "string" },
+                    "filename": { "type": "string", "description": "The file's name, e.g. \"2026-10-27_jb-hifi.pdf\". Unsafe characters are replaced." },
+                    "contentType": { "type": "string", "enum": RECEIPT_CONTENT_TYPES },
+                },
+                "required": ["expenseId", "filename", "contentType"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Pass to attach_expense_receipt." },
+                    "uploadUrl": { "type": "string", "description": "PUT the file here." },
+                    "method": { "type": "string" },
+                    "headers": { "type": "object", "description": "Headers the PUT must send." },
+                    "expiresInSeconds": { "type": "integer" },
+                },
+            },
+            "annotations": { "title": "Start a receipt upload", "idempotentHint": false, "openWorldHint": false },
+        }),
+        json!({
+            "name": "attach_expense_receipt",
+            "title": "Attach an uploaded receipt",
+            "description": "Step 2 of attaching a receipt: after PUTting the file to the \
+                `uploadUrl` from create_expense_receipt_upload, attach it to the expense with \
+                the returned `key` and the same `contentType`. Adds it to the expense's \
+                receipts (it doesn't replace earlier ones). Refused if the file \
+                hasn't been uploaded (or the URL expired before it was), is over 20 MB, its \
+                `contentType` isn't one of the listed types, the key came from a different \
+                expense, or it's already attached. Removing a receipt is done in the web app. \
+                Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expenseId": { "type": "string" },
+                    "key": { "type": "string", "description": "From create_expense_receipt_upload." },
+                    "contentType": { "type": "string", "enum": RECEIPT_CONTENT_TYPES },
+                },
+                "required": ["expenseId", "key", "contentType"],
+            },
+            "outputSchema": wrap("expense", expense_schema()),
+            "annotations": { "title": "Attach an uploaded receipt", "idempotentHint": false },
         }),
         json!({
             "name": "get_vehicle_km_summary",
@@ -1298,6 +1383,9 @@ where
                 "deleteExpense",
                 "deletedId",
             )
+        }
+        "create_expense_receipt_upload" | "attach_expense_receipt" => {
+            receipt_tool(ctx, name, arguments).await
         }
         "get_vehicle_km_summary" => {
             let Some(instance_id) = string_arg(arguments, "instanceId") else {
@@ -2166,6 +2254,72 @@ where
         "expenses",
         "expenses",
     )
+}
+
+/// The receipt tools' `contentType`, if it's one they accept.
+fn receipt_content_type(arguments: &Value) -> Result<&str, ToolOutcome> {
+    match string_arg(arguments, "contentType") {
+        None => Err(missing_argument("contentType")),
+        Some(t) if RECEIPT_CONTENT_TYPES.contains(&t) => Ok(t),
+        Some(t) => Err(ToolOutcome::error(format!(
+            "A receipt must be one of {} (got \"{t}\")",
+            RECEIPT_CONTENT_TYPES.join(", ")
+        ))),
+    }
+}
+
+async fn receipt_tool<A>(ctx: &ToolContext<'_, A>, name: &str, arguments: &Value) -> ToolOutcome
+where
+    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
+{
+    let Some(expense_id) = string_arg(arguments, "expenseId") else {
+        return missing_argument("expenseId");
+    };
+    let content_type = match receipt_content_type(arguments) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if name == "create_expense_receipt_upload" {
+        let Some(filename) = string_arg(arguments, "filename") else {
+            return missing_argument("filename");
+        };
+        match ctx
+            .run(
+                "mutation McpReceiptUpload($id: ID!, $filename: String!, $contentType: String!) { \
+                 createExpenseReceiptUpload(expenseId: $id, filename: $filename, \
+                 contentType: $contentType) { key uploadUrl } }",
+                json!({ "id": expense_id, "filename": filename, "contentType": content_type }),
+            )
+            .await
+        {
+            Err(e) => ToolOutcome::Error(e),
+            Ok(mut data) => {
+                let mut upload = data["createExpenseReceiptUpload"].take();
+                upload["method"] = json!("PUT");
+                upload["headers"] = json!({ "Content-Type": content_type });
+                upload["expiresInSeconds"] = json!(RECEIPT_UPLOAD_EXPIRY_SECS);
+                ToolOutcome::Ok(upload)
+            }
+        }
+    } else {
+        let Some(key) = string_arg(arguments, "key") else {
+            return missing_argument("key");
+        };
+        let doc = format!(
+            "mutation McpAttachReceipt($id: ID!, $key: String!, $contentType: String!) {{ \
+             attachExpenseReceipt(expenseId: $id, key: $key, contentType: $contentType) \
+             {{ {EXPENSE_FIELDS} }} }}"
+        );
+        rename(
+            ctx.run(
+                &doc,
+                json!({ "id": expense_id, "key": key, "contentType": content_type }),
+            )
+            .await,
+            "attachExpenseReceipt",
+            "expense",
+        )
+    }
 }
 
 async fn write_expense<A>(ctx: &ToolContext<'_, A>, name: &str, arguments: &Value) -> ToolOutcome

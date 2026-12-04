@@ -6139,9 +6139,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     }
 
     /// Attach an uploaded receipt (a key from `createExpenseReceiptUpload`
-    /// for this same expense) to the expense, replacing any earlier one.
-    /// Refused for a key belonging to another expense, a file that wasn't
-    /// uploaded, or one over 20 MB.
+    /// for this same expense) to the expense, after any earlier ones (at most
+    /// `db::MAX_EXPENSE_RECEIPTS`). Refused for a key belonging to another
+    /// expense, a file that wasn't uploaded, one over 20 MB, or one already
+    /// attached.
     async fn attach_expense_receipt(
         &self,
         ctx: &Context<'_>,

@@ -706,6 +706,10 @@ local setup, and `SCHEMA.md` for the data model.
   `set_ticket_status` on a close or reopen). Attachments are deliberately not exposed.
   The finance tools (`mcp/finance.rs`) are refused for a support instance by the resolvers'
   own kind check; only `send_invoice`/`send_credit_note` send email, and say so in capitals.
+  Receipts are two tools around an upload the agent makes itself:
+  `create_expense_receipt_upload` returns the 15-minute presigned PUT (`createExpenseReceiptUpload`)
+  and `attach_expense_receipt` attaches the key; both accept only `RECEIPT_CONTENT_TYPES` (PDF and
+  common image types), and attaching keeps every existing check. Detaching stays in the web app.
   `finalize_invoice` and `issue_credit_note` are strictly irreversible, so their descriptions say
   so, they are annotated destructive, and they require an explicit date (no default); the
   owner-level `updateFinanceSettings`/`setNextInvoiceNumber`/`setNextCreditNoteNumber`/

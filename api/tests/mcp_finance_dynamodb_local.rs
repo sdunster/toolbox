@@ -9,6 +9,8 @@
 //!     including keeping a project's brand; `list_brands`;
 //!   - expenses: a purchase and a cents-per-km trip, update/delete, and the
 //!     caller's financial-year km summary;
+//!   - receipts: a presigned upload, then attach (type, upload and ownership
+//!     checked);
 //!   - the boundaries: a superuser without a membership sees nothing (and
 //!     someone else's invoice looks exactly like a missing one), and a support
 //!     instance is refused by the resolver's own kind check.
@@ -696,6 +698,8 @@ async fn finance_tools_are_listed_and_finalize_warns() {
         "create_expense",
         "update_expense",
         "delete_expense",
+        "create_expense_receipt_upload",
+        "attach_expense_receipt",
         "get_vehicle_km_summary",
     ] {
         assert!(tools.iter().any(|t| t["name"] == expected), "{expected}");
@@ -832,6 +836,117 @@ async fn expenses_and_vehicle_km() {
             &w.support_token,
             "list_expenses",
             json!({"instanceId": w.support_instance}),
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn receipts_upload_then_attach() {
+    use toolbox::storage::Handler as _;
+    let Some(w) = world().await else { return };
+    let t = &w.member_token;
+    let expense = |supplier: &'static str| {
+        let w = &w;
+        async move {
+            id(&call_tool(
+                &w.f,
+                &w.member_token,
+                "create_expense",
+                json!({"instanceId": w.instance, "date": "2026-10-27",
+                       "category": "TOOLS_EQUIPMENT", "supplier": supplier,
+                       "amountCents": 2_200}),
+            )
+            .await
+            .unwrap()["expense"])
+        }
+    };
+    let expense_id = expense("Fictional Electronics").await;
+    let other_id = expense("Fictional Hardware").await;
+
+    // Only receipt file types.
+    let refused = call_tool(
+        &w.f,
+        t,
+        "create_expense_receipt_upload",
+        json!({"expenseId": expense_id, "filename": "x.html", "contentType": "text/html"}),
+    )
+    .await;
+    assert!(refused.unwrap_err().contains("must be one of"));
+
+    let upload = call_tool(
+        &w.f,
+        t,
+        "create_expense_receipt_upload",
+        json!({"expenseId": expense_id, "filename": "receipt.pdf",
+               "contentType": "application/pdf"}),
+    )
+    .await
+    .unwrap();
+    let key = upload["key"].as_str().unwrap().to_string();
+    assert!(key.ends_with("/receipt.pdf"), "{key}");
+    assert!(upload["uploadUrl"].as_str().is_some());
+    assert_eq!(upload["method"], "PUT");
+    assert_eq!(upload["headers"]["Content-Type"], "application/pdf");
+    assert_eq!(upload["expiresInSeconds"], 900);
+
+    let attach = |expense_id: &str, content_type: &str| json!({"expenseId": expense_id, "key": key, "contentType": content_type});
+    // Not uploaded yet.
+    let r = call_tool(
+        &w.f,
+        t,
+        "attach_expense_receipt",
+        attach(&expense_id, "application/pdf"),
+    )
+    .await;
+    assert!(r.unwrap_err().contains("finished uploading"));
+
+    w.f.app
+        .storage
+        .put_bytes(&key, b"%PDF-1.4 receipt", "application/pdf")
+        .await
+        .unwrap();
+    // Type checked on attach too; another expense can't claim the upload.
+    let r = call_tool(
+        &w.f,
+        t,
+        "attach_expense_receipt",
+        attach(&expense_id, "text/plain"),
+    )
+    .await;
+    assert!(r.is_err());
+    let r = call_tool(
+        &w.f,
+        t,
+        "attach_expense_receipt",
+        attach(&other_id, "application/pdf"),
+    )
+    .await;
+    assert!(r.is_err());
+
+    let attached = call_tool(
+        &w.f,
+        t,
+        "attach_expense_receipt",
+        attach(&expense_id, "application/pdf"),
+    )
+    .await
+    .unwrap();
+    let receipts = attached["expense"]["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["filename"], "receipt.pdf");
+    assert_eq!(receipts[0]["contentType"], "application/pdf");
+    assert_eq!(receipts[0]["size"], 16);
+
+    // A superuser without a membership can't start an upload.
+    assert!(
+        call_tool(
+            &w.f,
+            &w.outsider_token,
+            "create_expense_receipt_upload",
+            json!({"expenseId": expense_id, "filename": "r.pdf",
+                   "contentType": "application/pdf"}),
         )
         .await
         .is_err()
