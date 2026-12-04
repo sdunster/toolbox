@@ -340,7 +340,9 @@ impl<A: App + HasDb + Send + Sync + 'static> ClientReceivable<A> {
     }
 }
 
-/// `Project.financials`. Everything GST-exclusive except where named.
+/// `Project.financials`. Everything GST-exclusive except where named —
+/// and `expensesCents`, which is what the expenses cost net of the GST
+/// claimed back (the full amount for a business not registered for GST).
 #[derive(SimpleObject, Clone, Debug)]
 pub struct ProjectFinancialsInfo {
     /// Finalized invoices, net of credit notes.

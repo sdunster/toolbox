@@ -2156,7 +2156,9 @@ type MutationRoot {
 	sendCreditNote(creditNoteId: ID!, input: SendDocumentInput! = {to: [], cc: [], message: null}): CreditNote!
 	"""
 	Re-bill an expense to its project's client: create an UNBILLED
-	billable item for its GST-exclusive cost plus `markupPercent`
+	billable item for its cost (what was paid less the GST claimed back
+	— `db::Expense::cost_cents`; the full amount for a business not
+	registered for GST) plus `markupPercent`
 	(default 0, at most 1000, 2 dp), dated like the expense, linked to it
 	so it can't be billed twice. `description` defaults to the
 	expense's category and supplier. `gstFree` (default `false`) marks
@@ -2341,7 +2343,9 @@ type Project {
 }
 
 """
-`Project.financials`. Everything GST-exclusive except where named.
+`Project.financials`. Everything GST-exclusive except where named —
+and `expensesCents`, which is what the expenses cost net of the GST
+claimed back (the full amount for a business not registered for GST).
 """
 type ProjectFinancialsInfo {
 	"""

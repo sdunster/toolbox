@@ -1985,7 +1985,8 @@ impl<A: App + HasDb + Send + Sync + 'static> Project<A> {
                 },
             )
             .await?;
-        Ok(report::project_financials(&invoices, &expenses, &unbilled).into())
+        let registered = instance_gst_registered::<A>(ctx, &self.rec.instance_id).await?;
+        Ok(report::project_financials(&invoices, &expenses, &unbilled, registered).into())
     }
     async fn archived(&self) -> bool {
         self.rec.archived

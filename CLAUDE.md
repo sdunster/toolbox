@@ -502,7 +502,8 @@ local setup, and `SCHEMA.md` for the data model.
   and an archived project takes no *new* expenses. Every expense can be edited; one can be deleted
   unless it has been re-billed (below).
   - **Re-billing (`rebillExpense`) passes an expense on to its project's client** as a new UNBILLED
-    billable item: its GST-exclusive cost (`Expense::amount_ex_gst_cents`) plus an optional markup
+    billable item: its cost to the business (`Expense::cost_cents` — what was paid less the GST
+    claimed back, so ex-GST only when that GST comes back) plus an optional markup
     (basis points, `finance::parse_markup_basis_points`), dated like the expense. The item's
     `source_expense_id` and the expense's `billable_item_id` are written together in one
     transaction (`db::Handler::rebill_expense`), conditioned on the expense not already being

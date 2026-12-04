@@ -269,7 +269,9 @@ pub struct ProjectFinancials {
     pub paid_cents: i64,
     /// Still owed across the project's invoices (never negative).
     pub outstanding_cents: i64,
-    /// Expenses on the project, before GST.
+    /// What the project's expenses cost: what was paid, less the GST
+    /// claimed back ([`db::Expense::cost_cents`]) — ex-GST for a
+    /// GST-registered business, the full amount otherwise.
     pub expenses_cents: i64,
     /// Billable items not yet on any invoice, before GST.
     pub unbilled_cents: i64,
@@ -277,10 +279,12 @@ pub struct ProjectFinancials {
     pub profit_cents: i64,
 }
 
+/// `gst_registered` is the instance's; it decides what an expense cost.
 pub fn project_financials(
     invoices: &[db::Invoice],
     expenses: &[db::Expense],
     unbilled_items: &[db::BillableItem],
+    gst_registered: bool,
 ) -> ProjectFinancials {
     let mut out = ProjectFinancials::default();
     for inv in invoices
@@ -294,7 +298,7 @@ pub fn project_financials(
         out.paid_cents += inv.paid_cents();
         out.outstanding_cents += inv.balance_cents().max(0);
     }
-    out.expenses_cents = expenses.iter().map(db::Expense::amount_ex_gst_cents).sum();
+    out.expenses_cents = expenses.iter().map(|e| e.cost_cents(gst_registered)).sum();
     out.unbilled_cents = unbilled_items
         .iter()
         .map(db::BillableItem::amount_cents)
@@ -499,7 +503,7 @@ mod tests {
         inv.credited_gst_cents = 100;
         inv.payments = vec![payment("2026-07-10", 4_000)];
         let expenses = [purchase("2026-07-02", 2_200, Some(200))];
-        let f = project_financials(&[inv], &expenses, &[]);
+        let f = project_financials(&[inv], &expenses, &[], true);
         assert_eq!(f.invoiced_cents, 9_000);
         assert_eq!(f.invoiced_incl_gst_cents, 9_900);
         assert_eq!(f.paid_cents, 4_000);

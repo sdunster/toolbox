@@ -12,7 +12,8 @@
 //!     invisible to non-members;
 //!   - `sendInvoice` mails the client with the PDF attached and records it;
 //!   - `rebillExpense` makes a linked item once; deleting the item frees the
-//!     expense; a re-billed expense can't be deleted;
+//!     expense; a re-billed expense can't be deleted; a business not
+//!     registered for GST re-bills (and costs a project) the full amount;
 //!   - expense receipts: upload key scoped to the expense, attach, download;
 //!   - GST-free lines are left out of the GST; a project's default rate
 //!     fills an omitted unit price;
@@ -191,6 +192,11 @@ impl World {
 /// A GST-registered finance instance with 30-day terms, one agent, and one
 /// project with a client email and a default rate.
 async fn setup(label: &str) -> Option<World> {
+    setup_with_gst(label, true).await
+}
+
+/// [`setup`], with the instance registered for GST or not.
+async fn setup_with_gst(label: &str, gst_registered: bool) -> Option<World> {
     let prefix = local_db_prefix().await?;
     let db = dynamodb::Handler::new(&prefix, false).await;
     let instance = db
@@ -213,7 +219,7 @@ async fn setup(label: &str) -> Option<World> {
             business_phone: None,
             business_email: Some("accounts@fictional.example"),
             payment_details: Some("BSB 000-000 Acc 00000000"),
-            gst_registered: true,
+            gst_registered,
             currency: None,
             payment_terms_days: Some(30),
         },
@@ -814,6 +820,42 @@ async fn rebilling_an_expense_links_one_item_at_a_time() {
     let loose = expense(&w, None).await;
     let r = w.run(rebill, json!({ "id": loose })).await;
     assert!(error_message(&r).contains("on a project"));
+}
+
+#[tokio::test]
+async fn an_unregistered_business_rebills_and_costs_the_gst_it_paid() {
+    let _ = require_local_db!();
+    let Some(w) = setup_with_gst("rebill-nogst", false).await else {
+        return;
+    };
+    let id = expense(&w, Some(&w.project_id)).await; // 110.00 incl. 10.00 GST
+    let r = w
+        .run(
+            "mutation($id: ID!) { rebillExpense(expenseId: $id) { unitPriceCents } }",
+            json!({ "id": id }),
+        )
+        .await;
+    // The GST never comes back, so it's passed on as part of the cost.
+    assert_eq!(data(&r, "rebillExpense.unitPriceCents"), json!(11_000));
+
+    let r = w
+        .run(
+            "query($id: ID!) { project(id: $id) { financials { expensesCents } } }",
+            json!({ "id": w.project_id }),
+        )
+        .await;
+    assert_eq!(data(&r, "project.financials.expensesCents"), json!(11_000));
+
+    let r = w
+        .run(
+            "query($i: ID!) { expenses(instanceId: $i) { edges { node { claimableGstCents deductibleCents taxLabel } } } }",
+            json!({ "i": w.instance_id }),
+        )
+        .await;
+    let node = &data(&r, "expenses.edges")[0]["node"];
+    assert_eq!(node["claimableGstCents"], json!(0));
+    assert_eq!(node["deductibleCents"], json!(11_000));
+    assert_eq!(node["taxLabel"], json!("COST_OF_SALES"));
 }
 
 #[tokio::test]

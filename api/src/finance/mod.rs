@@ -172,10 +172,12 @@ pub fn parse_markup_basis_points(raw: &str) -> Result<i64, String> {
     Ok(bp)
 }
 
-/// What re-billing an expense charges, GST-exclusive: its own ex-GST cost
-/// plus `markup_basis_points`, rounded half-up to the cent.
-pub fn rebill_unit_price_cents(expense_ex_gst_cents: i64, markup_basis_points: i64) -> i64 {
-    report::apportion(expense_ex_gst_cents, 10_000 + markup_basis_points, 10_000)
+/// What re-billing an expense charges, GST-exclusive: its cost to the
+/// business (`db::Expense::cost_cents` — ex-GST only where the GST comes
+/// back on the BAS) plus `markup_basis_points`, rounded half-up to the
+/// cent.
+pub fn rebill_unit_price_cents(expense_cost_cents: i64, markup_basis_points: i64) -> i64 {
+    report::apportion(expense_cost_cents, 10_000 + markup_basis_points, 10_000)
 }
 
 #[cfg(test)]

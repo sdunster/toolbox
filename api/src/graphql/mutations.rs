@@ -5956,7 +5956,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     }
 
     /// Re-bill an expense to its project's client: create an UNBILLED
-    /// billable item for its GST-exclusive cost plus `markupPercent`
+    /// billable item for its cost (what was paid less the GST claimed back
+    /// — `db::Expense::cost_cents`; the full amount for a business not
+    /// registered for GST) plus `markupPercent`
     /// (default 0, at most 1000, 2 dp), dated like the expense, linked to it
     /// so it can't be billed twice. `description` defaults to the
     /// expense's category and supplier. `gstFree` (default `false`) marks
@@ -5997,8 +5999,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         }
         let markup = finance::parse_markup_basis_points(markup_percent.as_deref().unwrap_or(""))
             .map_err(|e| anyhow!(e))?;
+        let registered =
+            super::query::instance_gst_registered::<A>(ctx, &expense.instance_id).await?;
         let unit_price_cents =
-            finance::rebill_unit_price_cents(expense.amount_ex_gst_cents(), markup);
+            finance::rebill_unit_price_cents(expense.cost_cents(registered), markup);
         finance::validate_unit_price_cents(unit_price_cents).map_err(|e| anyhow!(e))?;
         let description = match description
             .as_deref()

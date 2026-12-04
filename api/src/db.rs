@@ -1324,6 +1324,16 @@ impl Expense {
         }
     }
 
+    /// What the expense really cost the business: what was paid, less the
+    /// GST claimed back on the BAS. That's the ex-GST amount for a
+    /// GST-registered business's ordinary purchase, but the full amount
+    /// when the business isn't registered or the GST can't be claimed
+    /// (entertainment) — GST that never comes back is part of the cost.
+    /// What re-billing passes on and what a project's expenses total.
+    pub fn cost_cents(&self, gst_registered: bool) -> i64 {
+        self.total_cents() - self.claimable_gst_cents(gst_registered)
+    }
+
     /// The income-tax deduction: the business share of what was paid,
     /// less the GST claimed back on the BAS (claiming it twice would be
     /// double-dipping). For a business that isn't registered for GST that's
@@ -4075,6 +4085,28 @@ mod tests {
         for l in TaxLabel::ALL {
             assert!(labels.contains(&l), "{l:?} has no category");
         }
+    }
+
+    #[test]
+    fn cost_is_what_was_paid_less_gst_claimed_back() {
+        let materials = expense(ExpenseDetail::Purchase {
+            supplier: "Hardware Co".into(),
+            total_cents: 11_000,
+            gst_cents: Some(1_000),
+            business_use_percent: None,
+            gst_not_claimable: false,
+        });
+        assert_eq!(materials.cost_cents(true), 10_000);
+        assert_eq!(materials.cost_cents(false), 11_000);
+        let lunch = expense(ExpenseDetail::Purchase {
+            supplier: "Cafe".into(),
+            total_cents: 2_200,
+            gst_cents: Some(200),
+            business_use_percent: None,
+            gst_not_claimable: true,
+        });
+        // Registered, but this GST never comes back.
+        assert_eq!(lunch.cost_cents(true), 2_200);
     }
 
     #[test]

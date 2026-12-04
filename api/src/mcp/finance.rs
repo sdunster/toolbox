@@ -973,7 +973,8 @@ pub fn catalogue() -> Vec<Value> {
             "name": "rebill_expense",
             "title": "Re-bill expense to client",
             "description": "Pass an expense on to its project's client: creates an UNBILLED \
-                billable item for the expense's GST-exclusive cost plus `markupPercent` (default \
+                billable item for the expense's cost (ex GST when the business claims the GST back; \
+                 the full amount when it isn't registered for GST) plus `markupPercent` (default \
                 0), dated like the expense and linked to it so it can't be billed twice. \
                 `description` defaults to the category and supplier. Refused for an expense \
                 with no project or one already re-billed. Sends no email.",

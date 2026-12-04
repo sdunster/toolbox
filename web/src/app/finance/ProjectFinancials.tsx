@@ -74,11 +74,7 @@ function Content({ id, currency }: { id: string; currency: string }) {
         tone={f.outstandingCents > 0 ? "bad" : undefined}
       />
       <Stat label="Unbilled" cents={f.unbilledCents} currency={currency} />
-      <Stat
-        label="Expenses (ex GST)"
-        cents={f.expensesCents}
-        currency={currency}
-      />
+      <Stat label="Expenses" cents={f.expensesCents} currency={currency} />
       <Stat
         label="Profit"
         cents={f.profitCents}
