@@ -31,14 +31,16 @@ use crate::suppression;
 
 use super::auth::{AuthGuard, AuthRequirement, is_member, is_owner};
 use super::error::ApiError;
-use super::finance::{CreditNote, CreditNoteInput, RecordPaymentInput, SendDocumentInput};
+use super::finance::{
+    CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
+};
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
     Client, ClientInput, CreateProjectInput, CreatedApiToken, Expense, ExpenseInput,
     FinanceSettingsInput, InboundAddressInfo, Instance, InstanceKindType, Invoice, MembershipInfo,
     MembershipRoleType, NotificationSettingsInput, PasskeyInfo, Project, SaveBroadcastDraftInput,
     SendBroadcastInput, Ticket, TicketMessage, TicketStatusType, UpdateProjectInput, User,
-    draft_invoice_snapshot, load_invoice_parties,
+    draft_invoice_snapshot, load_invoice_parties, require_finance_instance,
 };
 
 /// One code per address per this many seconds — cheap anti-spam for
@@ -5668,6 +5670,82 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             .storage()
             .presign_get_download(&key, &filename)
             .await
+    }
+
+    /// The tax-year workbook for a sole trader's accountant: one financial
+    /// year (`financialYear` is the year it starts in — `2025` is 1 July
+    /// 2025 – 30 June 2026) as an `.xlsx` — a Summary by the lines of the
+    /// ATO's Business and professional items schedule, then the sales,
+    /// payments, credit notes, debtors, expenses, assets and vehicle km
+    /// behind it (`finance::tax_year`, `finance::workbook`). `basis`
+    /// (default `CASH`) decides how income is counted. Returns a presigned
+    /// download URL.
+    ///
+    /// Member; a support instance is rejected. Never filtered by brand —
+    /// one ABN, one return; rows carry a brand column instead when the
+    /// instance has more than one. A mutation, like `downloadInvoicePdf`,
+    /// because it writes: the file is rendered afresh on every call and
+    /// stored under `exports/`, which the bucket expires after a day.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn download_tax_workbook(
+        &self,
+        _ctx: &Context<'_>,
+        instance_id: ID,
+        financial_year: i32,
+        #[graphql(default_with = "ReportBasisType::Cash")] basis: ReportBasisType,
+    ) -> Result<String> {
+        let app = &*self.app;
+        let instance = require_finance_instance(app, &instance_id).await?;
+        let year = finance::tax_year::FinancialYear::new(financial_year).map_err(|e| anyhow!(e))?;
+        let invoices = app
+            .db()
+            .list_all_finalized_invoices(db::InvoiceScope::Instance(&instance.id))
+            .await?;
+        let credit_notes = app
+            .db()
+            .list_all_credit_notes(db::CreditNoteScope::Instance(&instance.id))
+            .await?;
+        let expenses = app
+            .db()
+            .list_expenses_in_range(&instance.id, &year.from(), &year.to())
+            .await?;
+        let directory = finance::csv::Directory {
+            projects: app
+                .db()
+                .list_projects_by_instance(&instance.id)
+                .await?
+                .into_iter()
+                .map(|p| (p.id.clone(), p))
+                .collect(),
+            clients: app
+                .db()
+                .list_clients_by_instance(&instance.id)
+                .await?
+                .into_iter()
+                .map(|c| (c.id.clone(), c))
+                .collect(),
+        };
+        let report = finance::tax_year::build(finance::tax_year::Inputs {
+            year,
+            basis: basis.into(),
+            instance: &instance,
+            invoices: &invoices,
+            credit_notes: &credit_notes,
+            expenses: &expenses,
+            directory: &directory,
+        });
+        let bytes = finance::workbook::render(&report)
+            .map_err(|e| anyhow!("Failed to build the workbook: {e}"))?;
+        let filename = finance::workbook::filename(&report);
+        let key = format!("exports/{}/{}/{filename}", instance.id, nanoid::nanoid!());
+        app.storage()
+            .put_bytes(
+                &key,
+                &bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+            .await?;
+        app.storage().presign_get_download(&key, &filename).await
     }
 
     /// **Irreversible.** Issue a credit note (an adjustment note, when the

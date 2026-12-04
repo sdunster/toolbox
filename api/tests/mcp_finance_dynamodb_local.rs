@@ -1109,6 +1109,22 @@ async fn payments_credit_notes_sending_and_reports() {
     .unwrap()["report"]
         .clone();
     assert_eq!(report["salesCents"], 11_000);
+    let workbook = call_tool(
+        &w.f,
+        t,
+        "get_tax_workbook_url",
+        json!({"instanceId": w.instance, "financialYear": 2026}),
+    )
+    .await
+    .unwrap()["url"]
+        .clone();
+    assert!(
+        workbook
+            .as_str()
+            .unwrap()
+            .contains("Tax-Workbook-FY2026-27.xlsx"),
+        "{workbook}"
+    );
     let csv = call_tool(
         &w.f,
         t,

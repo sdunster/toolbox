@@ -23,6 +23,7 @@ import { presetPeriods } from "../../lib/periods";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { InstanceBrandFilter } from "./BrandSelect";
+import { TaxWorkbookCard } from "./TaxWorkbookCard";
 
 const gstQuery = graphql`
   query ReportsPageGstQuery(
@@ -401,6 +402,8 @@ function Content({ instanceId, slug }: { instanceId: string; slug: string }) {
 
   return (
     <div className="flex max-w-5xl flex-col gap-6">
+      <TaxWorkbookCard instanceId={instanceId} today={localToday()} />
+
       <Card>
         <h2 className="mb-4 text-sm font-semibold tracking-wide text-ink-muted uppercase">
           Period
@@ -525,7 +528,8 @@ function Content({ instanceId, slug }: { instanceId: string; slug: string }) {
 }
 
 /**
- * `/app/reports` — the money side of a finance instance: the GST/BAS
+ * `/app/reports` — the money side of a finance instance: the tax-year
+ * workbook for the accountant, the GST/BAS
  * figures for a period (cash or accrual), CSV exports for the same period,
  * and what clients owe now, aged by days past due — for the whole business,
  * or (once it has more than one) one brand.

@@ -2150,6 +2150,23 @@ type MutationRoot {
 	"""
 	downloadInvoicePdf(invoiceId: ID!): String!
 	"""
+	The tax-year workbook for a sole trader's accountant: one financial
+	year (`financialYear` is the year it starts in — `2025` is 1 July
+	2025 – 30 June 2026) as an `.xlsx` — a Summary by the lines of the
+	ATO's Business and professional items schedule, then the sales,
+	payments, credit notes, debtors, expenses, assets and vehicle km
+	behind it (`finance::tax_year`, `finance::workbook`). `basis`
+	(default `CASH`) decides how income is counted. Returns a presigned
+	download URL.
+	
+	Member; a support instance is rejected. Never filtered by brand —
+	one ABN, one return; rows carry a brand column instead when the
+	instance has more than one. A mutation, like `downloadInvoicePdf`,
+	because it writes: the file is rendered afresh on every call and
+	stored under `exports/`, which the bucket expires after a day.
+	"""
+	downloadTaxWorkbook(instanceId: ID!, financialYear: Int!, basis: ReportBasisType! = CASH): String!
+	"""
 	**Irreversible.** Issue a credit note (an adjustment note, when the
 	invoice was a tax invoice) against a finalized invoice: numbered from
 	its own `CN-` sequence, frozen at once, and never editable or

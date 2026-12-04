@@ -820,6 +820,30 @@ pub fn catalogue() -> Vec<Value> {
             "annotations": { "title": "Get invoice PDF link", "readOnlyHint": true, "idempotentHint": true },
         }),
         json!({
+            "name": "get_tax_workbook_url",
+            "title": "Get tax-year workbook link",
+            "description": "Get a time-limited download link for a FINANCE instance's tax-year \
+                workbook (.xlsx) for its accountant: one Australian financial year \
+                (`financialYear` is the year it starts in — 2025 is 1 July 2025 to 30 June 2026), \
+                with a Summary of income, cost of sales and expenses by the lines of the ATO's \
+                Business and professional items schedule, and sheets itemising sales, payments, \
+                credit notes, debtors at 30 June, expenses, assets and vehicle km. `basis` (default \
+                CASH) decides whether income counts when paid or when invoiced. Covers the whole \
+                business (every brand). A guide for the accountant, not tax advice. \
+                The link is a presigned URL: hand it to the user, don't try to fetch it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "financialYear": { "type": "integer", "description": "The calendar year the financial year starts in, e.g. 2025 for FY 2025-26." },
+                    "basis": { "type": "string", "enum": ["CASH", "ACCRUAL"], "default": "CASH" },
+                },
+                "required": ["instanceId", "financialYear"],
+            },
+            "outputSchema": wrap("url", json!({ "type": "string" })),
+            "annotations": { "title": "Get tax-year workbook link", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
             "name": "record_invoice_payment",
             "title": "Record invoice payment",
             "description": "Record money received against a FINALIZED invoice: `amountCents` \
@@ -1487,6 +1511,28 @@ where
                 )
                 .await,
                 "downloadInvoicePdf",
+                "url",
+            )
+        }
+        "get_tax_workbook_url" => {
+            let (Some(instance_id), Some(year)) = (
+                string_arg(arguments, "instanceId"),
+                arguments.get("financialYear").and_then(Value::as_i64),
+            ) else {
+                return Some(missing_argument("instanceId/financialYear"));
+            };
+            rename(
+                ctx.run(
+                    "mutation McpTaxWorkbook($i: ID!, $y: Int!, $basis: ReportBasisType!) { \
+                     downloadTaxWorkbook(instanceId: $i, financialYear: $y, basis: $basis) }",
+                    json!({
+                        "i": instance_id,
+                        "y": year,
+                        "basis": string_arg(arguments, "basis").unwrap_or("CASH"),
+                    }),
+                )
+                .await,
+                "downloadTaxWorkbook",
                 "url",
             )
         }

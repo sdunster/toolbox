@@ -859,6 +859,40 @@ async fn an_unregistered_business_rebills_and_costs_the_gst_it_paid() {
 }
 
 #[tokio::test]
+async fn the_tax_workbook_downloads_for_members_only() {
+    let _ = require_local_db!();
+    let Some(w) = setup("workbook").await else {
+        return;
+    };
+    let _ = expense(&w, Some(&w.project_id)).await;
+    let download =
+        "mutation($i: ID!, $y: Int!) { downloadTaxWorkbook(instanceId: $i, financialYear: $y) }";
+    let r = w
+        .run(download, json!({ "i": w.instance_id, "y": 2026 }))
+        .await;
+    let url = data(&r, "downloadTaxWorkbook")
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(url.contains("exports/"), "{url}");
+    assert!(url.contains("Tax-Workbook-FY2026-27.xlsx"), "{url}");
+
+    let r = w
+        .run(download, json!({ "i": w.instance_id, "y": 20266 }))
+        .await;
+    assert!(error_message(&r).contains("financial year"), "{r:?}");
+
+    let r =
+        w.s.run(
+            download,
+            json!({ "i": w.instance_id, "y": 2026 }),
+            outsider(&w.user_id),
+        )
+        .await;
+    assert!(!r.errors.is_empty(), "a non-member is refused");
+}
+
+#[tokio::test]
 async fn receipts_attach_only_their_own_uploads() {
     let _ = require_local_db!();
     let Some(w) = setup("receipt").await else {

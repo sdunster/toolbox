@@ -61,3 +61,21 @@ export function presetPeriods(today: string): Period[] {
     },
   ];
 }
+
+/** How many financial years the picker offers, newest first. */
+const YEARS_OFFERED = 6;
+
+/**
+ * The financial years to offer on `today`: the current one and the five
+ * before it, newest first. The default is the last *finished* year — the
+ * one a tax return is being prepared for.
+ */
+export function workbookYears(today: string): {
+  years: number[];
+  defaultYear: number;
+} {
+  const [y, m] = today.split("-").map(Number);
+  const current = m >= 7 ? y : y - 1;
+  const years = Array.from({ length: YEARS_OFFERED }, (_, i) => current - i);
+  return { years, defaultYear: current - 1 };
+}

@@ -2788,7 +2788,7 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
 /// `NOT_FOUND` when missing, a plain validation error for a support
 /// instance (the caller is a real member of a real instance, just the
 /// wrong kind), like `projects`.
-async fn require_finance_instance<A: App + HasDb + Send + Sync>(
+pub(crate) async fn require_finance_instance<A: App + HasDb + Send + Sync>(
     app: &A,
     instance_id: &ID,
 ) -> Result<db::Instance> {

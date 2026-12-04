@@ -610,6 +610,21 @@ local setup, and `SCHEMA.md` for the data model.
   invoice's GST (net of credits) pro rata. Expenses count by their own date on both bases (Toolbox
   doesn't record when an expense was paid). The figures are a guide, and the UI says so. CSV cells
   starting `=`/`+`/`-`/`@` are prefixed with `'` (CSV injection); amounts are plain decimals.
+- **The tax-year workbook (`downloadTaxWorkbook`, `get_tax_workbook_url`) is the accountant's
+  pack for a sole trader's return**: one Australian financial year (`financialYear` = the year it
+  starts in) as an `.xlsx`, built in two pure steps — `finance::tax_year::build` (the figures) and
+  `finance::workbook::render` (the file, `rust_xlsxwriter`). The Summary follows the ATO's
+  Business and professional items schedule: income (GST-exclusive; cash = payments received less
+  their GST share, accrual = invoices less credit notes), then deductible expenses totalled by
+  `db::TaxLabel`, net income, and — outside the totals — assets, debtors at 30 June, vehicle km
+  and the largest client's share of income (the PSI question). **Summary figures are live
+  formulas** (`SUMIFS` on the Expenses sheet's label column) over explicit row ranges, each with
+  its value cached; if you change a sheet's columns, the formulas' column indexes move with them
+  (the optional Brand column shifts everything after it — `shift` in `render`). Never filtered by
+  brand: one ABN, one return. Rendered afresh on every call to `exports/` (expired after a day),
+  returned as a presigned link. Cells are written as typed strings and numbers, never as
+  formulas, so no CSV-style injection applies. Toolbox holds no home-office, super or
+  non-invoiced income — the Notes sheet lists them for the user to supply.
 
 - **Brands: one seller, several names (`api/src/finance/brand.rs`).** A finance instance can
   issue under more than one name — e.g. a registered business name ("Positive Rate") beside the

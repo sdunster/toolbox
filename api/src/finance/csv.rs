@@ -66,6 +66,19 @@ pub struct Directory {
 }
 
 impl Directory {
+    /// The project's name and its client's name, as they're stored.
+    pub fn names(&self, project_id: Option<&str>) -> (Option<&str>, Option<&str>) {
+        match project_id.and_then(|id| self.projects.get(id)) {
+            Some(p) => (
+                Some(p.name.as_str()),
+                self.clients
+                    .get(&p.client_id)
+                    .map(|c| c.fields.name.as_str()),
+            ),
+            None => (None, None),
+        }
+    }
+
     /// The project's name and its client's name, as cells.
     fn project_cells(&self, id: Option<&str>) -> (String, String) {
         match id.and_then(|id| self.projects.get(id)) {

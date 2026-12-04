@@ -123,15 +123,10 @@ pub fn gst_summary(
         }
         Basis::Cash => {
             for inv in invoices {
-                let net_total = inv.total_cents.unwrap_or(0) - inv.credited_cents;
-                let net_gst = inv.gst_cents.unwrap_or(0) - inv.credited_gst_cents;
                 let mut counted = false;
                 for p in inv.payments.iter().filter(|p| in_range(&p.date, from, to)) {
                     out.sales_cents += p.amount_cents;
-                    // Never more GST than the invoice carries, even when
-                    // overpaid.
-                    out.gst_on_sales_cents +=
-                        apportion(p.amount_cents.min(net_total.max(0)), net_gst, net_total);
+                    out.gst_on_sales_cents += payment_gst_cents(inv, p.amount_cents);
                     out.payment_count += 1;
                     counted = true;
                 }
@@ -154,6 +149,17 @@ pub fn gst_summary(
         out.expense_count += 1;
     }
     out
+}
+
+/// The GST in a payment of `amount_cents` against `inv`, for the cash
+/// basis: the invoice's GST × amount ÷ invoice total, where total and GST
+/// are taken *net of its credit notes*, so a credited invoice's payments
+/// carry proportionally less GST. Never more GST than the invoice carries,
+/// even when overpaid.
+pub fn payment_gst_cents(inv: &db::Invoice, amount_cents: i64) -> i64 {
+    let net_total = inv.total_cents.unwrap_or(0) - inv.credited_cents;
+    let net_gst = inv.gst_cents.unwrap_or(0) - inv.credited_gst_cents;
+    apportion(amount_cents.min(net_total.max(0)), net_gst, net_total)
 }
 
 /// Whole days from `due` to `today` (both `YYYY-MM-DD`): positive when

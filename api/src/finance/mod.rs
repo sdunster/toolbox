@@ -30,7 +30,9 @@ pub mod pdf;
 pub mod report;
 pub mod send;
 pub mod snapshot;
+pub mod tax_year;
 pub mod vehicle;
+pub mod workbook;
 
 use chrono::NaiveDate;
 

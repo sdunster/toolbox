@@ -26,6 +26,11 @@
 #                                                   downloadInvoicePdf on a
 #                                                   draft — throwaway,
 #                                                   expired below.
+#   exports/{instance_id}/{nanoid}/Tax-Workbook-FY{yyyy}-{yy}.xlsx
+#                                                   a tax-year workbook,
+#                                                   rendered afresh by every
+#                                                   downloadTaxWorkbook —
+#                                                   throwaway, expired below.
 #   credit-notes/{instance_id}/{credit_note_id}/Credit-Note-CN-{n}.pdf
 #                                                   the same, for a credit
 #                                                   note — also permanent.
@@ -96,6 +101,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "mail" {
 
     filter {
       prefix = "invoice-drafts/"
+    }
+
+    expiration {
+      days = 1
+    }
+  }
+
+  # exports/ holds tax-year workbooks, the same way: rendered on demand,
+  # needed only until the presigned download is followed.
+  rule {
+    id     = "expire-exports"
+    status = "Enabled"
+
+    filter {
+      prefix = "exports/"
     }
 
     expiration {
