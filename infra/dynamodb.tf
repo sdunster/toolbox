@@ -1372,3 +1372,47 @@ resource "aws_dynamodb_table" "household_conflict" {
     projection_type = "ALL"
   }
 }
+
+# ── household_balance_check ──────────────────────────────────────────────────
+# A closing balance someone read off a statement for one account on one day.
+# `id` is `{account_id}#{date}`, so recording a day again replaces it. Whether
+# it agrees with the transactions is derived on read, never stored.
+
+resource "aws_dynamodb_table" "household_balance_check" {
+  name                        = "${var.db_prefix}_household_balance_check"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+  attribute {
+    name = "date"
+    type = "S"
+  }
+
+  # An instance's balance checks, oldest date first.
+  global_secondary_index {
+    name = "instance_id-date-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "date"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}

@@ -634,6 +634,31 @@ impl TryInto<db::HouseholdConflict> for Item {
     }
 }
 
+impl TryInto<db::HouseholdBalanceCheck> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdBalanceCheck, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdBalanceCheck missing {f}");
+        Ok(db::HouseholdBalanceCheck {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            account_id: self
+                .string_field("account_id")?
+                .ok_or_else(|| need("account_id"))?,
+            date: self.string_field("date")?.ok_or_else(|| need("date"))?,
+            balance_cents: self
+                .i64_field("balance_cents")?
+                .ok_or_else(|| need("balance_cents"))?,
+            note: self.string_field("note")?,
+            recorded_by_user_id: self.string_field("recorded_by_user_id")?,
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+        })
+    }
+}
+
 impl TryInto<db::HouseholdPerson> for Item {
     type Error = HydrationError;
     fn try_into(self) -> Result<db::HouseholdPerson, Self::Error> {
@@ -4717,6 +4742,86 @@ impl db::Handler for Handler {
             }
             start = next;
         }
+    }
+
+    // ── household_balance_check ───────────────────────────────────────────
+
+    async fn put_household_balance_check(&self, c: &db::HouseholdBalanceCheck) -> db::Result<()> {
+        self.ensure_writable()?;
+        let str_ = |v: &str| AttributeValue::S(v.to_string());
+        let mut item = HashMap::from([
+            ("id".to_string(), str_(&c.id)),
+            ("instance_id".to_string(), str_(&c.instance_id)),
+            ("account_id".to_string(), str_(&c.account_id)),
+            ("date".to_string(), str_(&c.date)),
+            (
+                "balance_cents".to_string(),
+                AttributeValue::N(c.balance_cents.to_string()),
+            ),
+            (
+                "created_at".to_string(),
+                AttributeValue::N(c.created_at.to_string()),
+            ),
+        ]);
+        if let Some(n) = &c.note {
+            item.insert("note".to_string(), str_(n));
+        }
+        if let Some(u) = &c.recorded_by_user_id {
+            item.insert("recorded_by_user_id".to_string(), str_(u));
+        }
+        let resp = self
+            .client
+            .put_item()
+            .table_name(self.table_name("household_balance_check"))
+            .set_item(Some(item))
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        record_capacity(
+            "put_household_balance_check",
+            resp.consumed_capacity(),
+            CapKind::Write,
+        );
+        Ok(())
+    }
+
+    async fn get_household_balance_checks<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdBalanceCheck>>> {
+        self.get_records_consistent("household_balance_check", ids)
+            .await
+    }
+
+    async fn list_household_balance_checks_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdBalanceCheck>> {
+        query_all("list_household_balance_checks_by_instance", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_balance_check"))
+                .index_name("instance_id-date-index")
+                .key_condition_expression("instance_id = :instance_id")
+                .expression_attribute_values(
+                    ":instance_id",
+                    AttributeValue::S(instance_id.to_string()),
+                )
+        })
+        .await
+    }
+
+    async fn delete_household_balance_check(&self, id: &str) -> db::Result<()> {
+        self.ensure_writable()?;
+        self.client
+            .delete_item()
+            .table_name(self.table_name("household_balance_check"))
+            .key("id", AttributeValue::S(id.to_string()))
+            .send()
+            .await
+            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        Ok(())
     }
 
     // ── household_fx_rate ─────────────────────────────────────────────────

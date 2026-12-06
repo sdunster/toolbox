@@ -25,8 +25,9 @@ use super::finance::{
     ProjectFinancialsInfo, ReceivablesReport, ReportBasisType,
 };
 use super::household::{
-    self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdConflict, HouseholdFxRate,
-    HouseholdImportBatch, HouseholdPerson, HouseholdTransaction,
+    self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdBalanceCheck,
+    HouseholdConflict, HouseholdFxRate, HouseholdImportBatch, HouseholdPerson,
+    HouseholdTransaction,
 };
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3841,6 +3842,26 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdAccountCoverage>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::coverage(&**app, instance_id.as_str()).await
+    }
+
+    /// Balances read off statements, each with what the imported
+    /// transactions say about it (`status`, worked out on every read) —
+    /// every account's, grouped by account and oldest first, or one's.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_balance_checks(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        account_id: Option<ID>,
+    ) -> Result<Vec<HouseholdBalanceCheck>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::list_balance_checks(
+            &**app,
+            instance_id.as_str(),
+            account_id.as_ref().map(|a| a.as_str()),
+        )
+        .await
     }
 
     /// A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,

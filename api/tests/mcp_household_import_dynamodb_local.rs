@@ -10,6 +10,8 @@
 //!   - conflicts: a reworded row (CHANGED, held back, then superseded), a
 //!     stored row missing from a later file (MISSING_IN_EXPORT, ignored),
 //!     resolutions a kind refuses, and no second resolution;
+//!   - balance checks: a recorded balance that agrees, one that doesn't,
+//!     replacing it, a day no import covers, a future day, and removal;
 //!   - not-yet-processed rows left out, and the range stopping short of them;
 //!   - refusals that write nothing: another account's number, a broken
 //!     running balance, a non-NAB account, an outsider.
@@ -430,4 +432,107 @@ async fn refusals_write_nothing() {
     .await
     .unwrap();
     assert_eq!(imports["imports"], json!([]));
+}
+
+async fn record_balance(w: &World, date: &str, cents: i64) -> Result<Value, String> {
+    call(
+        w,
+        "record_household_balance",
+        json!({"accountId": w.account, "date": date, "balanceCents": cents, "note": " statement "}),
+    )
+    .await
+    .map(|v| v["balanceCheck"].clone())
+}
+
+async fn balance_checks(w: &World) -> Vec<Value> {
+    call(
+        w,
+        "list_household_balance_checks",
+        json!({"instanceId": w.instance, "accountId": w.account}),
+    )
+    .await
+    .unwrap()["balanceChecks"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn balance_checks_follow_the_transactions() {
+    let Some(w) = world().await else { return };
+    // Nothing imported: nothing to compare with.
+    let early = record_balance(&w, "2026-01-31", 9_100).await.unwrap();
+    assert_eq!(early["status"], "UNCHECKED");
+    assert_eq!(early["note"], "statement");
+
+    let both: Vec<Row> = JAN.iter().chain(FEB.iter()).copied().collect();
+    import(&w, "jan-feb.csv", &nab_csv(NUMBER, 0, &both))
+        .await
+        .unwrap();
+
+    // The same check now agrees, without being recorded again.
+    let listed = balance_checks(&w).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["status"], "OK");
+    assert_eq!(listed[0]["expectedCents"], 9_100);
+    assert_eq!(listed[0]["differenceCents"], 0);
+
+    let wrong = record_balance(&w, "2026-02-02", 7_000).await.unwrap();
+    assert_eq!(wrong["status"], "MISMATCH");
+    assert_eq!(wrong["expectedCents"], 7_100);
+    assert_eq!(wrong["differenceCents"], -100);
+    assert!(wrong["detail"].as_str().unwrap().contains("71.00"));
+
+    // Recording the day again replaces it.
+    let fixed = record_balance(&w, "2026-02-02", 7_100).await.unwrap();
+    assert_eq!(fixed["status"], "OK");
+    assert_eq!(fixed["id"], wrong["id"]);
+
+    // After the last imported day: not called wrong.
+    let later = record_balance(&w, "2026-03-15", 1).await.unwrap();
+    assert_eq!(later["status"], "UNCHECKED");
+    assert!(later["detail"].as_str().unwrap().contains("2026-03-15"));
+
+    let err = record_balance(&w, "2099-01-01", 1).await.unwrap_err();
+    assert!(err.contains("future"), "{err}");
+
+    let dates: Vec<String> = balance_checks(&w)
+        .await
+        .iter()
+        .map(|c| c["date"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(dates, ["2026-01-31", "2026-02-02", "2026-03-15"]);
+
+    // An outsider can neither record nor remove one.
+    assert!(
+        call_tool(
+            &w.f,
+            &w.outsider_token,
+            "record_household_balance",
+            json!({"accountId": w.account, "date": "2026-01-31", "balanceCents": 1}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        call_tool(
+            &w.f,
+            &w.outsider_token,
+            "remove_household_balance_check",
+            json!({"id": later["id"]}),
+        )
+        .await
+        .is_err()
+    );
+
+    let removed = call(
+        &w,
+        "remove_household_balance_check",
+        json!({"id": later["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["removedId"], later["id"]);
+    assert_eq!(balance_checks(&w).await.len(), 2);
+    assert_eq!(transactions(&w).await.len(), 5);
 }

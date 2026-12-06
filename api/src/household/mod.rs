@@ -3,6 +3,7 @@
 //! importers, dedup and reports as they land), so the GraphQL resolvers only
 //! load rows and call in here.
 
+pub mod balance;
 pub mod coverage;
 pub mod fx;
 pub mod import;

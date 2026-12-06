@@ -364,6 +364,13 @@ const TABLES: &[Table] = &[
         ttl: None,
     },
     Table {
+        name: "household_balance_check",
+        hash: "id",
+        attrs: &[Attr("id", S), Attr("instance_id", S), Attr("date", S)],
+        gsis: &[all("instance_id-date-index", "instance_id", Some("date"))],
+        ttl: None,
+    },
+    Table {
         name: "email_suppression",
         hash: "id",
         attrs: &[Attr("id", S)],

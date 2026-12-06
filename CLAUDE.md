@@ -730,6 +730,19 @@ local setup, and `SCHEMA.md` for the data model.
     `unchecked`) — a mismatch is recorded and raised as a conflict, not refused. Transactions are facts from
     the export and are never edited; `householdTransactions` lists them (≤ 2 years). Never put a
     real export in the repo or a test.
+  - **Balance checks (`household/balance.rs`, `{prefix}_household_balance_check`): a balance read
+    off a statement, compared on every read.** `recordHouseholdBalance` (any member) stores one
+    account's closing balance for one day — id `{account_id}#{date}`, so recording the day again
+    replaces it, and `removeHouseholdBalanceCheck` deletes a mistyped one (the only household row
+    that can be deleted: it is someone's assertion, not a fact from an export, and nothing
+    references it). **The verdict is never stored** (`balance::evaluate`, like coverage): `OK`/
+    `MISMATCH`/`UNCHECKED` plus the expected balance are derived from the transactions as they
+    are now, so a mismatch clears by itself once the missing file is imported, and no conflict
+    row is raised. The expected balance is the export's own running balance at the end of that
+    day when the account has one (NAB), else the previous recorded balance plus the transactions
+    since — the first check of such an account anchors the rest. Either way imports must cover
+    every day in between: a balance is `UNCHECKED`, never wrong, because of transactions nobody
+    has imported. Balances are signed like amounts (money owed is negative).
 
 - **OAuth tokens (`mtoa_`/`mtor_`) are for the MCP interface only and never reach GraphQL.**
   `api/src/oauth.rs` holds one `oauth_grant` row per client a user authorizes (access + refresh

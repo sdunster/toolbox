@@ -1,7 +1,8 @@
 //! MCP tools for household instances (a family's personal finances — see
 //! CLAUDE.md's "Household" entry): the people in the family and their
-//! accounts, and the AUD/USD exchange rates used to report USD accounts in
-//! AUD. Transactions, imports and enrichment arrive in later tools.
+//! accounts, the AUD/USD exchange rates used to report USD accounts in AUD,
+//! statement imports with their conflicts and coverage, and balance checks.
+//! Enrichment arrives in later tools.
 //!
 //! Every tool runs one fixed GraphQL document as the caller (see
 //! [`super::tool`]), so authorization is the site's: only a real member of a
@@ -156,6 +157,31 @@ fn conflict_schema() -> Value {
             "resolved": { "type": "boolean" },
             "resolution": { "type": ["string", "null"], "enum": ["IGNORE", "INSERT", "SUPERSEDE", null] },
             "resolvedAt": { "type": ["integer", "null"] },
+            "createdAt": { "type": "integer" },
+        },
+    })
+}
+
+/// The fields every balance-check tool returns.
+const BALANCE_CHECK_FIELDS: &str = "id accountId date balanceCents note status expectedCents \
+    differenceCents detail createdAt";
+
+fn balance_check_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "accountId": { "type": "string" },
+            "date": { "type": "string", "description": "YYYY-MM-DD; the balance at the end of this day." },
+            "balanceCents": { "type": "integer", "description": "As recorded; money owed is negative." },
+            "note": { "type": ["string", "null"] },
+            "status": { "type": "string", "enum": ["OK", "MISMATCH", "UNCHECKED"],
+                "description": "OK: the imported transactions agree. MISMATCH: they give \
+                    expectedCents instead. UNCHECKED: nothing to compare with yet (see detail)." },
+            "expectedCents": { "type": ["integer", "null"] },
+            "differenceCents": { "type": ["integer", "null"],
+                "description": "balanceCents - expectedCents." },
+            "detail": { "type": ["string", "null"] },
             "createdAt": { "type": "integer" },
         },
     })
@@ -519,6 +545,67 @@ pub fn catalogue() -> Vec<Value> {
             "annotations": { "title": "Resolve an import conflict", "destructiveHint": true },
         }),
         json!({
+            "name": "record_household_balance",
+            "title": "Record a statement balance",
+            "description": "Record an account's closing balance on a day, as a statement or \
+                the bank's app shows it, and learn whether the imported transactions agree. \
+                `balanceCents` is integer cents, signed from the account's perspective: money \
+                owed (a loan, a credit card) is NEGATIVE. Never estimate one — only record a \
+                balance the user read out or that is printed on a statement. `status` OK: the \
+                transactions agree. MISMATCH: they give `expectedCents` — something is missing, \
+                doubled or mistyped; tell the user. UNCHECKED: nothing to compare with yet (no \
+                import covers the day; or, for an account whose exports carry no running \
+                balance, this is its first recorded balance and anchors later ones). One per \
+                account per day: recording the day again replaces it. Any member. Sends no \
+                email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "accountId": { "type": "string" },
+                    "date": { "type": "string", "description": "YYYY-MM-DD, not in the future." },
+                    "balanceCents": { "type": "integer" },
+                    "note": { "type": "string", "description": "Where it came from, e.g. \
+                        \"March statement\"." },
+                },
+                "required": ["accountId", "date", "balanceCents"],
+            },
+            "outputSchema": wrap("balanceCheck", balance_check_schema()),
+            "annotations": { "title": "Record a statement balance", "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_balance_checks",
+            "title": "List statement balances",
+            "description": "The balances recorded for a HOUSEHOLD instance's accounts (one \
+                account's with accountId), each with what the imported transactions say about \
+                it now — `status` is worked out on every call, so a MISMATCH clears once the \
+                missing statement is imported. Grouped by account, oldest first. Any member can \
+                read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "accountId": { "type": "string" },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("balanceChecks", json!({ "type": "array", "items": balance_check_schema() })),
+            "annotations": { "title": "List statement balances", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "remove_household_balance_check",
+            "title": "Remove a statement balance",
+            "description": "Delete one recorded balance (a mistyped amount or day), by its id \
+                from list_household_balance_checks. Transactions are untouched. Any member. \
+                Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+            },
+            "outputSchema": wrap("removedId", json!({ "type": "string" })),
+            "annotations": { "title": "Remove a statement balance", "destructiveHint": true, "idempotentHint": false },
+        }),
+        json!({
             "name": "get_household_coverage",
             "title": "Get import coverage",
             "description": "For each account of a HOUSEHOLD instance: the date ranges its \
@@ -803,6 +890,64 @@ where
                     .await,
                 "resolveHouseholdConflict",
                 "conflict",
+            )
+        }
+        "record_household_balance" => {
+            let (Some(account_id), Some(date)) = (
+                string_arg(arguments, "accountId"),
+                string_arg(arguments, "date"),
+            ) else {
+                return Some(missing_argument("accountId/date"));
+            };
+            let Some(balance_cents) = arguments.get("balanceCents").and_then(Value::as_i64) else {
+                return Some(missing_argument("balanceCents"));
+            };
+            let doc = format!(
+                "mutation McpRecordBalance($accountId: ID!, $date: String!, $balanceCents: Int!, \
+                 $note: String) {{ recordHouseholdBalance(accountId: $accountId, date: $date, \
+                 balanceCents: $balanceCents, note: $note) {{ {BALANCE_CHECK_FIELDS} }} }}"
+            );
+            let vars = json!({
+                "accountId": account_id,
+                "date": date,
+                "balanceCents": balance_cents,
+                "note": string_arg(arguments, "note"),
+            });
+            rename(
+                ctx.run(&doc, vars).await,
+                "recordHouseholdBalance",
+                "balanceCheck",
+            )
+        }
+        "list_household_balance_checks" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpBalanceChecks($instanceId: ID!, $accountId: ID) {{ \
+                 householdBalanceChecks(instanceId: $instanceId, accountId: $accountId) \
+                 {{ {BALANCE_CHECK_FIELDS} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id,
+                "accountId": string_arg(arguments, "accountId"),
+            });
+            rename(
+                ctx.run(&doc, vars).await,
+                "householdBalanceChecks",
+                "balanceChecks",
+            )
+        }
+        "remove_household_balance_check" => {
+            let Some(id) = string_arg(arguments, "id") else {
+                return Some(missing_argument("id"));
+            };
+            let doc = "mutation McpRemoveBalanceCheck($id: ID!) { \
+                removeHouseholdBalanceCheck(id: $id) }";
+            rename(
+                ctx.run(doc, json!({ "id": id })).await,
+                "removeHouseholdBalanceCheck",
+                "removedId",
             )
         }
         "get_household_coverage" => {

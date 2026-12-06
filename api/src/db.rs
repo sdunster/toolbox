@@ -1243,6 +1243,37 @@ impl HasID for HouseholdConflict {
     }
 }
 
+/// A `household_balance_check`: the closing balance someone read off a
+/// statement for one account on one day. Whether it agrees with the
+/// transactions is derived on read (`household::balance::evaluate`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdBalanceCheck {
+    /// `{account_id}#{date}` — one per account per day; recording the day
+    /// again replaces it.
+    pub id: String,
+    pub instance_id: String,
+    pub account_id: String,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// Signed from the account's perspective (money owed is negative).
+    pub balance_cents: i64,
+    pub note: Option<String>,
+    pub recorded_by_user_id: Option<String>,
+    pub created_at: u64,
+}
+
+impl HouseholdBalanceCheck {
+    pub fn make_id(account_id: &str, date: &str) -> String {
+        format!("{account_id}#{date}")
+    }
+}
+
+impl HasID for HouseholdBalanceCheck {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// [`Handler::create_household_import_batch`]'s outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchCreate {
@@ -3555,6 +3586,24 @@ pub trait Handler: Sync {
         insert: &[HouseholdTxn],
         supersede_ids: &[String],
     ) -> impl Future<Output = Result<bool>> + Send;
+
+    // ── household_balance_check ──────────────────────────────────────────
+    /// Write a balance check, replacing any for the same account and day.
+    fn put_household_balance_check(
+        &self,
+        check: &HouseholdBalanceCheck,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn get_household_balance_checks<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> impl Future<Output = Result<Vec<Option<HouseholdBalanceCheck>>>> + Send;
+    /// Every balance check of an instance, oldest date first —
+    /// `instance_id-date-index`.
+    fn list_household_balance_checks_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdBalanceCheck>>> + Send;
+    fn delete_household_balance_check(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
 
     // ── household_fx_rate ────────────────────────────────────────────────
     /// Upsert daily rates for `pair`, keyed `{instance_id}#{pair}#{date}`, so

@@ -40,7 +40,7 @@ fn shift(date: &str, days: i64) -> Option<String> {
     )
 }
 
-fn day_after(date: &str) -> Option<String> {
+pub(crate) fn day_after(date: &str) -> Option<String> {
     shift(date, 1)
 }
 

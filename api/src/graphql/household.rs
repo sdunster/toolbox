@@ -1157,3 +1157,185 @@ pub async fn coverage<A: App + HasDb>(
         })
         .collect())
 }
+
+// ── Balance checks ──────────────────────────────────────────────────────────
+
+/// A closing balance read off a statement (`household_balance_check`), with
+/// what the imported transactions say about it — worked out on every read.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdBalanceCheck {
+    pub id: ID,
+    pub account_id: ID,
+    /// `YYYY-MM-DD`: the balance is the account's at the end of this day.
+    pub date: String,
+    /// Signed from the account's perspective (money owed is negative).
+    pub balance_cents: i64,
+    pub note: Option<String>,
+    /// `OK`: the transactions agree. `MISMATCH`: they give `expectedCents`.
+    /// `UNCHECKED`: nothing to compare with yet — see `detail`.
+    pub status: ReconciliationStatusType,
+    /// The balance the transactions give (none when unchecked).
+    pub expected_cents: Option<i64>,
+    /// `balanceCents − expectedCents` (none when unchecked).
+    pub difference_cents: Option<i64>,
+    pub detail: Option<String>,
+    pub created_at: i64,
+}
+
+/// Evaluate one account's checks (any order) against its transactions and
+/// import coverage; returned oldest first.
+async fn evaluate_checks<A: App + HasDb>(
+    app: &A,
+    account_id: &str,
+    mut checks: Vec<db::HouseholdBalanceCheck>,
+    batches: &[db::HouseholdImportBatch],
+) -> Result<Vec<HouseholdBalanceCheck>> {
+    checks.sort_by(|a, b| a.date.cmp(&b.date));
+    let txns: Vec<db::HouseholdTxn> = app
+        .db()
+        .list_household_txns_by_account(account_id, None, None)
+        .await?
+        .into_iter()
+        .filter(|t| t.superseded_at.is_none())
+        .collect();
+    let spans: Vec<(String, String)> = batches
+        .iter()
+        .filter(|b| b.account_id == account_id && b.status == db::ImportBatchStatus::Complete)
+        .map(|b| (b.range_start.clone(), b.range_end.clone()))
+        .collect();
+    let covered = household::coverage::merge_ranges(&spans);
+    let inputs: Vec<(String, i64)> = checks
+        .iter()
+        .map(|c| (c.date.clone(), c.balance_cents))
+        .collect();
+    let evaluations = household::balance::evaluate(&inputs, &txns, &covered);
+    Ok(checks
+        .into_iter()
+        .zip(evaluations)
+        .map(|(c, e)| HouseholdBalanceCheck {
+            id: ID(c.id),
+            account_id: ID(c.account_id),
+            date: c.date,
+            balance_cents: c.balance_cents,
+            note: c.note,
+            status: e.status.into(),
+            expected_cents: e.expected_cents,
+            difference_cents: e.expected_cents.map(|x| c.balance_cents - x),
+            detail: e.detail,
+            created_at: c.created_at as i64,
+        })
+        .collect())
+}
+
+/// `householdBalanceChecks`: every account's (grouped by account, each
+/// oldest first) or one's.
+pub async fn list_balance_checks<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: Option<&str>,
+) -> Result<Vec<HouseholdBalanceCheck>> {
+    let instance = household_instance(app, instance_id).await?;
+    if let Some(a) = account_id {
+        instance_account(app, &instance.id, a).await?;
+    }
+    let mut by_account: std::collections::BTreeMap<String, Vec<db::HouseholdBalanceCheck>> =
+        Default::default();
+    for c in app
+        .db()
+        .list_household_balance_checks_by_instance(&instance.id)
+        .await?
+    {
+        if account_id.is_none_or(|a| c.account_id == a) {
+            by_account.entry(c.account_id.clone()).or_default().push(c);
+        }
+    }
+    if by_account.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batches = app
+        .db()
+        .list_household_import_batches_by_instance(&instance.id)
+        .await?;
+    let mut out = Vec::new();
+    for (account, checks) in by_account {
+        out.extend(evaluate_checks(app, &account, checks, &batches).await?);
+    }
+    Ok(out)
+}
+
+/// `recordHouseholdBalance`: write (or replace) the account's balance for a
+/// day and report how it compares.
+pub async fn record_balance<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    account_id: &str,
+    date: &str,
+    balance_cents: i64,
+    note: Option<&str>,
+) -> Result<HouseholdBalanceCheck> {
+    let account = load_account(ctx, app, account_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("HouseholdAccount", account_id))?;
+    household_instance(app, &account.instance_id).await?;
+    // Tomorrow in UTC, so "today" is accepted in every timezone.
+    let latest = finance::add_days(&finance::today_utc(), 1).map_err(|e| anyhow!(e))?;
+    let (date, note) = household::balance::validate_check(date, balance_cents, note, &latest)
+        .map_err(|e| anyhow!(e))?;
+    let user_id = match ctx.data_opt::<AuthInfo>() {
+        Some(AuthInfo::User { id, .. }) => Some(id.clone()),
+        _ => None,
+    };
+    let check = db::HouseholdBalanceCheck {
+        id: db::HouseholdBalanceCheck::make_id(&account.id, &date),
+        instance_id: account.instance_id.clone(),
+        account_id: account.id.clone(),
+        date,
+        balance_cents,
+        note,
+        recorded_by_user_id: user_id,
+        created_at: crate::clock::now_sec(),
+    };
+    app.db().put_household_balance_check(&check).await?;
+    // Evaluate against the account's other checks: one without a running
+    // balance is compared with the check before it.
+    let mut checks: Vec<db::HouseholdBalanceCheck> = app
+        .db()
+        .list_household_balance_checks_by_instance(&account.instance_id)
+        .await?
+        .into_iter()
+        .filter(|c| c.account_id == account.id && c.id != check.id)
+        .collect();
+    let id = check.id.clone();
+    checks.push(check);
+    let batches = app
+        .db()
+        .list_household_import_batches_by_instance(&account.instance_id)
+        .await?;
+    evaluate_checks(app, &account.id, checks, &batches)
+        .await?
+        .into_iter()
+        .find(|c| c.id.as_str() == id)
+        .ok_or_else(|| anyhow!("balance check {id} vanished while evaluating it"))
+}
+
+/// `removeHouseholdBalanceCheck`: delete one (a mistyped balance or day).
+/// Returns its id.
+pub async fn remove_balance_check<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+) -> Result<String> {
+    let memberships = caller_memberships(ctx)?;
+    let check = app
+        .db()
+        .get_household_balance_checks(&[id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|c| is_member(memberships, &c.instance_id))
+        .ok_or_else(|| ApiError::not_found("HouseholdBalanceCheck", id))?;
+    household_instance(app, &check.instance_id).await?;
+    app.db().delete_household_balance_check(&check.id).await?;
+    Ok(check.id)
+}

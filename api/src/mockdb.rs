@@ -475,6 +475,28 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn put_household_balance_check(&self, _c: &db::HouseholdBalanceCheck) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn get_household_balance_checks<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdBalanceCheck>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_balance_checks_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdBalanceCheck>> {
+        Self::unsupported()
+    }
+
+    async fn delete_household_balance_check(&self, _id: &str) -> db::Result<()> {
+        Self::unsupported()
+    }
+
     async fn put_household_fx_rates(
         &self,
         _instance_id: &str,

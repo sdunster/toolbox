@@ -1041,6 +1041,39 @@ enum HouseholdAccountTypeEnum {
 	OTHER
 }
 
+"""
+A closing balance read off a statement (`household_balance_check`), with
+what the imported transactions say about it — worked out on every read.
+"""
+type HouseholdBalanceCheck {
+	id: ID!
+	accountId: ID!
+	"""
+	`YYYY-MM-DD`: the balance is the account's at the end of this day.
+	"""
+	date: String!
+	"""
+	Signed from the account's perspective (money owed is negative).
+	"""
+	balanceCents: Int!
+	note: String
+	"""
+	`OK`: the transactions agree. `MISMATCH`: they give `expectedCents`.
+	`UNCHECKED`: nothing to compare with yet — see `detail`.
+	"""
+	status: ReconciliationStatusType!
+	"""
+	The balance the transactions give (none when unchecked).
+	"""
+	expectedCents: Int
+	"""
+	`balanceCents − expectedCents` (none when unchecked).
+	"""
+	differenceCents: Int
+	detail: String
+	createdAt: Int!
+}
+
 type HouseholdConflict {
 	id: ID!
 	accountId: ID!
@@ -2340,6 +2373,21 @@ type MutationRoot {
 	"""
 	resolveHouseholdConflict(id: ID!, resolution: HouseholdConflictResolution!): HouseholdConflict!
 	"""
+	Record an account's closing balance on a day, as a statement shows
+	it (`balanceCents` signed from the account's perspective: money owed
+	is negative), and report whether the imported transactions agree.
+	One per account per day — recording the day again replaces it. Not in
+	the future. Any member; `NOT_FOUND` for an account that's missing or
+	not yours.
+	"""
+	recordHouseholdBalance(accountId: ID!, date: String!, balanceCents: Int!, note: String): HouseholdBalanceCheck!
+	"""
+	Delete a recorded balance (a mistyped amount or day); returns its id.
+	Transactions are untouched. Any member; `NOT_FOUND` for one that's
+	missing or not yours.
+	"""
+	removeHouseholdBalanceCheck(id: ID!): ID!
+	"""
 	Create a client in a finance instance. Member, like `createProject`;
 	rejects a support instance. See `ClientInput`.
 	"""
@@ -2955,6 +3003,13 @@ type QueryRoot {
 	open conflicts. Member; refuses another kind.
 	"""
 	householdCoverage(instanceId: ID!): [HouseholdAccountCoverage!]!
+	"""
+	Balances read off statements, each with what the imported
+	transactions say about it (`status`, worked out on every read) —
+	every account's, grouped by account and oldest first, or one's.
+	Member; refuses another kind.
+	"""
+	householdBalanceChecks(instanceId: ID!, accountId: ID): [HouseholdBalanceCheck!]!
 	"""
 	A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
 	at most two years), oldest first — every account's, or one's.

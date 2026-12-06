@@ -795,6 +795,29 @@ What a statement import couldn't settle on its own, until a member resolves it (
 
 ---
 
+### `{prefix}_household_balance_check`
+
+A closing balance someone read off a statement for one household account on one day (see
+CLAUDE.md's "Household" entry). Whether it agrees with the transactions is derived on read, never
+stored. The one household table with a delete.
+
+| Attribute     | Type | Role                                         |
+| ------------- | ---- | -------------------------------------------- |
+| `id`          | S    | Hash key (PK) — `{account_id}#{date}`        |
+| `instance_id` | S    | GSI hash key                                 |
+| `date`        | S    | GSI sort key — `YYYY-MM-DD` (a reserved word) |
+
+**GSIs:** `instance_id-date-index` (ALL) — an instance's balance checks, oldest date first.
+
+**Non-obvious attributes:**
+
+- `account_id` (S); `balance_cents` (N) — signed from the account's perspective (money owed is
+  negative).
+- `note` (S, optional, ≤ 200 chars), `recorded_by_user_id` (S), `created_at` (N). Recording the
+  same account and day again replaces the whole row.
+
+---
+
 ### `{prefix}_billable_item`
 
 One line of work recorded against a project, later collected onto an invoice. See CLAUDE.md's

@@ -35,8 +35,9 @@ use super::finance::{
     CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
 };
 use super::household::{
-    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdConflict,
-    HouseholdConflictResolution, HouseholdImportResult, HouseholdPerson, HouseholdPersonInput,
+    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
+    HouseholdConflict, HouseholdConflictResolution, HouseholdImportResult, HouseholdPerson,
+    HouseholdPersonInput,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4667,6 +4668,42 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     ) -> Result<HouseholdConflict<A>> {
         Ok(HouseholdConflict::new(
             hh::resolve_conflict(ctx, &*self.app, id.as_str(), resolution.into()).await?,
+        ))
+    }
+
+    /// Record an account's closing balance on a day, as a statement shows
+    /// it (`balanceCents` signed from the account's perspective: money owed
+    /// is negative), and report whether the imported transactions agree.
+    /// One per account per day — recording the day again replaces it. Not in
+    /// the future. Any member; `NOT_FOUND` for an account that's missing or
+    /// not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn record_household_balance(
+        &self,
+        ctx: &Context<'_>,
+        account_id: ID,
+        date: String,
+        balance_cents: i64,
+        note: Option<String>,
+    ) -> Result<HouseholdBalanceCheck> {
+        hh::record_balance(
+            ctx,
+            &*self.app,
+            account_id.as_str(),
+            &date,
+            balance_cents,
+            note.as_deref(),
+        )
+        .await
+    }
+
+    /// Delete a recorded balance (a mistyped amount or day); returns its id.
+    /// Transactions are untouched. Any member; `NOT_FOUND` for one that's
+    /// missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn remove_household_balance_check(&self, ctx: &Context<'_>, id: ID) -> Result<ID> {
+        Ok(ID(
+            hh::remove_balance_check(ctx, &*self.app, id.as_str()).await?
         ))
     }
 

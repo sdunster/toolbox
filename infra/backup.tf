@@ -41,6 +41,7 @@ locals {
     aws_dynamodb_table.household_txn,
     aws_dynamodb_table.household_import_key,
     aws_dynamodb_table.household_conflict,
+    aws_dynamodb_table.household_balance_check,
   ]
 }
 

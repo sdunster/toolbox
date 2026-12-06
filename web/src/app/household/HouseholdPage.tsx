@@ -95,6 +95,17 @@ const householdPageQuery = graphql`
       }
       createdAt
     }
+    householdBalanceChecks(instanceId: $instanceId) {
+      id
+      accountId
+      date
+      balanceCents
+      note
+      status
+      expectedCents
+      differenceCents
+      detail
+    }
     householdTransactions(instanceId: $instanceId, from: $txnFrom, to: $fxTo) {
       id
       accountId
@@ -308,6 +319,45 @@ function Content({ instanceId }: { instanceId: string }) {
 
       <section className="flex flex-col gap-3">
         <h2 className="text-lg font-semibold text-ink-strong">
+          Balance checks
+        </h2>
+        {data.householdBalanceChecks.length === 0 ? (
+          <p className="text-sm text-ink-muted">None recorded.</p>
+        ) : (
+          <Table
+            headings={[
+              "Account",
+              "Day",
+              "Recorded",
+              "Transactions give",
+              "Difference",
+              "Status",
+              "Note",
+            ]}
+          >
+            {data.householdBalanceChecks.map((c) => (
+              <tr key={c.id}>
+                <td className={td}>{accountName.get(c.accountId)}</td>
+                <td className={td}>{c.date}</td>
+                <td className={td}>{formatCents(c.balanceCents)}</td>
+                <td className={td}>
+                  {c.expectedCents == null ? "—" : formatCents(c.expectedCents)}
+                </td>
+                <td className={td}>
+                  {c.differenceCents ? formatCents(c.differenceCents) : ""}
+                </td>
+                <td className={td} title={c.detail ?? undefined}>
+                  {c.status}
+                </td>
+                <td className={td}>{c.note}</td>
+              </tr>
+            ))}
+          </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">
           Statement imports
         </h2>
         {data.householdImportBatches.length === 0 ? (
@@ -438,8 +488,8 @@ function Content({ instanceId }: { instanceId: string }) {
 
 /**
  * `/app/household` — the selected household instance's accounts (closed
- * ones dimmed), people (archived ones included), import coverage and open
- * conflicts, statement imports, the
+ * ones dimmed), people (archived ones included), import coverage, open
+ * conflicts and balance checks, statement imports, the
  * last two months of transactions and the last month of AUD/USD rates,
  * read-only: the household
  * feature is driven through MCP, and this page exists to see what's in the
