@@ -1443,6 +1443,8 @@ pub enum HouseholdEnrichmentField {
     Refund,
     /// The parts it is split into (`splits`).
     Splits,
+    /// The link to a finance instance's record (`financeLink`).
+    Finance,
 }
 
 impl From<household::enrich::Field> for HouseholdEnrichmentField {
@@ -1460,6 +1462,7 @@ impl From<household::enrich::Field> for HouseholdEnrichmentField {
             F::Transfer => Self::Transfer,
             F::Refund => Self::Refund,
             F::Splits => Self::Splits,
+            F::Finance => Self::Finance,
         }
     }
 }
@@ -1479,6 +1482,7 @@ impl From<HouseholdEnrichmentField> for household::enrich::Field {
             F::Transfer => Self::Transfer,
             F::Refund => Self::Refund,
             F::Splits => Self::Splits,
+            F::Finance => Self::Finance,
         }
     }
 }
@@ -1563,6 +1567,30 @@ pub struct HouseholdTxnLinks {
     /// The parts it is split into (`splitHouseholdTransaction`); they sum
     /// to `amountCents`. Empty when it isn't split.
     pub splits: Vec<HouseholdTxnSplit>,
+    /// The invoice or expense in a finance instance this transaction is
+    /// the bank's side of (`linkHouseholdFinanceRecord`). Ids only: read
+    /// the record itself through the finance API, which needs a
+    /// membership of that instance.
+    pub finance_link: Option<HouseholdFinanceLink>,
+}
+
+/// What a linked finance record is.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdFinanceLinkKind {
+    /// Money received against a finalized invoice; the record is the invoice.
+    InvoicePayment,
+    /// The payment of an expense.
+    Expense,
+}
+
+/// A transaction's pointer to a record in a finance instance.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdFinanceLink {
+    /// The finance instance the record is in.
+    pub instance_id: ID,
+    pub kind: HouseholdFinanceLinkKind,
+    /// The invoice's or expense's id.
+    pub record_id: ID,
 }
 
 /// One part of a split transaction. A value left `null` is the
@@ -1622,6 +1650,14 @@ impl From<&db::TxnEnrichment> for HouseholdTxnLinks {
             refund_of_txn_id: e.refund_of_txn_id.clone().map(ID),
             refunded_by_txn_ids: e.refunded_by_txn_ids.iter().cloned().map(ID).collect(),
             splits: e.splits.iter().map(Into::into).collect(),
+            finance_link: e.finance_link.as_ref().map(|l| HouseholdFinanceLink {
+                instance_id: ID(l.instance_id.clone()),
+                kind: match l.kind {
+                    db::FinanceLinkKind::InvoicePayment => HouseholdFinanceLinkKind::InvoicePayment,
+                    db::FinanceLinkKind::Expense => HouseholdFinanceLinkKind::Expense,
+                },
+                record_id: ID(l.id.clone()),
+            }),
         }
     }
 }
@@ -2538,6 +2574,105 @@ pub async fn split_transaction<A: App + HasDb>(
                 links::SplitOutcome::Unchanged => (current.clone(), Vec::new(), Vec::new()),
                 links::SplitOutcome::Skipped => {
                     (current.clone(), Vec::new(), vec![enrich::Field::Splits])
+                }
+            },
+        )
+    })
+    .await
+}
+
+/// `linkHouseholdFinanceRecord`: point one transaction at the invoice it
+/// paid or the expense it was. The record must be in a finance instance
+/// the caller is also a member of — anything else is the same `NOT_FOUND`
+/// as a record that doesn't exist.
+pub async fn link_finance_record<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    txn_id: &str,
+    kind: HouseholdFinanceLinkKind,
+    record_id: &str,
+    confidence: i32,
+) -> Result<HouseholdEnrichmentResult> {
+    use household::{enrich, links};
+    let instance = household_instance(app, instance_id).await?;
+    let confidence = checked_confidence(confidence)?;
+    let txn = instance_txn(app, &instance, txn_id).await?;
+    if txn.superseded_at.is_some() {
+        return Err(anyhow!(
+            "transaction {txn_id} was superseded and can't be enriched"
+        ));
+    }
+    let (kind, type_name) = match kind {
+        HouseholdFinanceLinkKind::InvoicePayment => {
+            (db::FinanceLinkKind::InvoicePayment, "Invoice")
+        }
+        HouseholdFinanceLinkKind::Expense => (db::FinanceLinkKind::Expense, "Expense"),
+    };
+    links::check_finance_link(&txn, kind).map_err(|e| anyhow!(e))?;
+    let not_found = || ApiError::not_found(type_name, record_id);
+    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
+        return Err(not_found().into());
+    };
+    let finance_instance_id = match kind {
+        db::FinanceLinkKind::InvoicePayment => {
+            let invoice = app
+                .db()
+                .get_invoice_consistent(record_id)
+                .await?
+                .ok_or_else(not_found)?;
+            if !super::auth::is_member(memberships, &invoice.instance_id) {
+                return Err(not_found().into());
+            }
+            if invoice.status != db::InvoiceStatus::Finalized {
+                return Err(anyhow!("Only a finalized invoice takes payments"));
+            }
+            invoice.instance_id
+        }
+        db::FinanceLinkKind::Expense => {
+            let expense = app
+                .db()
+                .get_expenses(&[record_id])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(not_found)?;
+            if !super::auth::is_member(memberships, &expense.instance_id) {
+                return Err(not_found().into());
+            }
+            expense.instance_id
+        }
+    };
+    let is_finance = app
+        .db()
+        .get_instances(&[finance_instance_id.as_str()])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .is_some_and(|i| i.kind == db::InstanceKind::Finance && !i.deleted);
+    if !is_finance {
+        return Err(not_found().into());
+    }
+    let link = db::TxnFinanceLink {
+        instance_id: finance_instance_id,
+        kind,
+        id: record_id.to_string(),
+    };
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Propose,
+        source: db::EnrichmentSource::Llm,
+        confidence: Some(confidence),
+        user_id: caller_user_id(ctx),
+    };
+    write_enrichment(app, txn, &write, |current| {
+        Ok(
+            match links::link_finance(current, link.clone(), confidence) {
+                links::FinanceOutcome::Applied(e) => (*e, vec![enrich::Field::Finance], Vec::new()),
+                links::FinanceOutcome::Unchanged => (current.clone(), Vec::new(), Vec::new()),
+                links::FinanceOutcome::Skipped => {
+                    (current.clone(), Vec::new(), vec![enrich::Field::Finance])
                 }
             },
         )

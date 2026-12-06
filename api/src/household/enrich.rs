@@ -47,10 +47,12 @@ pub enum Field {
     Refund,
     /// The parts a transaction is split into.
     Splits,
+    /// The link to a finance instance's invoice or expense.
+    Finance,
 }
 
 impl Field {
-    pub const ALL: [Field; 11] = [
+    pub const ALL: [Field; 12] = [
         Field::Kind,
         Field::Category,
         Field::Merchant,
@@ -62,6 +64,7 @@ impl Field {
         Field::Transfer,
         Field::Refund,
         Field::Splits,
+        Field::Finance,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -77,6 +80,7 @@ impl Field {
             Field::Transfer => "transfer",
             Field::Refund => "refund",
             Field::Splits => "splits",
+            Field::Finance => "finance",
         }
     }
 
@@ -103,7 +107,7 @@ impl Patch {
                 Field::Business => self.business.is_some(),
                 Field::Event => self.event.is_some(),
                 // Links and splits are never part of a patch.
-                Field::Transfer | Field::Refund | Field::Splits => false,
+                Field::Transfer | Field::Refund | Field::Splits | Field::Finance => false,
             })
             .collect()
     }
@@ -119,7 +123,7 @@ impl Patch {
             Field::Essential => self.essential = from.essential,
             Field::Business => self.business = from.business,
             Field::Event => self.event = from.event.clone(),
-            Field::Transfer | Field::Refund | Field::Splits => {}
+            Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
         }
     }
 }
@@ -231,6 +235,7 @@ pub fn is_set(e: &TxnEnrichment, field: Field) -> bool {
         Field::Transfer => e.transfer_txn_id.is_some(),
         Field::Refund => e.refund_of_txn_id.is_some(),
         Field::Splits => !e.splits.is_empty(),
+        Field::Finance => e.finance_link.is_some(),
     }
 }
 
@@ -257,7 +262,7 @@ fn set(e: &mut TxnEnrichment, field: Field, p: &Patch) {
         Field::Business => e.business = p.business,
         Field::Event => e.event = p.event.clone(),
         // Set by `household::links` only; a patch never carries them.
-        Field::Transfer | Field::Refund | Field::Splits => {}
+        Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
     }
 }
 
@@ -265,6 +270,9 @@ fn unset(e: &mut TxnEnrichment, field: Field) {
     set(e, field, &Patch::default());
     if field == Field::Splits {
         e.splits.clear();
+    }
+    if field == Field::Finance {
+        e.finance_link = None;
     }
     e.prov.remove(field.as_str());
 }

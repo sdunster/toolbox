@@ -389,6 +389,61 @@ pub fn split(
     Ok(SplitOutcome::Applied(Box::new(next)))
 }
 
+/// What [`link_finance`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinanceOutcome {
+    /// The link was set (unconfirmed).
+    Applied(Box<TxnEnrichment>),
+    /// The same link was already there.
+    Unchanged,
+    /// A person set or confirmed the existing link: left alone.
+    Skipped,
+}
+
+/// Whether `txn` can be the bank's side of a finance record of `kind`: an
+/// invoice payment is money in, an expense money out.
+pub fn check_finance_link(
+    txn: &HouseholdTxn,
+    kind: crate::db::FinanceLinkKind,
+) -> Result<(), String> {
+    use crate::db::FinanceLinkKind as K;
+    if txn.enrichment.transfer_txn_id.is_some() {
+        return Err("a linked transfer can't be a finance record's payment".into());
+    }
+    match kind {
+        K::InvoicePayment if txn.amount_cents <= 0 => {
+            Err("an invoice payment is money in; this transaction isn't".into())
+        }
+        K::Expense if txn.amount_cents >= 0 => {
+            Err("an expense is money out; this transaction isn't".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Propose a transaction's link to a finance record (already checked to
+/// exist), replacing an unconfirmed one.
+pub fn link_finance(
+    e: &TxnEnrichment,
+    link: crate::db::TxnFinanceLink,
+    confidence: u8,
+) -> FinanceOutcome {
+    let key = Field::Finance.as_str();
+    let prov = proposed(confidence);
+    if e.finance_link.as_ref() == Some(&link)
+        && e.prov.get(key).is_some_and(|p| p.confirmed || *p == prov)
+    {
+        return FinanceOutcome::Unchanged;
+    }
+    if e.prov.get(key).is_some_and(|p| p.confirmed) {
+        return FinanceOutcome::Skipped;
+    }
+    let mut next = e.clone();
+    next.finance_link = Some(link);
+    next.prov.insert(key.into(), prov);
+    FinanceOutcome::Applied(Box::new(next))
+}
+
 /// A candidate transfer: money leaving one account and the same amount
 /// arriving in another within a few days.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -808,5 +863,65 @@ mod tests {
             with(lone[1].clone(), cb.enrichment),
         ];
         assert!(suggest_transfers(&linked, DEFAULT_SUGGEST_DAYS).is_empty());
+    }
+    #[test]
+    fn finance_links_are_proposals_a_person_can_lock_or_clear() {
+        use crate::db::{FinanceLinkKind, TxnFinanceLink};
+        let link = |id: &str| TxnFinanceLink {
+            instance_id: "fin".into(),
+            kind: FinanceLinkKind::InvoicePayment,
+            id: id.into(),
+        };
+        let paid = txn("paid", "acc", "2026-03-02", 110_000, "ACME PTY LTD INV 12");
+        let bought = txn("bought", "acc", "2026-03-03", -5_500, "HARDWARE");
+
+        // An invoice payment is money in, an expense money out.
+        assert!(check_finance_link(&paid, FinanceLinkKind::InvoicePayment).is_ok());
+        assert!(check_finance_link(&paid, FinanceLinkKind::Expense).is_err());
+        assert!(check_finance_link(&bought, FinanceLinkKind::Expense).is_ok());
+        assert!(check_finance_link(&bought, FinanceLinkKind::InvoicePayment).is_err());
+        let transfer = with(
+            bought.clone(),
+            TxnEnrichment {
+                transfer_txn_id: Some("other".into()),
+                ..Default::default()
+            },
+        );
+        assert!(check_finance_link(&transfer, FinanceLinkKind::Expense).is_err());
+
+        // Proposed, repeated (nothing to write), then replaced while unconfirmed.
+        let FinanceOutcome::Applied(e) = link_finance(&paid.enrichment, link("inv1"), 90) else {
+            panic!("expected a link");
+        };
+        assert_eq!(e.finance_link, Some(link("inv1")));
+        assert!(!e.prov["finance"].confirmed);
+        assert_eq!(
+            link_finance(&e, link("inv1"), 90),
+            FinanceOutcome::Unchanged
+        );
+        let FinanceOutcome::Applied(e) = link_finance(&e, link("inv2"), 70) else {
+            panic!("expected a replacement");
+        };
+        assert_eq!(e.finance_link, Some(link("inv2")));
+        // The link pins nothing and sets no kind.
+        assert_eq!(e.kind, None);
+        assert_eq!(enrich::pinned_kind(&e), None);
+
+        // Confirmed with the rest of the transaction, it is locked.
+        let (confirmed, changed) = enrich::apply_confirmation(&e, &Patch::default(), &[]).unwrap();
+        assert_eq!(changed, [Field::Finance]);
+        assert_eq!(
+            link_finance(&confirmed, link("inv1"), 99),
+            FinanceOutcome::Skipped
+        );
+        assert_eq!(
+            link_finance(&confirmed, link("inv2"), 99),
+            FinanceOutcome::Unchanged
+        );
+        // Only a person's clear removes it.
+        let (cleared, changed) =
+            enrich::apply_confirmation(&confirmed, &Patch::default(), &[Field::Finance]).unwrap();
+        assert_eq!(changed, [Field::Finance]);
+        assert!(cleared.is_empty());
     }
 }

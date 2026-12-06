@@ -37,10 +37,10 @@ use super::finance::{
 use super::household::{
     self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
     HouseholdConflict, HouseholdConflictResolution, HouseholdEnrichmentConfirmation,
-    HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdImportResult,
-    HouseholdLinkKind, HouseholdLinkResult, HouseholdMerchant, HouseholdPerson,
-    HouseholdPersonInput, HouseholdRule, HouseholdRuleInput, HouseholdRulesApplied,
-    HouseholdSplitInput,
+    HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdFinanceLinkKind,
+    HouseholdImportResult, HouseholdLinkKind, HouseholdLinkResult, HouseholdMerchant,
+    HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
+    HouseholdRulesApplied, HouseholdSplitInput,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4837,6 +4837,38 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         link: HouseholdLinkKind,
     ) -> Result<HouseholdLinkResult> {
         hh::unlink(ctx, &*self.app, instance_id.as_str(), txn_id.as_str(), link).await
+    }
+
+    /// Link one transaction to the record it is the bank's side of in one
+    /// of Toolbox's finance instances: `INVOICE_PAYMENT` (money in, against
+    /// the finalized invoice `recordId`) or `EXPENSE` (money out, the
+    /// expense `recordId`). The caller must be a member of that finance
+    /// instance too; a record they can't see is `NOT_FOUND`, like one that
+    /// doesn't exist. Only the ids are stored. A proposal (source `LLM`,
+    /// unconfirmed, with a 0–100 confidence) that replaces an unconfirmed
+    /// link and leaves a confirmed one alone (`skipped`). Changes nothing
+    /// in the finance instance. To remove it, `confirmHouseholdEnrichment`
+    /// with `clear: [FINANCE]`. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn link_household_finance_record(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        kind: HouseholdFinanceLinkKind,
+        record_id: ID,
+        confidence: i32,
+    ) -> Result<HouseholdEnrichmentResult> {
+        hh::link_finance_record(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            kind,
+            record_id.as_str(),
+            confidence,
+        )
+        .await
     }
 
     /// Split one transaction into 2–20 parts that add up to its amount

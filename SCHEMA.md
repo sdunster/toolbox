@@ -755,8 +755,11 @@ date, and an account's nearest transaction before/after a date (reconciliation).
   `transfer_txn_id` (the other side of a transfer; that row names this one), `refund_of_txn_id`
   (on a refund: its purchase), `refunded_by_txn_ids` (on a purchase: its refunds, kept in step
   with them and without provenance of its own) and `splits` (a list of `{amount_cents, note}`
-  plus the values that differ from the row's own, summing to `amount_cents`). `prov` keys
-  `transfer`, `refund` and `splits` say who proposed each. The only part of
+  plus the values that differ from the row's own, summing to `amount_cents`), and
+  `finance_link` (`{instance_id, kind, id}`: the finalized invoice this money paid, `kind`
+  `invoice_payment`, or the expense it was, `kind` `expense`, in a finance instance — ids
+  only, nothing of the record copied). `prov` keys
+  `transfer`, `refund`, `splits` and `finance` say who proposed each. The only part of
   the row that changes after import. `enrichment_version` (N, absent until the first write) —
   bumped by every enrichment write, which is conditioned on it. A link's two rows are written in
   one `TransactWriteItems`, each conditioned on its own version.

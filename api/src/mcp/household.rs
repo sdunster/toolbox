@@ -195,6 +195,7 @@ const TXN_FIELDS: &str = "id accountId postedDate amountCents currency descripti
     transferTxnId refundOfTxnId refundedByTxnIds \
     splits { amountCents note kind category merchantId tags beneficiaryPersonId essential \
     business event } \
+    financeLink { instanceId kind recordId } \
     provenance { field source confidence confirmed ruleId }";
 
 const MERCHANT_FIELDS: &str = "id name createdAt updatedAt";
@@ -288,7 +289,7 @@ const TXN_KINDS: [&str; 9] = [
     "NOTICE",
 ];
 
-const ENRICHMENT_FIELDS: [&str; 11] = [
+const ENRICHMENT_FIELDS: [&str; 12] = [
     "KIND",
     "CATEGORY",
     "MERCHANT",
@@ -300,6 +301,7 @@ const ENRICHMENT_FIELDS: [&str; 11] = [
     "TRANSFER",
     "REFUND",
     "SPLITS",
+    "FINANCE",
 ];
 
 /// How get_household_spending_summary can group.
@@ -419,7 +421,7 @@ fn batch_schema() -> Value {
 
 fn txn_schema() -> Value {
     let opt_str = json!({ "type": ["string", "null"] });
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "id": { "type": "string" },
@@ -463,7 +465,15 @@ fn txn_schema() -> Value {
                         that set it, when source is RULE." },
                 } } },
         },
-    })
+    });
+    schema["properties"]["financeLink"] = json!({ "type": ["object", "null"], "description":
+        "The invoice or expense in a FINANCE instance this transaction is the bank's side of. \
+        Ids only: read the record with the finance tools.", "properties": {
+            "instanceId": { "type": "string" },
+            "kind": { "type": "string", "enum": ["INVOICE_PAYMENT", "EXPENSE"] },
+            "recordId": { "type": "string" },
+        } });
+    schema
 }
 
 pub fn catalogue() -> Vec<Value> {
@@ -486,7 +496,8 @@ pub fn catalogue() -> Vec<Value> {
     confirmation_props.insert(
         "clear".into(),
         json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS },
-            "description": "Fields to remove the value of. SPLITS removes a split; TRANSFER \
+            "description": "Fields to remove the value of. SPLITS removes a split and \
+                FINANCE a link to a finance record; TRANSFER \
                 and REFUND are refused (use unlink_household_transaction)." }),
     );
     let mut split_props = enrichment_props();
@@ -1096,6 +1107,39 @@ pub fn catalogue() -> Vec<Value> {
                 "skipped": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
             } })),
             "annotations": { "title": "Split a transaction", "idempotentHint": true },
+        }),
+        json!({
+            "name": "link_household_finance_record",
+            "title": "Link a transaction to a finance record",
+            "description": "Say that one transaction of a HOUSEHOLD instance is the bank's \
+                side of a record in a FINANCE instance: `INVOICE_PAYMENT` (money in, against \
+                the finalized invoice `recordId`) or `EXPENSE` (money out, the expense \
+                `recordId`). The caller must be a member of both instances; a record you can't \
+                see is not found. Only the ids are stored, and NOTHING changes in the finance \
+                instance - it does not record a payment (that is record_invoice_payment). Find \
+                the record first with list_invoices or list_expenses and check the amount and \
+                date agree. A proposal: give an honest `confidence` (0-100). Replaces an \
+                unconfirmed link; one the user confirmed is left alone and comes back in \
+                `skipped`. To remove it, confirm_household_enrichment with clear \
+                [\"FINANCE\"]. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string", "description": "The HOUSEHOLD instance." },
+                    "txnId": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["INVOICE_PAYMENT", "EXPENSE"] },
+                    "recordId": { "type": "string", "description": "The invoice's or \
+                        expense's id." },
+                    "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                },
+                "required": ["instanceId", "txnId", "kind", "recordId", "confidence"],
+            },
+            "outputSchema": wrap("result", json!({ "type": "object", "properties": {
+                "transaction": txn_schema(),
+                "applied": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+                "skipped": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+            } })),
+            "annotations": { "title": "Link a transaction to a finance record", "idempotentHint": true },
         }),
         json!({
             "name": "list_household_rules",
@@ -1847,6 +1891,31 @@ where
             rename(
                 ctx.run(&doc, vars).await,
                 "splitHouseholdTransaction",
+                "result",
+            )
+        }
+        "link_household_finance_record" => {
+            let mut vars = json!({});
+            for key in ["instanceId", "txnId", "kind", "recordId"] {
+                let Some(v) = string_arg(arguments, key) else {
+                    return Some(missing_argument(key));
+                };
+                vars[key] = json!(v);
+            }
+            let Some(confidence) = arguments.get("confidence").and_then(Value::as_i64) else {
+                return Some(missing_argument("confidence"));
+            };
+            vars["confidence"] = json!(confidence);
+            let doc = format!(
+                "mutation McpLinkFinance($instanceId: ID!, $txnId: ID!, $kind: \
+                 HouseholdFinanceLinkKind!, $recordId: ID!, $confidence: Int!) {{ \
+                 linkHouseholdFinanceRecord(instanceId: $instanceId, txnId: $txnId, kind: \
+                 $kind, recordId: $recordId, confidence: $confidence) {{ applied skipped \
+                 transaction {{ {TXN_FIELDS} }} }} }}"
+            );
+            rename(
+                ctx.run(&doc, vars).await,
+                "linkHouseholdFinanceRecord",
                 "result",
             )
         }

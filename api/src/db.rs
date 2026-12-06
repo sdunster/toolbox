@@ -1288,9 +1288,34 @@ pub struct TxnEnrichment {
     /// The parts a transaction is split into; they sum to its amount.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub splits: Vec<TxnSplit>,
+    /// The record in one of Toolbox's finance instances this transaction
+    /// is the bank's side of. Ids only — nothing of the record is copied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finance_link: Option<TxnFinanceLink>,
     /// Provenance by field name (`household::enrich::Field::as_str`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub prov: std::collections::BTreeMap<String, FieldProvenance>,
+}
+
+/// What a household transaction is in a finance instance's books.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinanceLinkKind {
+    /// Money received against a finalized invoice; `id` is the invoice's.
+    InvoicePayment,
+    /// The payment of an expense; `id` is the expense's.
+    Expense,
+}
+
+/// A household transaction's pointer to a finance record
+/// (`household::links::link_finance`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TxnFinanceLink {
+    /// The finance instance the record is in.
+    pub instance_id: String,
+    pub kind: FinanceLinkKind,
+    /// The invoice's or expense's id.
+    pub id: String,
 }
 
 /// One part of a split transaction: some of its amount, with the

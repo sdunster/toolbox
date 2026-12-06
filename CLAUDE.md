@@ -797,6 +797,22 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     amounts and is only ever linked by hand. Known gap: a conflict resolved with `supersede`
     doesn't move a link off the superseded row — its counterpart still names it until someone
     unlinks and links the replacement.
+  - **Finance links (`linkHouseholdFinanceRecord`, `link_household_finance_record`): a
+    transaction's pointer to the invoice it paid or the expense it was, in one of Toolbox's
+    finance instances.** Stored in the enrichment as `finance_link` = `{instance_id, kind, id}`
+    (`kind` `invoice_payment` — `id` is the finalized invoice's — or `expense`), **ids only,
+    never a copy of the record**: the household API returns the ids and the record is read
+    through the finance API, so a household member who isn't in that finance instance learns
+    nothing but an id. **The caller must be a member of both instances**: the record is fetched
+    by id and anything they couldn't read over the finance API (missing, another instance's, a
+    superuser's no-membership view, a non-finance or deleted instance) is the same `NOT_FOUND`.
+    An invoice payment must be money in and an expense money out; a linked transfer takes
+    neither. It is a proposal like a split (`enrich::Field::Finance`, source `llm`, a
+    confidence): it replaces an unconfirmed link, leaves a confirmed one alone (`skipped`), and
+    is removed by a confirmation's `clear: [FINANCE]`. **It changes nothing in the finance
+    instance** — it records no payment (`recordInvoicePayment` does) — pins no kind and sets
+    none, and the spending summary doesn't read it. The link isn't re-checked later: a deleted
+    expense leaves a dangling id.
   - **The spending summary (`household/summary.rs`, `householdSpendingSummary`,
     `get_household_spending_summary`) is a pure function over the period's transactions read
     whole** (≤ 2 years), like the finance reports. **Only `spend`, net of `refund`, is

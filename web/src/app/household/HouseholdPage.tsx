@@ -171,6 +171,9 @@ const householdPageQuery = graphql`
         amountCents
         category
       }
+      financeLink {
+        kind
+      }
       provenance {
         confirmed
       }
@@ -184,6 +187,7 @@ function linkSummary(t: {
   readonly refundOfTxnId: string | null | undefined;
   readonly refundedByTxnIds: readonly string[];
   readonly splits: readonly unknown[];
+  readonly financeLink: { readonly kind: string } | null | undefined;
 }): string {
   return [
     t.transferTxnId ? "Transfer pair" : null,
@@ -192,6 +196,11 @@ function linkSummary(t: {
       ? `Refunded ×${t.refundedByTxnIds.length}`
       : null,
     t.splits.length > 0 ? `Split ×${t.splits.length}` : null,
+    t.financeLink
+      ? t.financeLink.kind === "EXPENSE"
+        ? "Business expense"
+        : "Invoice payment"
+      : null,
   ]
     .filter(Boolean)
     .join(", ");
