@@ -39,6 +39,9 @@ const FINANCE_NAV_ITEMS = [
   { to: "/app/expenses", label: "Expenses" },
   { to: "/app/reports", label: "Reports" },
 ];
+// Household instances: a read-only view of the data the MCP tools write —
+// for checking what's in the database, not a UI for doing the work.
+const HOUSEHOLD_NAV_ITEMS = [{ to: "/app/household", label: "Accounts" }];
 // `updateFinanceSettings` is owner-or-superuser in the API — hidden from an
 // agent as a convenience only, like `DELETED_NAV_ITEM`; the page itself also
 // explains that only an owner can change these.
@@ -59,8 +62,8 @@ const navLinkClass = ({ isActive }: { isActive: boolean }) =>
  * The authenticated shell: header (instance switcher, current user, log
  * out) plus a nav that depends on the selected instance's kind — the
  * Open/Closed/All/Mine ticket queues for a support instance, Invoices,
- * Projects and Business settings for a finance one (Settings and Admin
- * in both).
+ * Projects and Business settings for a finance one, Accounts for a
+ * household one (Settings and Admin in all).
  * Child routes render into the `<Outlet/>`.
  */
 export default function AppShell() {
@@ -68,20 +71,23 @@ export default function AppShell() {
   const logout = useLogout();
   const [selected, setSelected] = useState<SelectedInstance | null>(null);
   const isOwner = selected?.role === "OWNER";
+  const adminItems = user.isSuperuser ? [ADMIN_NAV_ITEM] : [];
   const navItems =
     selected?.kind === "FINANCE"
       ? [
           ...FINANCE_NAV_ITEMS,
           SETTINGS_NAV_ITEM,
           ...(isOwner ? [BUSINESS_SETTINGS_NAV_ITEM] : []),
-          ...(user.isSuperuser ? [ADMIN_NAV_ITEM] : []),
+          ...adminItems,
         ]
-      : [
-          ...BASE_NAV_ITEMS,
-          ...(isOwner ? [DELETED_NAV_ITEM, BROADCAST_NAV_ITEM] : []),
-          SETTINGS_NAV_ITEM,
-          ...(user.isSuperuser ? [ADMIN_NAV_ITEM] : []),
-        ];
+      : selected?.kind === "HOUSEHOLD"
+        ? [...HOUSEHOLD_NAV_ITEMS, SETTINGS_NAV_ITEM, ...adminItems]
+        : [
+            ...BASE_NAV_ITEMS,
+            ...(isOwner ? [DELETED_NAV_ITEM, BROADCAST_NAV_ITEM] : []),
+            SETTINGS_NAV_ITEM,
+            ...adminItems,
+          ];
 
   return (
     <SelectedInstanceContext value={selected}>

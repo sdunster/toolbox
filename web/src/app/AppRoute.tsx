@@ -19,6 +19,7 @@ import { InvoiceListPage } from "./finance/InvoiceListPage";
 import { InvoiceDetailPage } from "./finance/InvoiceDetailPage";
 import { FinanceSettingsPage } from "./finance/FinanceSettingsPage";
 import { ReportsPage } from "./finance/ReportsPage";
+import { HouseholdPage } from "./household/HouseholdPage";
 import { useSelectedInstance } from "./SelectedInstanceContext";
 import { homePathForKind } from "./selectedInstance";
 
@@ -36,7 +37,7 @@ const AdminRoute = lazyWithReload("admin", () => import("./admin/AdminRoute"));
  * area instead, where they actually have something to do. Anyone else
  * (including a superuser who *is* a member somewhere) lands on the selected
  * instance's home page — the ticket queue for a support instance, invoices
- * for a finance one. With memberships but no selection yet (the
+ * for a finance one, accounts for a household one. With memberships but no selection yet (the
  * switcher publishes its initial pick from an effect, one render after
  * this first mounts), it renders nothing and redirects on the next render,
  * rather than guessing a kind and bouncing.
@@ -132,6 +133,7 @@ export default function AppRoute() {
           <Route path="expenses" element={<ExpenseListPage />} />
           <Route path="reports" element={<ReportsPage />} />
           <Route path="finance-settings" element={<FinanceSettingsPage />} />
+          <Route path="household" element={<HouseholdPage />} />
           <Route path="settings" element={<Settings />} />
           <Route
             path="admin/*"

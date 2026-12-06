@@ -65,6 +65,16 @@ const FINANCE_MEMBERSHIP = {
   },
 };
 
+const HOUSEHOLD_MEMBERSHIP = {
+  role: "AGENT",
+  instance: {
+    id: "inst-home",
+    name: "Home Finances",
+    slug: "home",
+    kind: "HOUSEHOLD",
+  },
+};
+
 function meResponse(memberships: unknown[] = SUPPORT_MEMBERSHIPS) {
   return { data: { me: { id: "user-1", memberships } } };
 }
@@ -163,6 +173,26 @@ describe("InstanceSwitcher", () => {
     expect(
       Array.from(groups[1].querySelectorAll("option"), (o) => o.value),
     ).toEqual(["inst-ledger"]);
+  });
+
+  it("groups all three kinds, and a household goes to its own home", async () => {
+    mockMe([HOUSEHOLD_MEMBERSHIP, FINANCE_MEMBERSHIP, ...SUPPORT_MEMBERSHIPS]);
+    const user = UserEvent.setup();
+    renderHarness("/app/tickets/all");
+
+    const select = await screen.findByRole("combobox", { name: "Instance" });
+    await waitFor(() => expect(select).toHaveValue("inst-home"));
+    const groups = select.querySelectorAll("optgroup");
+    expect(Array.from(groups, (g) => g.label)).toEqual([
+      "Support",
+      "Finance",
+      "Household",
+    ]);
+
+    await user.selectOptions(select, "inst-acme");
+    await user.selectOptions(select, "inst-home");
+    expect(screen.getByTestId("selected-kind")).toHaveTextContent("HOUSEHOLD");
+    expect(screen.getByTestId("location")).toHaveTextContent("/app/household");
   });
 
   it("takes the kind from membership data, not storage", async () => {

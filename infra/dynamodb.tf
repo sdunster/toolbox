@@ -1052,3 +1052,69 @@ resource "aws_dynamodb_table" "processed_message" {
     enabled        = true
   }
 }
+
+# ── household_person / household_account ─────────────────────────────────────
+# Household instances (a family's personal finances) — see CLAUDE.md's
+# "Household" entry. Household-only: every write path rejects another kind.
+
+resource "aws_dynamodb_table" "household_person" {
+  name                        = "${var.db_prefix}_household_person"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+
+  # Every person of one instance. ALL, unpaginated — a family has a handful.
+  global_secondary_index {
+    name = "instance_id-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    projection_type = "ALL"
+  }
+}
+
+resource "aws_dynamodb_table" "household_account" {
+  name                        = "${var.db_prefix}_household_account"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+
+  # Every account of one instance. ALL, unpaginated — a family has a handful.
+  global_secondary_index {
+    name = "instance_id-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    projection_type = "ALL"
+  }
+}

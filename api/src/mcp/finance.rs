@@ -277,7 +277,7 @@ fn listing_schema(key: &str, item: Value) -> Value {
     })
 }
 
-fn wrap(key: &str, value: Value) -> Value {
+pub(super) fn wrap(key: &str, value: Value) -> Value {
     json!({ "type": "object", "properties": { key: value }, "required": [key] })
 }
 
@@ -1166,7 +1166,7 @@ pub fn catalogue() -> Vec<Value> {
     ]
 }
 
-fn string_arg<'a>(arguments: &'a Value, name: &str) -> Option<&'a str> {
+pub(super) fn string_arg<'a>(arguments: &'a Value, name: &str) -> Option<&'a str> {
     arguments.get(name).and_then(Value::as_str)
 }
 
@@ -1228,7 +1228,7 @@ fn id_list(arguments: &Value, name: &str) -> Option<Vec<String>> {
 }
 
 /// Move a mutation's root field to the tool's documented output key.
-fn rename(result: Result<Value, Vec<String>>, from: &str, to: &str) -> ToolOutcome {
+pub(super) fn rename(result: Result<Value, Vec<String>>, from: &str, to: &str) -> ToolOutcome {
     result
         .map(|mut data| json!({ to: data[from].take() }))
         .into()

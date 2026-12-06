@@ -58,6 +58,7 @@ where
 /// The result of running a tool: either its data (rendered as both
 /// `structuredContent` and a pretty-printed text block) or a list of error
 /// messages (rendered as `isError: true` text) — see [`Self::into_json`].
+#[derive(Debug)]
 pub enum ToolOutcome {
     Ok(Value),
     Error(Vec<String>),

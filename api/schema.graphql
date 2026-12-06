@@ -925,6 +925,110 @@ type GstReport {
 	expenseCount: Int!
 }
 
+type HouseholdAccount {
+	id: ID!
+	name: String!
+	"""
+	Lowercase slug (`nab`, `chase`).
+	"""
+	institution: String!
+	accountType: HouseholdAccountTypeEnum!
+	"""
+	ISO code; every amount on the account is in it.
+	"""
+	currency: String!
+	"""
+	Letters and digits only.
+	"""
+	accountNumber: String
+	"""
+	Who holds it — two people for a joint account.
+	"""
+	holders: [HouseholdPerson!]!
+	"""
+	The mortgage/loan this account offsets, if any.
+	"""
+	offsetsAccount: HouseholdAccount
+	"""
+	`YYYY-MM-DD`.
+	"""
+	openedOn: String
+	"""
+	`YYYY-MM-DD`; set means closed or no longer used.
+	"""
+	closedOn: String
+	notes: String
+	createdAt: Int!
+	updatedAt: Int!
+}
+
+"""
+`createHouseholdAccount`/`updateHouseholdAccount`'s argument (update is
+a full replace — every field is written, a blank or `null` optional one
+is removed).
+
+- `institution`: a lowercase slug (`nab`, `chase`) — what an import's
+parser is chosen by.
+- `currency`: ISO code; `null`/blank means `AUD`.
+- `accountNumber`: spaces and `-` are stripped; unique in the household.
+- `holderPersonIds`: people of this household (two for a joint account).
+- `offsetsAccountId`: the mortgage/loan this deposit account offsets.
+- `openedOn`/`closedOn`: `YYYY-MM-DD`; a `closedOn` marks it closed or
+no longer used.
+"""
+input HouseholdAccountInput {
+	name: String!
+	institution: String!
+	accountType: HouseholdAccountTypeEnum!
+	currency: String
+	accountNumber: String
+	holderPersonIds: [ID!]! = []
+	offsetsAccountId: ID
+	openedOn: String
+	closedOn: String
+	notes: String
+}
+
+"""
+`household_account.account_type`.
+"""
+enum HouseholdAccountTypeEnum {
+	TRANSACTION
+	SAVINGS
+	OFFSET
+	CREDIT_CARD
+	MORTGAGE
+	LOAN
+	BROKERAGE
+	OTHER
+}
+
+type HouseholdPerson {
+	id: ID!
+	name: String!
+	kind: HouseholdPersonKindType!
+	archived: Boolean!
+	createdAt: Int!
+	updatedAt: Int!
+}
+
+"""
+`createHouseholdPerson`/`updateHouseholdPerson`'s argument (update is a
+full replace).
+"""
+input HouseholdPersonInput {
+	name: String!
+	kind: HouseholdPersonKindType!
+}
+
+"""
+`household_person.kind`.
+"""
+enum HouseholdPersonKindType {
+	ADULT
+	CHILD
+}
+
 """
 An `inbound_address` row, exposed over GraphQL. Only reachable through
 `Instance.inboundAddresses`, which is owner-guarded — see that field's doc
@@ -1042,6 +1146,7 @@ type Instance {
 enum InstanceKindType {
 	SUPPORT
 	FINANCE
+	HOUSEHOLD
 }
 
 type Invoice {
@@ -1937,6 +2042,26 @@ type MutationRoot {
 	"""
 	updateBrand(instanceId: ID!, brandId: ID!, input: BrandInput!, archived: Boolean! = false): Instance!
 	"""
+	Add a person to a household instance. Member; refuses another kind of
+	instance. See `HouseholdPersonInput`.
+	"""
+	createHouseholdPerson(instanceId: ID!, input: HouseholdPersonInput!): HouseholdPerson!
+	"""
+	Full-replace a household person, including `archived` (default
+	`false`). There is no delete. `NOT_FOUND` for missing or not yours.
+	"""
+	updateHouseholdPerson(id: ID!, input: HouseholdPersonInput!, archived: Boolean! = false): HouseholdPerson!
+	"""
+	Add an account to a household instance. Member; refuses another kind
+	of instance. See `HouseholdAccountInput`.
+	"""
+	createHouseholdAccount(instanceId: ID!, input: HouseholdAccountInput!): HouseholdAccount!
+	"""
+	Full-replace a household account. There is no delete; set
+	`closedOn` instead. `NOT_FOUND` for missing or not yours.
+	"""
+	updateHouseholdAccount(id: ID!, input: HouseholdAccountInput!): HouseholdAccount!
+	"""
 	Create a client in a finance instance. Member, like `createProject`;
 	rejects a support instance. See `ClientInput`.
 	"""
@@ -2503,6 +2628,28 @@ type QueryRoot {
 	[`Self::ticket`]'s no-probing posture.
 	"""
 	project(id: ID!): Project
+	"""
+	The people of a household instance (account holders and who
+	spending is for), by name. Archived ones are hidden unless
+	`includeArchived`. Member; refuses another kind of instance.
+	"""
+	householdPeople(instanceId: ID!, includeArchived: Boolean! = false): [HouseholdPerson!]!
+	"""
+	One household person by id — `null` when missing or in an instance
+	the caller isn't a member of, alike.
+	"""
+	householdPerson(id: ID!): HouseholdPerson
+	"""
+	The accounts of a household instance: open ones by name, then (with
+	`includeClosed`) closed ones. Member; refuses another kind of
+	instance.
+	"""
+	householdAccounts(instanceId: ID!, includeClosed: Boolean! = false): [HouseholdAccount!]!
+	"""
+	One household account by id — `null` when missing or in an instance
+	the caller isn't a member of, alike.
+	"""
+	householdAccount(id: ID!): HouseholdAccount
 	"""
 	Every client of a finance instance, sorted by name
 	case-insensitively. Unpaginated, like `projects`, with the same

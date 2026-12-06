@@ -136,7 +136,7 @@ enum InstanceCmd {
         /// instances only — see `--kind`.
         #[arg(long)]
         public_submission_enabled: bool,
-        /// Which of Toolbox's two functions this instance is for.
+        /// Which of Toolbox's functions this instance is for.
         /// Immutable after creation — see `db::InstanceKind`'s doc comment.
         #[arg(long, default_value = "support")]
         kind: KindArg,
@@ -286,6 +286,7 @@ impl From<RoleArg> for MembershipRole {
 enum KindArg {
     Support,
     Finance,
+    Household,
 }
 
 impl From<KindArg> for InstanceKind {
@@ -293,6 +294,7 @@ impl From<KindArg> for InstanceKind {
         match k {
             KindArg::Support => InstanceKind::Support,
             KindArg::Finance => InstanceKind::Finance,
+            KindArg::Household => InstanceKind::Household,
         }
     }
 }

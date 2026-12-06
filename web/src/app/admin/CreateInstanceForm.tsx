@@ -115,10 +115,12 @@ export function CreateInstanceForm() {
           >
             <option value="SUPPORT">Support</option>
             <option value="FINANCE">Finance</option>
+            <option value="HOUSEHOLD">Household</option>
           </select>
           <p className="mt-1 text-xs text-ink-muted">
             Support instances handle tickets; finance instances handle projects
-            and invoices. Can&apos;t be changed later.
+            and invoices; household instances hold a family&apos;s accounts and
+            transactions. Can&apos;t be changed later.
           </p>
         </FormField>
         <FormField label="Slug" htmlFor="new-instance-slug">

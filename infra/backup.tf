@@ -33,6 +33,8 @@ locals {
     aws_dynamodb_table.credit_note,
     aws_dynamodb_table.broadcast,
     aws_dynamodb_table.message_delivery,
+    aws_dynamodb_table.household_person,
+    aws_dynamodb_table.household_account,
   ]
 }
 

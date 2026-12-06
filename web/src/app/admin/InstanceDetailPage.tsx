@@ -57,9 +57,10 @@ function Content({ id }: { id: string }) {
   }
 
   // Inbound addresses and API tokens are support-only (the API rejects both
-  // for a finance instance); a finance instance gets its business
-  // settings here instead — the same form its owner sees.
+  // for any other kind); a finance instance gets its business settings here
+  // instead — the same form its owner sees. A household instance has neither.
   const isFinance = data.adminInstance.kind === "FINANCE";
+  const isSupport = data.adminInstance.kind === "SUPPORT";
 
   return (
     <div className="flex max-w-2xl flex-col gap-6">
@@ -80,7 +81,7 @@ function Content({ id }: { id: string }) {
         </>
       )}
       <MembersSection instance={data.adminInstance} query={data} />
-      {!isFinance && (
+      {isSupport && (
         <>
           <InboundAddressesSection instance={data.adminInstance} />
           <ApiTokensSection instance={data.adminInstance} />

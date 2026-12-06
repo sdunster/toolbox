@@ -28,6 +28,7 @@
 //! protected-resource metadata (RFC 9728), per the MCP authorization spec.
 
 pub mod finance;
+pub mod household;
 pub mod tickets;
 pub mod tool;
 pub mod whoami;
@@ -145,7 +146,9 @@ const INSTRUCTIONS: &str = "Toolbox is a multi-tenant support-ticket and finance
     to FINANCE instances only. `send_invoice` and `send_credit_note` email the client and \
     cannot be unsent; no other finance tool sends email. `finalize_invoice` and \
     `issue_credit_note` are irreversible: only call them when the user has explicitly asked \
-    for that specific invoice or credit note.";
+    for that specific invoice or credit note. Household tools apply to HOUSEHOLD instances \
+    only (a family's personal finances: people, accounts, bank transactions) and never \
+    send email.";
 
 // ── Tool registry ───────────────────────────────────────────────────────────
 
@@ -156,6 +159,7 @@ fn tool_catalogue() -> Vec<Value> {
     let mut tools = whoami::catalogue();
     tools.extend(tickets::catalogue());
     tools.extend(finance::catalogue());
+    tools.extend(household::catalogue());
     tools
 }
 
@@ -170,6 +174,9 @@ where
         return outcome;
     }
     if let Some(outcome) = finance::dispatch(ctx, name, arguments).await {
+        return outcome;
+    }
+    if let Some(outcome) = household::dispatch(ctx, name, arguments).await {
         return outcome;
     }
     ToolOutcome::error(format!("Unknown tool \"{name}\""))

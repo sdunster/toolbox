@@ -298,6 +298,69 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    // ── household ─────────────────────────────────────────────────────────
+
+    async fn create_household_person(
+        &self,
+        _instance_id: &str,
+        _fields: &db::HouseholdPersonFields,
+    ) -> db::Result<db::HouseholdPerson> {
+        Self::unsupported()
+    }
+
+    async fn get_household_people<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdPerson>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_people_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdPerson>> {
+        Self::unsupported()
+    }
+
+    async fn update_household_person(
+        &self,
+        _id: &str,
+        _fields: &db::HouseholdPersonFields,
+        _archived: bool,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn create_household_account(
+        &self,
+        _instance_id: &str,
+        _fields: &db::HouseholdAccountFields,
+    ) -> db::Result<db::HouseholdAccount> {
+        Self::unsupported()
+    }
+
+    async fn get_household_accounts<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdAccount>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_accounts_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdAccount>> {
+        Self::unsupported()
+    }
+
+    async fn update_household_account(
+        &self,
+        _id: &str,
+        _fields: &db::HouseholdAccountFields,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
     // ── project ───────────────────────────────────────────────────────────
 
     async fn create_project(

@@ -657,6 +657,28 @@ local setup, and `SCHEMA.md` for the data model.
     would collide in Relay's normalized store across instances.
   - The web hides every brand picker and filter until the instance has a second brand.
 
+- **Household: a family's personal finances, a third instance kind (`api/src/household/`).**
+  `InstanceKind::Household` (`kind = "household"` on the row) holds the family's people
+  (`{prefix}_household_person`) and accounts (`{prefix}_household_account`) — and, as later PRs
+  land, imported bank transactions, their enrichment and reports. It reuses the instance/membership
+  machinery like finance does, with the same kind isolation: household operations go through
+  `db::require_instance_kind` (a plain validation error for another kind), every support-only
+  path already filters on `kind == Support`, and every finance-only path on `Finance`.
+  - **MCP first.** The household feature is driven by AI clients through `mcp/household.rs`;
+    the web app has only a **read-only** view (`/app/household`) for seeing what's in the
+    database. Don't add forms there — add a tool.
+  - **Any member, every account.** All members see and edit every person and account of the
+    instance (an account's holders are reporting data, not a guard). Id-only reads and writes answer
+    `null`/`NOT_FOUND` alike for a missing row and one in an instance the caller isn't in.
+    Superusers get nothing (no `Member`), the same boundary as tickets and finance.
+  - **No deletes.** Transactions will reference people and accounts: a person is `archived`, an
+    account gets `closed_on`.
+  - **Never an LLM call on the server.** Parsing will be deterministic code per bank and format;
+    enrichment is proposed by the MCP client and confirmed by a human. Real bank exports never go
+    in the repo — tests use synthetic fixtures.
+  - The pure rules (validation now) live in `household/`, the resolver bodies in
+    `graphql/household.rs`, so `query.rs`/`mutations.rs` only gain thin wrappers.
+
 - **OAuth tokens (`mtoa_`/`mtor_`) are for the MCP interface only and never reach GraphQL.**
   `api/src/oauth.rs` holds one `oauth_grant` row per client a user authorizes (access + refresh
   token hashes, audience-bound to `<api base>/mcp`). Like `mta_`, the grant id is embedded in
@@ -716,6 +738,7 @@ local setup, and `SCHEMA.md` for the data model.
   `setNumberFormat` are deliberately not tools — `finalize_invoice`'s and `issue_credit_note`'s
   optional owner-only `number` (plus a past date) is what importing an existing document under its
   original number and date needs, in the one irreversible call.
+  The household tools (`mcp/household.rs`) never send email.
   Every tool's description must say plainly if it sends customer email. `whoami` (memberships with
   role and instance kind) is the first tool; call it first to learn which instances apply.
 

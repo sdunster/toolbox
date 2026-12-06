@@ -2,6 +2,7 @@ import { useState } from "react";
 import { graphql, useFragment, useMutation } from "react-relay";
 import type { InstanceEditForm_instance$key } from "./__generated__/InstanceEditForm_instance.graphql";
 import type { InstanceEditFormMutation } from "./__generated__/InstanceEditFormMutation.graphql";
+import { kindLabel } from "../selectedInstance";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
 import { Card } from "../../components/ui/Card";
 import { Button } from "../../components/ui/Button";
@@ -40,7 +41,7 @@ export function InstanceEditForm({
   instance: InstanceEditForm_instance$key;
 }) {
   const data = useFragment(instanceEditFormFragment, instance);
-  const isSupport = data.kind !== "FINANCE";
+  const isSupport = data.kind === "SUPPORT";
   const [name, setName] = useState(data.name);
   const [fromName, setFromName] = useState(data.fromName);
   const [signature, setSignature] = useState(data.signature);
@@ -129,7 +130,7 @@ export function InstanceEditForm({
         <FormField label="Kind" htmlFor="instance-kind">
           <TextInput
             id="instance-kind"
-            value={isSupport ? "Support" : "Finance"}
+            value={kindLabel(data.kind)}
             readOnly
             className="bg-surface-sunken text-ink-muted"
           />

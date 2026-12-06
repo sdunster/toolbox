@@ -448,6 +448,80 @@ impl TryInto<db::Instance> for Item {
     }
 }
 
+impl TryInto<db::HouseholdPerson> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdPerson, Self::Error> {
+        let kind = self
+            .string_field("kind")?
+            .ok_or_else(|| anyhow!("HouseholdPerson missing kind"))?;
+        Ok(db::HouseholdPerson {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| anyhow!("HouseholdPerson missing instance_id"))?,
+            fields: db::HouseholdPersonFields {
+                name: self
+                    .string_field("name")?
+                    .ok_or_else(|| anyhow!("HouseholdPerson missing name"))?,
+                kind: db::HouseholdPersonKind::parse(&kind)
+                    .ok_or_else(|| anyhow!("HouseholdPerson has unrecognized kind: {kind}"))?,
+            },
+            archived: self.bool_field("archived")?.unwrap_or(false),
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| anyhow!("HouseholdPerson missing created_at"))?
+                as u64,
+            updated_at: self
+                .i64_field("updated_at")?
+                .ok_or_else(|| anyhow!("HouseholdPerson missing updated_at"))?
+                as u64,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdAccount> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdAccount, Self::Error> {
+        let account_type = self
+            .string_field("account_type")?
+            .ok_or_else(|| anyhow!("HouseholdAccount missing account_type"))?;
+        Ok(db::HouseholdAccount {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| anyhow!("HouseholdAccount missing instance_id"))?,
+            fields: db::HouseholdAccountFields {
+                name: self
+                    .string_field("name")?
+                    .ok_or_else(|| anyhow!("HouseholdAccount missing name"))?,
+                institution: self
+                    .string_field("institution")?
+                    .ok_or_else(|| anyhow!("HouseholdAccount missing institution"))?,
+                account_type: db::HouseholdAccountType::parse(&account_type).ok_or_else(|| {
+                    anyhow!("HouseholdAccount has unrecognized account_type: {account_type}")
+                })?,
+                currency: self
+                    .string_field("currency")?
+                    .ok_or_else(|| anyhow!("HouseholdAccount missing currency"))?,
+                account_number: self.string_field("account_number")?,
+                holder_person_ids: self.string_set_field("holder_person_ids")?,
+                offsets_account_id: self.string_field("offsets_account_id")?,
+                opened_on: self.string_field("opened_on")?,
+                closed_on: self.string_field("closed_on")?,
+                notes: self.string_field("notes")?,
+            },
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| anyhow!("HouseholdAccount missing created_at"))?
+                as u64,
+            updated_at: self
+                .i64_field("updated_at")?
+                .ok_or_else(|| anyhow!("HouseholdAccount missing updated_at"))?
+                as u64,
+        })
+    }
+}
+
 impl TryInto<db::Client> for Item {
     type Error = HydrationError;
     fn try_into(self) -> Result<db::Client, Self::Error> {
@@ -1255,6 +1329,71 @@ fn project_attributes(
     ]
 }
 
+/// Every editable `household_person` attribute as `(name, placeholder,
+/// value)` — the [`client_attributes`] shape. `name` and `kind` are aliased
+/// (`#n`, `#k`): `name` is a DynamoDB reserved word, and aliasing `kind` costs
+/// nothing.
+fn household_person_attributes(
+    f: &db::HouseholdPersonFields,
+) -> Vec<(&'static str, &'static str, Option<AttributeValue>)> {
+    vec![
+        ("#n", ":name", Some(AttributeValue::S(f.name.clone()))),
+        (
+            "#k",
+            ":kind",
+            Some(AttributeValue::S(f.kind.as_str().to_string())),
+        ),
+    ]
+}
+
+/// Every editable `household_account` attribute as `(name, placeholder,
+/// value)`. `holder_person_ids` is a string set, absent when empty (a set
+/// can't be empty in DynamoDB anyway).
+fn household_account_attributes(
+    f: &db::HouseholdAccountFields,
+) -> Vec<(&'static str, &'static str, Option<AttributeValue>)> {
+    let s = |v: &Option<String>| v.as_ref().map(|v| AttributeValue::S(v.clone()));
+    vec![
+        ("#n", ":name", Some(AttributeValue::S(f.name.clone()))),
+        (
+            "institution",
+            ":institution",
+            Some(AttributeValue::S(f.institution.clone())),
+        ),
+        (
+            "account_type",
+            ":account_type",
+            Some(AttributeValue::S(f.account_type.as_str().to_string())),
+        ),
+        (
+            "currency",
+            ":currency",
+            Some(AttributeValue::S(f.currency.clone())),
+        ),
+        ("account_number", ":account_number", s(&f.account_number)),
+        (
+            "holder_person_ids",
+            ":holders",
+            (!f.holder_person_ids.is_empty())
+                .then(|| AttributeValue::Ss(f.holder_person_ids.clone())),
+        ),
+        ("offsets_account_id", ":offsets", s(&f.offsets_account_id)),
+        ("opened_on", ":opened_on", s(&f.opened_on)),
+        ("closed_on", ":closed_on", s(&f.closed_on)),
+        ("notes", ":notes", s(&f.notes)),
+    ]
+}
+
+/// The attribute name an `(alias, placeholder, value)` entry stands for —
+/// what a `PutItem` (which takes no aliases) writes it as.
+fn unaliased(name: &str) -> &str {
+    match name {
+        "#n" => "name",
+        "#k" => "kind",
+        other => other,
+    }
+}
+
 /// Every editable `client` attribute as `(name, placeholder, value)` — the
 /// [`project_attributes`] shape, shared by `create_client` and
 /// `update_client`.
@@ -1513,6 +1652,120 @@ impl Handler {
         } else {
             Ok(())
         }
+    }
+
+    /// A new instance-scoped row's item: `id`, `instance_id`, `created_at`,
+    /// `updated_at`, plus every present attribute of `attrs` under its
+    /// unaliased name — the omit-optional-attributes house rule.
+    fn new_row_item(
+        &self,
+        id: &str,
+        instance_id: &str,
+        now: u64,
+        attrs: Vec<(&'static str, &'static str, Option<AttributeValue>)>,
+    ) -> HashMap<String, AttributeValue> {
+        let mut item: HashMap<String, AttributeValue> = HashMap::from([
+            ("id".to_string(), AttributeValue::S(id.to_string())),
+            (
+                "instance_id".to_string(),
+                AttributeValue::S(instance_id.to_string()),
+            ),
+            ("created_at".to_string(), AttributeValue::N(now.to_string())),
+            ("updated_at".to_string(), AttributeValue::N(now.to_string())),
+        ]);
+        for (name, _, value) in attrs {
+            if let Some(v) = value {
+                item.insert(unaliased(name).to_string(), v);
+            }
+        }
+        item
+    }
+
+    /// `PutItem` a brand-new row, conditioned on `attribute_not_exists(id)`.
+    async fn put_new_row(
+        &self,
+        table: &str,
+        op: &'static str,
+        item: HashMap<String, AttributeValue>,
+    ) -> db::Result<()> {
+        let resp = self
+            .client
+            .put_item()
+            .table_name(self.table_name(table))
+            .set_item(Some(item))
+            .condition_expression("attribute_not_exists(id)")
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        record_capacity(op, resp.consumed_capacity(), CapKind::Write);
+        Ok(())
+    }
+
+    /// Every row of `table` for one instance, via its `instance_id-index`.
+    async fn list_by_instance<R>(
+        &self,
+        table: &str,
+        op: &'static str,
+        instance_id: &str,
+    ) -> db::Result<Vec<R>>
+    where
+        Item: TryInto<R, Error = HydrationError>,
+    {
+        query_all(op, || {
+            self.client
+                .query()
+                .table_name(self.table_name(table))
+                .index_name("instance_id-index")
+                .key_condition_expression("instance_id = :instance_id")
+                .expression_attribute_values(
+                    ":instance_id",
+                    AttributeValue::S(instance_id.to_string()),
+                )
+        })
+        .await
+    }
+
+    /// Full-replace update of an existing row: `SET` every present attribute
+    /// of `attrs`, `REMOVE` every absent one, bump `updated_at`, conditioned
+    /// on `attribute_exists(id)` (`NotFound` naming `what` otherwise).
+    async fn replace_row_attributes(
+        &self,
+        table: &str,
+        op: &'static str,
+        id: &str,
+        what: &str,
+        attrs: Vec<(&'static str, &'static str, Option<AttributeValue>)>,
+    ) -> db::Result<()> {
+        self.ensure_writable()?;
+        let now = crate::clock::now_sec();
+        let aliases: Vec<&'static str> = attrs
+            .iter()
+            .map(|(name, _, _)| *name)
+            .filter(|name| name.starts_with('#'))
+            .collect();
+        let (expr, values) = set_remove_expression(attrs, &["updated_at = :updated_at"]);
+        let mut req = self
+            .client
+            .update_item()
+            .table_name(self.table_name(table))
+            .key("id", AttributeValue::S(id.to_string()))
+            .condition_expression("attribute_exists(id)")
+            .expression_attribute_values(":updated_at", AttributeValue::N(now.to_string()))
+            .update_expression(expr);
+        for alias in aliases {
+            req = req.expression_attribute_names(alias, unaliased(alias));
+        }
+        for (placeholder, value) in values {
+            req = req.expression_attribute_values(placeholder, value);
+        }
+        let resp = req
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| map_update_err(e, format!("{what} {id}")))?;
+        record_capacity(op, resp.consumed_capacity(), CapKind::Write);
+        Ok(())
     }
 
     /// One page of a base-table scan, hydrated leniently so a corrupt row is
@@ -2208,7 +2461,7 @@ impl db::Handler for Handler {
         if public_submission_enabled {
             req = req.item("public_submission_enabled", AttributeValue::Bool(true));
         }
-        if kind == db::InstanceKind::Finance {
+        if kind != db::InstanceKind::Support {
             req = req.item("kind", AttributeValue::S(kind.as_str().to_string()));
         }
         let resp = req
@@ -3497,6 +3750,125 @@ impl db::Handler for Handler {
             .map_err(|e| map_update_err(e, format!("Client {id}")))?;
         record_capacity("update_client", resp.consumed_capacity(), CapKind::Write);
         Ok(())
+    }
+
+    // ── household ─────────────────────────────────────────────────────────
+
+    async fn create_household_person(
+        &self,
+        instance_id: &str,
+        fields: &db::HouseholdPersonFields,
+    ) -> db::Result<db::HouseholdPerson> {
+        self.ensure_writable()?;
+        let id = new_id();
+        let now = crate::clock::now_sec();
+        let item = self.new_row_item(&id, instance_id, now, household_person_attributes(fields));
+        self.put_new_row("household_person", "create_household_person", item)
+            .await?;
+        Ok(db::HouseholdPerson {
+            id,
+            instance_id: instance_id.to_string(),
+            fields: fields.clone(),
+            archived: false,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    async fn get_household_people<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdPerson>>> {
+        self.get_records("household_person", ids).await
+    }
+
+    async fn list_household_people_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdPerson>> {
+        self.list_by_instance(
+            "household_person",
+            "list_household_people_by_instance",
+            instance_id,
+        )
+        .await
+    }
+
+    async fn update_household_person(
+        &self,
+        id: &str,
+        fields: &db::HouseholdPersonFields,
+        archived: bool,
+    ) -> db::Result<()> {
+        let mut attrs = household_person_attributes(fields);
+        // Omit-optional-attributes house rule: only ever written `true`.
+        attrs.push((
+            "archived",
+            ":archived",
+            archived.then_some(AttributeValue::Bool(true)),
+        ));
+        self.replace_row_attributes(
+            "household_person",
+            "update_household_person",
+            id,
+            "HouseholdPerson",
+            attrs,
+        )
+        .await
+    }
+
+    async fn create_household_account(
+        &self,
+        instance_id: &str,
+        fields: &db::HouseholdAccountFields,
+    ) -> db::Result<db::HouseholdAccount> {
+        self.ensure_writable()?;
+        let id = new_id();
+        let now = crate::clock::now_sec();
+        let item = self.new_row_item(&id, instance_id, now, household_account_attributes(fields));
+        self.put_new_row("household_account", "create_household_account", item)
+            .await?;
+        Ok(db::HouseholdAccount {
+            id,
+            instance_id: instance_id.to_string(),
+            fields: fields.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    async fn get_household_accounts<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdAccount>>> {
+        self.get_records("household_account", ids).await
+    }
+
+    async fn list_household_accounts_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdAccount>> {
+        self.list_by_instance(
+            "household_account",
+            "list_household_accounts_by_instance",
+            instance_id,
+        )
+        .await
+    }
+
+    async fn update_household_account(
+        &self,
+        id: &str,
+        fields: &db::HouseholdAccountFields,
+    ) -> db::Result<()> {
+        self.replace_row_attributes(
+            "household_account",
+            "update_household_account",
+            id,
+            "HouseholdAccount",
+            household_account_attributes(fields),
+        )
+        .await
     }
 
     // ── project ───────────────────────────────────────────────────────────

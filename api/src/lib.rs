@@ -12,6 +12,7 @@ pub mod environment;
 pub mod expire;
 pub mod finance;
 pub mod graphql;
+pub mod household;
 pub mod inbound;
 pub mod local_dev;
 pub mod mail;

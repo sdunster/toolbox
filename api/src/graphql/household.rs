@@ -1,0 +1,462 @@
+//! GraphQL types and resolver bodies for household instances (see CLAUDE.md's
+//! "Household" entry). The resolvers themselves sit on `QueryRoot`/
+//! `MutationRoot` like everything else and call into here, which keeps the
+//! already-large `query.rs`/`mutations.rs` from growing by much.
+//!
+//! Every operation is `Member` (owner or agent) of a **household** instance;
+//! another kind is refused with a plain validation error through
+//! `db::require_instance_kind`, like the finance operations. Id-only reads
+//! and writes answer `null`/`NOT_FOUND` alike for a missing row and one in an
+//! instance the caller isn't a member of. Superusers get nothing — no
+//! `Member` — the same boundary as tickets and finance.
+
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow};
+use async_graphql::{Context, Enum, ID, InputObject, Object};
+
+use crate::app::{App, HasDb};
+use crate::auth::AuthInfo;
+use crate::db;
+use crate::db::Handler as _;
+use crate::household;
+
+use super::auth::is_member;
+use super::error::ApiError;
+
+/// `household_person.kind`.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdPersonKindType {
+    Adult,
+    Child,
+}
+
+impl From<db::HouseholdPersonKind> for HouseholdPersonKindType {
+    fn from(k: db::HouseholdPersonKind) -> Self {
+        match k {
+            db::HouseholdPersonKind::Adult => Self::Adult,
+            db::HouseholdPersonKind::Child => Self::Child,
+        }
+    }
+}
+
+impl From<HouseholdPersonKindType> for db::HouseholdPersonKind {
+    fn from(k: HouseholdPersonKindType) -> Self {
+        match k {
+            HouseholdPersonKindType::Adult => Self::Adult,
+            HouseholdPersonKindType::Child => Self::Child,
+        }
+    }
+}
+
+/// `household_account.account_type`.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdAccountTypeEnum {
+    Transaction,
+    Savings,
+    Offset,
+    CreditCard,
+    Mortgage,
+    Loan,
+    Brokerage,
+    Other,
+}
+
+impl From<db::HouseholdAccountType> for HouseholdAccountTypeEnum {
+    fn from(t: db::HouseholdAccountType) -> Self {
+        use db::HouseholdAccountType as T;
+        match t {
+            T::Transaction => Self::Transaction,
+            T::Savings => Self::Savings,
+            T::Offset => Self::Offset,
+            T::CreditCard => Self::CreditCard,
+            T::Mortgage => Self::Mortgage,
+            T::Loan => Self::Loan,
+            T::Brokerage => Self::Brokerage,
+            T::Other => Self::Other,
+        }
+    }
+}
+
+impl From<HouseholdAccountTypeEnum> for db::HouseholdAccountType {
+    fn from(t: HouseholdAccountTypeEnum) -> Self {
+        use HouseholdAccountTypeEnum as T;
+        match t {
+            T::Transaction => Self::Transaction,
+            T::Savings => Self::Savings,
+            T::Offset => Self::Offset,
+            T::CreditCard => Self::CreditCard,
+            T::Mortgage => Self::Mortgage,
+            T::Loan => Self::Loan,
+            T::Brokerage => Self::Brokerage,
+            T::Other => Self::Other,
+        }
+    }
+}
+
+/// `createHouseholdPerson`/`updateHouseholdPerson`'s argument (update is a
+/// full replace).
+#[derive(InputObject, Clone, Debug)]
+pub struct HouseholdPersonInput {
+    pub name: String,
+    pub kind: HouseholdPersonKindType,
+}
+
+/// `createHouseholdAccount`/`updateHouseholdAccount`'s argument (update is
+/// a full replace — every field is written, a blank or `null` optional one
+/// is removed).
+///
+/// - `institution`: a lowercase slug (`nab`, `chase`) — what an import's
+///   parser is chosen by.
+/// - `currency`: ISO code; `null`/blank means `AUD`.
+/// - `accountNumber`: spaces and `-` are stripped; unique in the household.
+/// - `holderPersonIds`: people of this household (two for a joint account).
+/// - `offsetsAccountId`: the mortgage/loan this deposit account offsets.
+/// - `openedOn`/`closedOn`: `YYYY-MM-DD`; a `closedOn` marks it closed or
+///   no longer used.
+#[derive(InputObject, Clone, Debug)]
+pub struct HouseholdAccountInput {
+    pub name: String,
+    pub institution: String,
+    pub account_type: HouseholdAccountTypeEnum,
+    pub currency: Option<String>,
+    pub account_number: Option<String>,
+    #[graphql(default)]
+    pub holder_person_ids: Vec<ID>,
+    pub offsets_account_id: Option<ID>,
+    pub opened_on: Option<String>,
+    pub closed_on: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// A `household_person` row. See `db::HouseholdPerson`.
+pub struct HouseholdPerson<A> {
+    _marker: PhantomData<A>,
+    rec: db::HouseholdPerson,
+}
+
+impl<A> HouseholdPerson<A> {
+    pub fn new(rec: db::HouseholdPerson) -> Self {
+        Self {
+            _marker: PhantomData,
+            rec,
+        }
+    }
+}
+
+#[Object]
+impl<A: App + HasDb + Send + Sync + 'static> HouseholdPerson<A> {
+    async fn id(&self) -> ID {
+        ID(self.rec.id.clone())
+    }
+    async fn name(&self) -> &str {
+        &self.rec.fields.name
+    }
+    async fn kind(&self) -> HouseholdPersonKindType {
+        self.rec.fields.kind.into()
+    }
+    async fn archived(&self) -> bool {
+        self.rec.archived
+    }
+    async fn created_at(&self) -> i64 {
+        self.rec.created_at as i64
+    }
+    async fn updated_at(&self) -> i64 {
+        self.rec.updated_at as i64
+    }
+}
+
+/// A `household_account` row. See `db::HouseholdAccount`.
+pub struct HouseholdAccount<A> {
+    _marker: PhantomData<A>,
+    rec: db::HouseholdAccount,
+}
+
+impl<A> HouseholdAccount<A> {
+    pub fn new(rec: db::HouseholdAccount) -> Self {
+        Self {
+            _marker: PhantomData,
+            rec,
+        }
+    }
+}
+
+#[Object]
+impl<A: App + HasDb + Send + Sync + 'static> HouseholdAccount<A> {
+    async fn id(&self) -> ID {
+        ID(self.rec.id.clone())
+    }
+    async fn name(&self) -> &str {
+        &self.rec.fields.name
+    }
+    /// Lowercase slug (`nab`, `chase`).
+    async fn institution(&self) -> &str {
+        &self.rec.fields.institution
+    }
+    async fn account_type(&self) -> HouseholdAccountTypeEnum {
+        self.rec.fields.account_type.into()
+    }
+    /// ISO code; every amount on the account is in it.
+    async fn currency(&self) -> &str {
+        &self.rec.fields.currency
+    }
+    /// Letters and digits only.
+    async fn account_number(&self) -> Option<&str> {
+        self.rec.fields.account_number.as_deref()
+    }
+    /// Who holds it — two people for a joint account.
+    async fn holders(&self, ctx: &Context<'_>) -> Result<Vec<HouseholdPerson<A>>> {
+        if self.rec.fields.holder_person_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(app
+            .db()
+            .get_household_people(&self.rec.fields.holder_person_ids)
+            .await?
+            .into_iter()
+            .flatten()
+            .map(HouseholdPerson::new)
+            .collect())
+    }
+    /// The mortgage/loan this account offsets, if any.
+    async fn offsets_account(&self, ctx: &Context<'_>) -> Result<Option<HouseholdAccount<A>>> {
+        let Some(id) = &self.rec.fields.offsets_account_id else {
+            return Ok(None);
+        };
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(app
+            .db()
+            .get_household_accounts(&[id.as_str()])
+            .await?
+            .into_iter()
+            .next()
+            .flatten()
+            .map(HouseholdAccount::new))
+    }
+    /// `YYYY-MM-DD`.
+    async fn opened_on(&self) -> Option<&str> {
+        self.rec.fields.opened_on.as_deref()
+    }
+    /// `YYYY-MM-DD`; set means closed or no longer used.
+    async fn closed_on(&self) -> Option<&str> {
+        self.rec.fields.closed_on.as_deref()
+    }
+    async fn notes(&self) -> Option<&str> {
+        self.rec.fields.notes.as_deref()
+    }
+    async fn created_at(&self) -> i64 {
+        self.rec.created_at as i64
+    }
+    async fn updated_at(&self) -> i64 {
+        self.rec.updated_at as i64
+    }
+}
+
+// ── Resolver bodies ─────────────────────────────────────────────────────────
+
+/// The instance, refused unless it's a household one: `NOT_FOUND` when
+/// missing, a validation error for another kind (`require_instance_kind`).
+/// The caller's `Member` guard has already run.
+async fn household_instance<A: App + HasDb>(app: &A, instance_id: &str) -> Result<db::Instance> {
+    let instance = app
+        .db()
+        .get_instances(&[instance_id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|i| !i.deleted)
+        .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
+    db::require_instance_kind(&instance, db::InstanceKind::Household).map_err(|e| anyhow!(e))?;
+    Ok(instance)
+}
+
+fn caller_memberships<'a>(ctx: &'a Context<'_>) -> Result<&'a [crate::auth::Membership]> {
+    match ctx.data_opt::<AuthInfo>() {
+        Some(AuthInfo::User { memberships, .. }) => Ok(memberships.as_slice()),
+        _ => Err(ApiError::forbidden("Must be authenticated as a user").into()),
+    }
+}
+
+/// A person by id, `None` unless the caller is a member of its instance.
+pub async fn load_person<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+) -> Result<Option<db::HouseholdPerson>> {
+    let memberships = caller_memberships(ctx)?;
+    Ok(app
+        .db()
+        .get_household_people(&[id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|p| is_member(memberships, &p.instance_id)))
+}
+
+/// An account by id, `None` unless the caller is a member of its instance.
+pub async fn load_account<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+) -> Result<Option<db::HouseholdAccount>> {
+    let memberships = caller_memberships(ctx)?;
+    Ok(app
+        .db()
+        .get_household_accounts(&[id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|a| is_member(memberships, &a.instance_id)))
+}
+
+/// `householdPeople`: sorted by name, archived ones only on request.
+pub async fn list_people<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    include_archived: bool,
+) -> Result<Vec<db::HouseholdPerson>> {
+    household_instance(app, instance_id).await?;
+    let mut people = app
+        .db()
+        .list_household_people_by_instance(instance_id)
+        .await?;
+    if !include_archived {
+        people.retain(|p| !p.archived);
+    }
+    people.sort_by_key(|p| p.fields.name.to_lowercase());
+    Ok(people)
+}
+
+/// `householdAccounts`: open ones first, each group by name; closed ones
+/// only on request.
+pub async fn list_accounts<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    include_closed: bool,
+) -> Result<Vec<db::HouseholdAccount>> {
+    household_instance(app, instance_id).await?;
+    let mut accounts = app
+        .db()
+        .list_household_accounts_by_instance(instance_id)
+        .await?;
+    if !include_closed {
+        accounts.retain(|a| a.fields.closed_on.is_none());
+    }
+    accounts.sort_by_key(|a| (a.fields.closed_on.is_some(), a.fields.name.to_lowercase()));
+    Ok(accounts)
+}
+
+pub async fn create_person<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    input: &HouseholdPersonInput,
+) -> Result<db::HouseholdPerson> {
+    let instance = household_instance(app, instance_id).await?;
+    let fields = household::validate_person_fields(&input.name, input.kind.into())
+        .map_err(|e| anyhow!(e))?;
+    Ok(app
+        .db()
+        .create_household_person(&instance.id, &fields)
+        .await?)
+}
+
+pub async fn update_person<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+    input: &HouseholdPersonInput,
+    archived: bool,
+) -> Result<db::HouseholdPerson> {
+    let current = load_person(ctx, app, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("HouseholdPerson", id))?;
+    let fields = household::validate_person_fields(&input.name, input.kind.into())
+        .map_err(|e| anyhow!(e))?;
+    app.db()
+        .update_household_person(&current.id, &fields, archived)
+        .await?;
+    Ok(db::HouseholdPerson {
+        fields,
+        archived,
+        updated_at: crate::clock::now_sec(),
+        ..current
+    })
+}
+
+/// Validate `input` against the instance's current accounts and people.
+async fn account_fields<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    self_id: Option<&str>,
+    input: &HouseholdAccountInput,
+) -> Result<db::HouseholdAccountFields> {
+    let accounts = app
+        .db()
+        .list_household_accounts_by_instance(instance_id)
+        .await?;
+    let people = app
+        .db()
+        .list_household_people_by_instance(instance_id)
+        .await?;
+    let holders: Vec<String> = input
+        .holder_person_ids
+        .iter()
+        .map(|i| i.to_string())
+        .collect();
+    household::validate_account_fields(
+        &household::AccountInput {
+            name: &input.name,
+            institution: &input.institution,
+            account_type: Some(input.account_type.into()),
+            currency: input.currency.as_deref(),
+            account_number: input.account_number.as_deref(),
+            holder_person_ids: &holders,
+            offsets_account_id: input.offsets_account_id.as_ref().map(|i| i.as_str()),
+            opened_on: input.opened_on.as_deref(),
+            closed_on: input.closed_on.as_deref(),
+            notes: input.notes.as_deref(),
+        },
+        self_id,
+        &accounts,
+        &people,
+    )
+    .map_err(|e| anyhow!(e))
+}
+
+pub async fn create_account<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    input: &HouseholdAccountInput,
+) -> Result<db::HouseholdAccount> {
+    let instance = household_instance(app, instance_id).await?;
+    let fields = account_fields(app, &instance.id, None, input).await?;
+    Ok(app
+        .db()
+        .create_household_account(&instance.id, &fields)
+        .await?)
+}
+
+pub async fn update_account<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+    input: &HouseholdAccountInput,
+) -> Result<db::HouseholdAccount> {
+    let current = load_account(ctx, app, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("HouseholdAccount", id))?;
+    let fields = account_fields(app, &current.instance_id, Some(&current.id), input).await?;
+    app.db()
+        .update_household_account(&current.id, &fields)
+        .await?;
+    Ok(db::HouseholdAccount {
+        fields,
+        updated_at: crate::clock::now_sec(),
+        ..current
+    })
+}

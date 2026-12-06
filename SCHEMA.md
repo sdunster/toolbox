@@ -51,7 +51,7 @@ instance record, so projecting more into the index would just be wasted storage.
 **Non-obvious attributes (not in the table definition):**
 
 - `name` (S) — display name
-- `kind` (S) — `"finance"` only; absent means `"support"`. Set once at creation
+- `kind` (S) — `"finance"` or `"household"`; absent means `"support"`. Set once at creation
   (`createInstance`/`instance create --kind`), **immutable after creation** — no mutation and no
   CLI command changes it. See CLAUDE.md's "Finance" house rule for the kind-isolation rule this
   drives (a support-only operation rejects a finance instance identically to a missing/deleted
@@ -585,6 +585,65 @@ Who a finance instance bills: one row per client, shared by all of that client's
 `updateClient` is a full replace (a blank optional field `REMOVE`s the attribute). A draft invoice
 shows its client's details live; a finalized one has them frozen in its snapshot. Same guards as
 `project`: any member, `NOT_FOUND` for missing and not-yours alike, superusers get nothing.
+
+---
+
+### `{prefix}_household_person`
+
+Someone in a household instance's family: an account holder, or who a transaction was for.
+Household-only (see CLAUDE.md's "Household" entry).
+
+| Attribute     | Type | Role                   |
+| ------------- | ---- | ---------------------- |
+| `id`          | S    | Hash key (PK) — nanoid |
+| `instance_id` | S    | GSI hash key           |
+
+**GSIs:** `instance_id-index` (hash `instance_id`, ALL) — the people list, unpaginated (a family is
+a handful of rows).
+
+**Non-obvious attributes:**
+
+- `name` (S) — required.
+- `kind` (S) — `adult` \| `child`.
+- `archived` (Bool) — only ever written `true`; hides the person from pickers. There is no delete:
+  transactions will reference people.
+- `created_at`, `updated_at` (N)
+
+---
+
+### `{prefix}_household_account`
+
+One account (bank, card, loan, brokerage) of a household instance, in one currency.
+Household-only.
+
+| Attribute     | Type | Role                   |
+| ------------- | ---- | ---------------------- |
+| `id`          | S    | Hash key (PK) — nanoid |
+| `instance_id` | S    | GSI hash key           |
+
+**GSIs:** `instance_id-index` (hash `instance_id`, ALL) — the accounts list, unpaginated.
+
+**Non-obvious attributes:**
+
+- `name` (S), `institution` (S) — required. `institution` is a lowercase slug (`nab`, `chase`):
+  imports choose their parser by it.
+- `account_type` (S) — `transaction` \| `savings` \| `offset` \| `credit_card` \| `mortgage` \|
+  `loan` \| `brokerage` \| `other` (`type` is a DynamoDB reserved word).
+- `currency` (S) — ISO code, always written (`AUD` when not given).
+- `account_number` (S) — optional; letters and digits only (spaces and `-` stripped). Unique within
+  the instance — a pre-check against the instance's accounts, not a guarantee (same caveat as
+  `instance.slug`).
+- `holder_person_ids` (SS) — optional; `household_person` ids, two for a joint account. Absent when
+  empty.
+- `offsets_account_id` (S) — optional; the `mortgage`/`loan` account of the same instance this
+  deposit account offsets.
+- `opened_on`, `closed_on` (S, `YYYY-MM-DD`) — optional; `closed_on` present means closed or no
+  longer used, and hides the account from the default list. There is no delete.
+- `notes` (S) — optional.
+- `created_at`, `updated_at` (N)
+
+Both tables: `update*` is a full replace (an absent optional field is `REMOVE`d); any member may
+write; `NOT_FOUND` for a missing row and one in another instance alike; superusers get nothing.
 
 ---
 

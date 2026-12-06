@@ -34,6 +34,9 @@ use super::error::ApiError;
 use super::finance::{
     CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
 };
+use super::household::{
+    self as hh, HouseholdAccount, HouseholdAccountInput, HouseholdPerson, HouseholdPersonInput,
+};
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
     Client, ClientInput, CreateProjectInput, CreatedApiToken, Expense, ExpenseInput,
@@ -4556,6 +4559,63 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         let mut brands = instance.brands.clone();
         brands[index] = brand;
         save_brands(&*self.app, instance, brands).await
+    }
+
+    // ── Household ─────────────────────────────────────────────────────────────
+
+    /// Add a person to a household instance. Member; refuses another kind of
+    /// instance. See `HouseholdPersonInput`.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_person(
+        &self,
+        instance_id: ID,
+        input: HouseholdPersonInput,
+    ) -> Result<HouseholdPerson<A>> {
+        Ok(HouseholdPerson::new(
+            hh::create_person(&*self.app, instance_id.as_str(), &input).await?,
+        ))
+    }
+
+    /// Full-replace a household person, including `archived` (default
+    /// `false`). There is no delete. `NOT_FOUND` for missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_person(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        input: HouseholdPersonInput,
+        #[graphql(default)] archived: bool,
+    ) -> Result<HouseholdPerson<A>> {
+        Ok(HouseholdPerson::new(
+            hh::update_person(ctx, &*self.app, id.as_str(), &input, archived).await?,
+        ))
+    }
+
+    /// Add an account to a household instance. Member; refuses another kind
+    /// of instance. See `HouseholdAccountInput`.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_account(
+        &self,
+        instance_id: ID,
+        input: HouseholdAccountInput,
+    ) -> Result<HouseholdAccount<A>> {
+        Ok(HouseholdAccount::new(
+            hh::create_account(&*self.app, instance_id.as_str(), &input).await?,
+        ))
+    }
+
+    /// Full-replace a household account. There is no delete; set
+    /// `closedOn` instead. `NOT_FOUND` for missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_account(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        input: HouseholdAccountInput,
+    ) -> Result<HouseholdAccount<A>> {
+        Ok(HouseholdAccount::new(
+            hh::update_account(ctx, &*self.app, id.as_str(), &input).await?,
+        ))
     }
 
     // ── Clients ───────────────────────────────────────────────────────────────

@@ -1,0 +1,477 @@
+//! MCP tools for household instances (a family's personal finances — see
+//! CLAUDE.md's "Household" entry): the people in the family and their
+//! accounts. Transactions, imports and enrichment arrive in later tools.
+//!
+//! Every tool runs one fixed GraphQL document as the caller (see
+//! [`super::tool`]), so authorization is the site's: only a real member of a
+//! **household** instance can use them, a superuser without a membership sees
+//! nothing, and another kind of instance is refused by the resolver's own kind
+//! check. **No household tool sends email.**
+//!
+//! The update tools merge: they read the row, apply only the arguments given
+//! (an empty string clears an optional field), and write the full replace the
+//! GraphQL mutation takes.
+
+use serde_json::{Value, json};
+
+use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
+
+use super::finance::{rename, string_arg, wrap};
+use super::tool::{ToolContext, ToolOutcome, missing_argument};
+
+const PERSON_FIELDS: &str = "id name kind archived createdAt updatedAt";
+
+const ACCOUNT_FIELDS: &str = "id name institution accountType currency accountNumber \
+     holders { id name } offsetsAccount { id name } openedOn closedOn notes createdAt updatedAt";
+
+const ACCOUNT_TYPES: [&str; 8] = [
+    "TRANSACTION",
+    "SAVINGS",
+    "OFFSET",
+    "CREDIT_CARD",
+    "MORTGAGE",
+    "LOAN",
+    "BROKERAGE",
+    "OTHER",
+];
+
+/// The optional text fields of an account: the arguments an update merges
+/// and an empty string clears.
+const ACCOUNT_OPTIONAL_FIELDS: [&str; 5] =
+    ["accountNumber", "openedOn", "closedOn", "notes", "currency"];
+
+fn person_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "kind": { "type": "string", "enum": ["ADULT", "CHILD"] },
+            "archived": { "type": "boolean" },
+            "createdAt": { "type": "integer", "description": "Unix seconds." },
+            "updatedAt": { "type": "integer", "description": "Unix seconds." },
+        },
+    })
+}
+
+fn account_schema() -> Value {
+    let named = json!({
+        "type": "object",
+        "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "institution": { "type": "string", "description": "Lowercase slug, e.g. \"nab\"." },
+            "accountType": { "type": "string", "enum": ACCOUNT_TYPES },
+            "currency": { "type": "string", "description": "ISO code, e.g. AUD." },
+            "accountNumber": { "type": ["string", "null"] },
+            "holders": { "type": "array", "items": named },
+            "offsetsAccount": { "anyOf": [named, { "type": "null" }] },
+            "openedOn": { "type": ["string", "null"], "description": "YYYY-MM-DD." },
+            "closedOn": { "type": ["string", "null"], "description": "YYYY-MM-DD; set means closed or no longer used." },
+            "notes": { "type": ["string", "null"] },
+            "createdAt": { "type": "integer", "description": "Unix seconds." },
+            "updatedAt": { "type": "integer", "description": "Unix seconds." },
+        },
+    })
+}
+
+/// The account properties `create_household_account` and
+/// `update_household_account` share.
+fn account_props() -> serde_json::Map<String, Value> {
+    let props = json!({
+        "name": { "type": "string" },
+        "institution": { "type": "string", "description": "Lowercase slug for the bank or \
+            provider, e.g. \"nab\", \"chase\", \"apple\". Imports choose their parser by it." },
+        "accountType": { "type": "string", "enum": ACCOUNT_TYPES },
+        "currency": { "type": "string", "description": "ISO code; defaults to AUD." },
+        "accountNumber": { "type": "string", "description": "As the bank prints it; spaces \
+            and '-' are stripped. Unique in the household. Imports check a file against it." },
+        "holderPersonIds": { "type": "array", "items": { "type": "string" },
+            "description": "Ids from list_household_people — both people for a joint account." },
+        "offsetsAccountId": { "type": "string", "description": "The MORTGAGE or LOAN account \
+            this deposit account offsets." },
+        "openedOn": { "type": "string", "description": "YYYY-MM-DD." },
+        "closedOn": { "type": "string", "description": "YYYY-MM-DD; marks it closed or no \
+            longer used." },
+        "notes": { "type": "string" },
+    });
+    match props {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+pub fn catalogue() -> Vec<Value> {
+    let mut create_props = account_props();
+    create_props.insert("instanceId".into(), json!({ "type": "string" }));
+    let mut update_props = account_props();
+    update_props.insert("id".into(), json!({ "type": "string" }));
+    update_props["offsetsAccountId"]["description"] =
+        json!("The MORTGAGE or LOAN account this deposit account offsets; empty string clears it.");
+
+    vec![
+        json!({
+            "name": "list_household_people",
+            "title": "List household people",
+            "description": "List the people of a HOUSEHOLD instance (account holders, and who \
+                spending is for), by name. Archived people are hidden unless `includeArchived` \
+                is true. Get `instanceId` from `whoami` (instances of kind HOUSEHOLD).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "includeArchived": { "type": "boolean", "default": false },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("people", json!({ "type": "array", "items": person_schema() })),
+            "annotations": { "title": "List household people", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "create_household_person",
+            "title": "Add household person",
+            "description": "Add a person to a HOUSEHOLD instance: an ADULT (typically an \
+                account holder) or a CHILD.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["ADULT", "CHILD"] },
+                },
+                "required": ["instanceId", "name", "kind"],
+            },
+            "outputSchema": wrap("person", person_schema()),
+            "annotations": { "title": "Add household person", "idempotentHint": false },
+        }),
+        json!({
+            "name": "update_household_person",
+            "title": "Update household person",
+            "description": "Change a household person. Only the fields you pass change. \
+                There is no delete; `archived` true hides them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["ADULT", "CHILD"] },
+                    "archived": { "type": "boolean" },
+                },
+                "required": ["id"],
+            },
+            "outputSchema": wrap("person", person_schema()),
+            "annotations": { "title": "Update household person", "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_accounts",
+            "title": "List household accounts",
+            "description": "List the accounts of a HOUSEHOLD instance (bank, card, loan and \
+                brokerage accounts), open ones by name. Closed accounts are included only when \
+                `includeClosed` is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "includeClosed": { "type": "boolean", "default": false },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("accounts", json!({ "type": "array", "items": account_schema() })),
+            "annotations": { "title": "List household accounts", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "create_household_account",
+            "title": "Add household account",
+            "description": "Add an account to a HOUSEHOLD instance. `name`, `institution` and \
+                `accountType` are required; currency defaults to AUD.",
+            "inputSchema": {
+                "type": "object",
+                "properties": Value::Object(create_props),
+                "required": ["instanceId", "name", "institution", "accountType"],
+            },
+            "outputSchema": wrap("account", account_schema()),
+            "annotations": { "title": "Add household account", "idempotentHint": false },
+        }),
+        json!({
+            "name": "update_household_account",
+            "title": "Update household account",
+            "description": "Change a household account. Only the fields you pass change; an \
+                empty string clears an optional one, and `holderPersonIds` replaces the whole \
+                list. There is no delete: set `closedOn` instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": Value::Object(update_props),
+                "required": ["id"],
+            },
+            "outputSchema": wrap("account", account_schema()),
+            "annotations": { "title": "Update household account", "idempotentHint": true },
+        }),
+    ]
+}
+
+/// `None` when `name` isn't one of this module's tools.
+pub async fn dispatch<A>(
+    ctx: &ToolContext<'_, A>,
+    name: &str,
+    arguments: &Value,
+) -> Option<ToolOutcome>
+where
+    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
+{
+    Some(match name {
+        "list_household_people" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpHouseholdPeople($instanceId: ID!, $archived: Boolean!) {{ \
+                 householdPeople(instanceId: $instanceId, includeArchived: $archived) \
+                 {{ {PERSON_FIELDS} }} }}"
+            );
+            let archived = arguments
+                .get("includeArchived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            rename(
+                ctx.run(
+                    &doc,
+                    json!({ "instanceId": instance_id, "archived": archived }),
+                )
+                .await,
+                "householdPeople",
+                "people",
+            )
+        }
+        "create_household_person" => {
+            let (Some(instance_id), Some(person_name), Some(kind)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "name"),
+                string_arg(arguments, "kind"),
+            ) else {
+                return Some(missing_argument("instanceId/name/kind"));
+            };
+            let doc = format!(
+                "mutation McpCreateHouseholdPerson($instanceId: ID!, $input: HouseholdPersonInput!) \
+                 {{ createHouseholdPerson(instanceId: $instanceId, input: $input) \
+                 {{ {PERSON_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(
+                    &doc,
+                    json!({ "instanceId": instance_id,
+                            "input": { "name": person_name, "kind": kind } }),
+                )
+                .await,
+                "createHouseholdPerson",
+                "person",
+            )
+        }
+        "update_household_person" => update_person(ctx, arguments).await,
+        "list_household_accounts" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpHouseholdAccounts($instanceId: ID!, $closed: Boolean!) {{ \
+                 householdAccounts(instanceId: $instanceId, includeClosed: $closed) \
+                 {{ {ACCOUNT_FIELDS} }} }}"
+            );
+            let closed = arguments
+                .get("includeClosed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id, "closed": closed }))
+                    .await,
+                "householdAccounts",
+                "accounts",
+            )
+        }
+        "create_household_account" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let input = match account_input(arguments, &Value::Null) {
+                Ok(i) => i,
+                Err(outcome) => return Some(outcome),
+            };
+            let doc = format!(
+                "mutation McpCreateHouseholdAccount($instanceId: ID!, $input: HouseholdAccountInput!) \
+                 {{ createHouseholdAccount(instanceId: $instanceId, input: $input) \
+                 {{ {ACCOUNT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id, "input": input }))
+                    .await,
+                "createHouseholdAccount",
+                "account",
+            )
+        }
+        "update_household_account" => update_account(ctx, arguments).await,
+        _ => return None,
+    })
+}
+
+/// `HouseholdAccountInput` from the arguments, each missing one taken from
+/// `current` (the row as `ACCOUNT_FIELDS` reads it; `Null` on create). An
+/// empty string clears an optional field.
+fn account_input(arguments: &Value, current: &Value) -> Result<Value, ToolOutcome> {
+    let required = |field: &str| -> Result<Value, ToolOutcome> {
+        match string_arg(arguments, field) {
+            Some(s) => Ok(json!(s)),
+            None if current[field].is_string() => Ok(current[field].clone()),
+            None => Err(missing_argument(field)),
+        }
+    };
+    let mut input = json!({
+        "name": required("name")?,
+        "institution": required("institution")?,
+        "accountType": required("accountType")?,
+    });
+    for field in ACCOUNT_OPTIONAL_FIELDS {
+        input[field] = match arguments.get(field).and_then(Value::as_str) {
+            Some("") => Value::Null,
+            Some(s) => json!(s),
+            None => current[field].clone(),
+        };
+    }
+    input["offsetsAccountId"] = match string_arg(arguments, "offsetsAccountId") {
+        Some("") => Value::Null,
+        Some(s) => json!(s),
+        None => current["offsetsAccount"]["id"].clone(),
+    };
+    input["holderPersonIds"] = match arguments.get("holderPersonIds") {
+        Some(Value::Array(ids)) => Value::Array(ids.clone()),
+        Some(_) => return Err(missing_argument("holderPersonIds")),
+        None => Value::Array(
+            current["holders"]
+                .as_array()
+                .map(|hs| hs.iter().map(|h| h["id"].clone()).collect())
+                .unwrap_or_default(),
+        ),
+    };
+    Ok(input)
+}
+
+async fn update_person<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
+where
+    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
+{
+    let Some(id) = string_arg(arguments, "id") else {
+        return missing_argument("id");
+    };
+    let read = format!(
+        "query McpHouseholdPerson($id: ID!) {{ householdPerson(id: $id) {{ {PERSON_FIELDS} }} }}"
+    );
+    let current = match ctx.run(&read, json!({ "id": id })).await {
+        Err(e) => return ToolOutcome::Error(e),
+        Ok(data) if data["householdPerson"].is_null() => {
+            return ToolOutcome::error(
+                "Person not found (or you are not a member of their household)",
+            );
+        }
+        Ok(mut data) => data["householdPerson"].take(),
+    };
+    let pick = |field: &str| {
+        string_arg(arguments, field)
+            .map(Value::from)
+            .unwrap_or_else(|| current[field].clone())
+    };
+    let archived = arguments
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| current["archived"].as_bool().unwrap_or(false));
+    let doc = format!(
+        "mutation McpUpdateHouseholdPerson($id: ID!, $input: HouseholdPersonInput!, \
+         $archived: Boolean!) {{ updateHouseholdPerson(id: $id, input: $input, \
+         archived: $archived) {{ {PERSON_FIELDS} }} }}"
+    );
+    rename(
+        ctx.run(
+            &doc,
+            json!({ "id": id, "archived": archived,
+                    "input": { "name": pick("name"), "kind": pick("kind") } }),
+        )
+        .await,
+        "updateHouseholdPerson",
+        "person",
+    )
+}
+
+async fn update_account<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
+where
+    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
+{
+    let Some(id) = string_arg(arguments, "id") else {
+        return missing_argument("id");
+    };
+    let read = format!(
+        "query McpHouseholdAccount($id: ID!) {{ householdAccount(id: $id) {{ {ACCOUNT_FIELDS} }} }}"
+    );
+    let current = match ctx.run(&read, json!({ "id": id })).await {
+        Err(e) => return ToolOutcome::Error(e),
+        Ok(data) if data["householdAccount"].is_null() => {
+            return ToolOutcome::error(
+                "Account not found (or you are not a member of its household)",
+            );
+        }
+        Ok(mut data) => data["householdAccount"].take(),
+    };
+    let input = match account_input(arguments, &current) {
+        Ok(i) => i,
+        Err(outcome) => return outcome,
+    };
+    let doc = format!(
+        "mutation McpUpdateHouseholdAccount($id: ID!, $input: HouseholdAccountInput!) {{ \
+         updateHouseholdAccount(id: $id, input: $input) {{ {ACCOUNT_FIELDS} }} }}"
+    );
+    rename(
+        ctx.run(&doc, json!({ "id": id, "input": input })).await,
+        "updateHouseholdAccount",
+        "account",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_input_merges_clears_and_requires() {
+        let current = json!({
+            "name": "Everyday", "institution": "nab", "accountType": "TRANSACTION",
+            "currency": "AUD", "accountNumber": "366080922", "openedOn": "2021-12-03",
+            "closedOn": null, "notes": "debit cards",
+            "holders": [{ "id": "p1", "name": "A" }, { "id": "p2", "name": "B" }],
+            "offsetsAccount": { "id": "loan", "name": "Home loan" },
+        });
+        let merged = account_input(&json!({ "notes": "", "name": "Main" }), &current).unwrap();
+        assert_eq!(merged["name"], "Main");
+        assert_eq!(merged["notes"], Value::Null);
+        assert_eq!(merged["accountNumber"], "366080922");
+        assert_eq!(merged["offsetsAccountId"], "loan");
+        assert_eq!(merged["holderPersonIds"], json!(["p1", "p2"]));
+
+        let cleared = account_input(
+            &json!({ "offsetsAccountId": "", "holderPersonIds": [] }),
+            &current,
+        )
+        .unwrap();
+        assert_eq!(cleared["offsetsAccountId"], Value::Null);
+        assert_eq!(cleared["holderPersonIds"], json!([]));
+
+        // Create: no current row, so the required fields must be given.
+        assert!(account_input(&json!({ "name": "X" }), &Value::Null).is_err());
+        let created = account_input(
+            &json!({ "name": "X", "institution": "nab", "accountType": "SAVINGS" }),
+            &Value::Null,
+        )
+        .unwrap();
+        assert_eq!(created["holderPersonIds"], json!([]));
+        assert_eq!(created["offsetsAccountId"], Value::Null);
+    }
+}

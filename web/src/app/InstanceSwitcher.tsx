@@ -8,8 +8,10 @@ import type {
 import {
   getStoredSelectedInstanceId,
   homePathForKind,
+  kindLabel,
   setStoredSelectedInstanceId,
   toInstanceKind,
+  type InstanceKind,
   type SelectedInstance,
 } from "./selectedInstance";
 
@@ -28,6 +30,9 @@ const instanceSwitcherFragment = graphql`
 `;
 
 type Membership = InstanceSwitcher_user$data["memberships"][number];
+
+/** The switcher's group order when the user belongs to more than one kind. */
+const KIND_ORDER: InstanceKind[] = ["SUPPORT", "FINANCE", "HOUSEHOLD"];
 
 /** Pages that belong to neither kind — switching kind while on one of these
  * keeps you there; only the nav changes. */
@@ -121,13 +126,13 @@ export function InstanceSwitcher({
     (m) => m.instance.id === selected?.id,
   )?.role;
 
-  const support = memberships.filter(
-    (m) => toInstanceKind(m.instance.kind) === "SUPPORT",
-  );
-  const finance = memberships.filter(
-    (m) => toInstanceKind(m.instance.kind) === "FINANCE",
-  );
-  const grouped = support.length > 0 && finance.length > 0;
+  const groups = KIND_ORDER.map((kind) => ({
+    kind,
+    members: memberships.filter(
+      (m) => toInstanceKind(m.instance.kind) === kind,
+    ),
+  })).filter((g) => g.members.length > 0);
+  const grouped = groups.length > 1;
 
   return (
     <label className="flex items-center gap-2 text-sm">
@@ -138,22 +143,17 @@ export function InstanceSwitcher({
         value={selected?.id ?? ""}
         onChange={(e) => handleChange(e.target.value)}
       >
-        {grouped ? (
-          <>
-            <optgroup label="Support">
-              {support.map((m) => (
-                <Option key={m.instance.id} membership={m} />
-              ))}
-            </optgroup>
-            <optgroup label="Finance">
-              {finance.map((m) => (
-                <Option key={m.instance.id} membership={m} />
-              ))}
-            </optgroup>
-          </>
-        ) : (
-          memberships.map((m) => <Option key={m.instance.id} membership={m} />)
-        )}
+        {grouped
+          ? groups.map((g) => (
+              <optgroup key={g.kind} label={kindLabel(g.kind)}>
+                {g.members.map((m) => (
+                  <Option key={m.instance.id} membership={m} />
+                ))}
+              </optgroup>
+            ))
+          : memberships.map((m) => (
+              <Option key={m.instance.id} membership={m} />
+            ))}
       </select>
       {selectedRole && (
         <span className="rounded-full bg-surface-sunken px-2 py-0.5 text-xs text-ink-muted capitalize">

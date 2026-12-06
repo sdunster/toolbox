@@ -24,6 +24,7 @@ use super::finance::{
     CreditNote, CsvExportType, ExpenseReceiptInfo, GstReport, InvoicePaymentInfo,
     ProjectFinancialsInfo, ReceivablesReport, ReportBasisType,
 };
+use super::household::{self as hh, HouseholdAccount, HouseholdPerson};
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
 use crate::finance::{self, money, report, vehicle};
@@ -55,6 +56,7 @@ impl From<db::WebauthnCredential> for PasskeyInfo {
 pub enum InstanceKindType {
     Support,
     Finance,
+    Household,
 }
 
 impl From<db::InstanceKind> for InstanceKindType {
@@ -62,6 +64,7 @@ impl From<db::InstanceKind> for InstanceKindType {
         match kind {
             db::InstanceKind::Support => Self::Support,
             db::InstanceKind::Finance => Self::Finance,
+            db::InstanceKind::Household => Self::Household,
         }
     }
 }
@@ -71,6 +74,7 @@ impl From<InstanceKindType> for db::InstanceKind {
         match kind {
             InstanceKindType::Support => Self::Support,
             InstanceKindType::Finance => Self::Finance,
+            InstanceKindType::Household => Self::Household,
         }
     }
 }
@@ -3686,6 +3690,74 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             return Ok(None);
         }
         Ok(Some(Project::new(rec)))
+    }
+
+    /// The people of a household instance (account holders and who
+    /// spending is for), by name. Archived ones are hidden unless
+    /// `includeArchived`. Member; refuses another kind of instance.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_people(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        #[graphql(default = false)] include_archived: bool,
+    ) -> Result<Vec<HouseholdPerson<A>>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(
+            hh::list_people(&**app, instance_id.as_str(), include_archived)
+                .await?
+                .into_iter()
+                .map(HouseholdPerson::new)
+                .collect(),
+        )
+    }
+
+    /// One household person by id — `null` when missing or in an instance
+    /// the caller isn't a member of, alike.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn household_person(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+    ) -> Result<Option<HouseholdPerson<A>>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(hh::load_person(ctx, &**app, id.as_str())
+            .await?
+            .map(HouseholdPerson::new))
+    }
+
+    /// The accounts of a household instance: open ones by name, then (with
+    /// `includeClosed`) closed ones. Member; refuses another kind of
+    /// instance.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_accounts(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        #[graphql(default = false)] include_closed: bool,
+    ) -> Result<Vec<HouseholdAccount<A>>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(
+            hh::list_accounts(&**app, instance_id.as_str(), include_closed)
+                .await?
+                .into_iter()
+                .map(HouseholdAccount::new)
+                .collect(),
+        )
+    }
+
+    /// One household account by id — `null` when missing or in an instance
+    /// the caller isn't a member of, alike.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn household_account(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+    ) -> Result<Option<HouseholdAccount<A>>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(hh::load_account(ctx, &**app, id.as_str())
+            .await?
+            .map(HouseholdAccount::new))
     }
 
     /// Every client of a finance instance, sorted by name
