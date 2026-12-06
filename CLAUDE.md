@@ -797,6 +797,25 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     amounts and is only ever linked by hand. Known gap: a conflict resolved with `supersede`
     doesn't move a link off the superseded row — its counterpart still names it until someone
     unlinks and links the replacement.
+  - **The spending summary (`household/summary.rs`, `householdSpendingSummary`,
+    `get_household_spending_summary`) is a pure function over the period's transactions read
+    whole** (≤ 2 years), like the finance reports. **Only `spend`, net of `refund`, is
+    spending**: a transfer never is, and every other kind (income, fees, interest, tax,
+    investments) is totalled in `kinds` beside the spending, never inside it. A split counts as
+    its parts, each inheriting what it doesn't set; a link's pinned kind wins over the stored
+    one; a refund counts in the period it is dated in and, where it has no category, merchant,
+    beneficiary, event or business flag of its own, takes its linked purchase's (the purchase's
+    largest part's, if that is split) — the purchase is fetched by id even when it is outside
+    the period. Everything is AUD cents: another currency converts at the rate on or before the
+    posted date (`summary::to_aud_cents`), and a line with no such rate is left out and listed
+    in `unconverted`, never priced at a guess. `business` lines are the sole trader's — totalled
+    apart, in no group. A line with an `event` is spending but not _baseline_ spending. Groups:
+    category, category group, merchant, beneficiary, account, month, event (a `null` key is "no
+    value"). Filters narrow the spending only; `accountId` narrows everything. **Nothing is
+    dropped silently**: `unclassified` (a real amount and no kind — counted nowhere),
+    `uncategorisedSpendCents`, `unconverted` and `needsReviewCount` say how much of the period
+    the totals don't yet rest on, and the MCP tool tells the client to pass that on. Nothing is
+    stored: it is derived on every read, so it moves as enrichment does.
   - **Balance checks (`household/balance.rs`, `{prefix}_household_balance_check`): a balance read
     off a statement, compared on every read.** `recordHouseholdBalance` (any member) stores one
     account's closing balance for one day — id `{account_id}#{date}`, so recording the day again

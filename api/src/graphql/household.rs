@@ -2585,6 +2585,320 @@ pub async fn transfer_suggestions<A: App + HasDb>(
     Ok(HouseholdTransferSuggestions { total, suggestions })
 }
 
+// ── Spending summary ────────────────────────────────────────────────────────
+
+/// How `householdSpendingSummary` groups spending.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdSpendingGroupBy {
+    /// By category (`food.groceries`).
+    Category,
+    /// By the category's group (`food`).
+    CategoryGroup,
+    Merchant,
+    /// By who it was for; the group with no key is the household.
+    Beneficiary,
+    Account,
+    /// By calendar month (`YYYY-MM`), oldest first.
+    Month,
+    Event,
+}
+
+impl From<HouseholdSpendingGroupBy> for household::summary::GroupBy {
+    fn from(g: HouseholdSpendingGroupBy) -> Self {
+        use HouseholdSpendingGroupBy as G;
+        match g {
+            G::Category => Self::Category,
+            G::CategoryGroup => Self::CategoryGroup,
+            G::Merchant => Self::Merchant,
+            G::Beneficiary => Self::Beneficiary,
+            G::Account => Self::Account,
+            G::Month => Self::Month,
+            G::Event => Self::Event,
+        }
+    }
+}
+
+/// One group of a spending summary.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdSpendingGroup {
+    /// What the group is: a category id or group, a merchant, person or
+    /// account id, a month, an event. `null` for spending with no value
+    /// for the grouping (no category, no merchant, the household as
+    /// beneficiary, no event).
+    pub key: Option<String>,
+    /// The key's name, for display.
+    pub label: String,
+    /// Net of refunds, in AUD cents; negative when refunds outweigh
+    /// purchases.
+    pub spend_cents: i64,
+    /// The same without spending that belongs to an event.
+    pub baseline_spend_cents: i64,
+    /// Lines counted (each part of a split counts).
+    pub count: i32,
+}
+
+/// Money in and out for one kind, in AUD cents.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdKindTotal {
+    pub kind: HouseholdTxnKind,
+    pub money_in_cents: i64,
+    /// Positive: what went out.
+    pub money_out_cents: i64,
+    pub count: i32,
+}
+
+/// Transactions with a real amount and no kind yet, in AUD cents.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdUnclassified {
+    pub count: i32,
+    pub money_in_cents: i64,
+    /// Positive: what went out.
+    pub money_out_cents: i64,
+}
+
+/// Lines left out for want of an exchange rate.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdUnconverted {
+    pub currency: String,
+    pub count: i32,
+    /// In that currency, signed.
+    pub amount_cents: i64,
+}
+
+/// `householdSpendingSummary`'s result. Every amount is AUD cents.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdSpendingSummary {
+    pub from: String,
+    pub to: String,
+    pub currency: String,
+    /// Household spending: kind `SPEND` net of `REFUND`, after the filters.
+    pub spend_cents: i64,
+    /// The same without spending that belongs to an event.
+    pub baseline_spend_cents: i64,
+    /// Spending flagged `business`: the sole trader's, in no group.
+    pub business_spend_cents: i64,
+    /// The part of `spendCents` with no category.
+    pub uncategorised_spend_cents: i64,
+    /// Largest first (months oldest first).
+    pub groups: Vec<HouseholdSpendingGroup>,
+    /// Every kind in the period, whatever the filters: transfers, income,
+    /// fees, interest and tax are here, not in the spending.
+    pub kinds: Vec<HouseholdKindTotal>,
+    /// What has no kind yet, so is counted nowhere above.
+    pub unclassified: HouseholdUnclassified,
+    pub unconverted: Vec<HouseholdUnconverted>,
+    /// Transactions in the period still in the review queue: the figures
+    /// may move once they are settled.
+    pub needs_review_count: i32,
+}
+
+/// Filters for `householdSpendingSummary`. Each narrows the spending
+/// (`spendCents`, the groups); `accountId` narrows everything.
+#[derive(InputObject, Clone, Debug, Default)]
+pub struct HouseholdSpendingFilter {
+    pub account_id: Option<ID>,
+    /// A category id (`food.groceries`), or a group (`food`).
+    pub category: Option<String>,
+    pub merchant_id: Option<ID>,
+    pub beneficiary_person_id: Option<ID>,
+    pub event: Option<String>,
+}
+
+/// `householdSpendingSummary`: a period's spending, grouped one way.
+pub async fn spending_summary<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    from: &str,
+    to: &str,
+    group_by: HouseholdSpendingGroupBy,
+    filter: &HouseholdSpendingFilter,
+) -> Result<HouseholdSpendingSummary> {
+    use household::{category, summary};
+    let instance = household_instance(app, instance_id).await?;
+    fn text(v: &Option<String>) -> Option<&str> {
+        v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let category_filter = match text(&filter.category) {
+        None => None,
+        Some(c) => {
+            let c = c.to_lowercase();
+            let known = match category::canonical(&c) {
+                Some(found) => Some(found.id.to_string()),
+                None => category::CATEGORIES
+                    .iter()
+                    .any(|k| k.id.split('.').next() == Some(c.as_str()))
+                    .then(|| c.clone()),
+            };
+            Some(known.ok_or_else(|| anyhow!("{c:?} is not a category or a category group"))?)
+        }
+    };
+    let pure_filter = summary::Filter {
+        category: category_filter,
+        merchant_id: filter.merchant_id.as_ref().map(|i| i.to_string()),
+        beneficiary_person_id: filter.beneficiary_person_id.as_ref().map(|i| i.to_string()),
+        event: text(&filter.event).map(str::to_string),
+    };
+    let txns = live_txns_in_range(
+        app,
+        &instance,
+        filter.account_id.as_ref().map(|a| a.as_str()),
+        from,
+        to,
+    )
+    .await?;
+
+    // The purchase of every linked refund, wherever it is dated.
+    let mut purchases: std::collections::HashMap<String, db::HouseholdTxn> = txns
+        .iter()
+        .filter(|t| !t.enrichment.refunded_by_txn_ids.is_empty())
+        .map(|t| (t.id.clone(), t.clone()))
+        .collect();
+    let mut missing: Vec<&str> = txns
+        .iter()
+        .filter_map(|t| t.enrichment.refund_of_txn_id.as_deref())
+        .filter(|id| !purchases.contains_key(*id))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    for chunk in missing.chunks(100) {
+        for p in app
+            .db()
+            .get_household_txns(chunk)
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            if p.instance_id == instance.id {
+                purchases.insert(p.id.clone(), p);
+            }
+        }
+    }
+
+    // Rates only when something needs converting, from a little before the
+    // period so its first days have a rate on or before them.
+    let rates: Vec<(String, u64)> = if txns.iter().any(|t| t.currency != summary::REPORT_CURRENCY) {
+        let first = txns.first().map_or(from, |t| t.posted_date.as_str());
+        let start = chrono::NaiveDate::parse_from_str(first, "%Y-%m-%d")
+            .map(|d| {
+                (d - chrono::Duration::days(14))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| first.to_string());
+        app.db()
+            .list_household_fx_rates(&instance.id, fx::PAIR_AUDUSD, &start, to)
+            .await?
+            .into_iter()
+            .map(|r| (r.date, r.rate_micros))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let result = summary::summarize(&txns, &purchases, &rates, group_by.into(), &pure_filter);
+
+    // Names for the keys.
+    let names: std::collections::HashMap<String, String> = match group_by {
+        HouseholdSpendingGroupBy::Merchant => app
+            .db()
+            .list_household_merchants_by_instance(&instance.id)
+            .await?
+            .into_iter()
+            .map(|m| (m.id, m.name))
+            .collect(),
+        HouseholdSpendingGroupBy::Beneficiary => app
+            .db()
+            .list_household_people_by_instance(&instance.id)
+            .await?
+            .into_iter()
+            .map(|p| (p.id, p.fields.name))
+            .collect(),
+        HouseholdSpendingGroupBy::Account => app
+            .db()
+            .list_household_accounts_by_instance(&instance.id)
+            .await?
+            .into_iter()
+            .map(|a| (a.id, a.fields.name))
+            .collect(),
+        _ => Default::default(),
+    };
+    let label = |key: &Option<String>| -> String {
+        let Some(k) = key else {
+            return match group_by {
+                HouseholdSpendingGroupBy::Category | HouseholdSpendingGroupBy::CategoryGroup => {
+                    "Uncategorised"
+                }
+                HouseholdSpendingGroupBy::Merchant => "No merchant",
+                HouseholdSpendingGroupBy::Beneficiary => "The household",
+                HouseholdSpendingGroupBy::Event => "No event",
+                HouseholdSpendingGroupBy::Account | HouseholdSpendingGroupBy::Month => "",
+            }
+            .to_string();
+        };
+        match group_by {
+            HouseholdSpendingGroupBy::Category => category::canonical(k)
+                .map(|c| format!("{}: {}", c.group_label, c.label))
+                .unwrap_or_else(|| k.clone()),
+            HouseholdSpendingGroupBy::CategoryGroup => category::CATEGORIES
+                .iter()
+                .find(|c| c.id.split('.').next() == Some(k.as_str()))
+                .map(|c| c.group_label.to_string())
+                .unwrap_or_else(|| k.clone()),
+            HouseholdSpendingGroupBy::Merchant
+            | HouseholdSpendingGroupBy::Beneficiary
+            | HouseholdSpendingGroupBy::Account => {
+                names.get(k).cloned().unwrap_or_else(|| k.clone())
+            }
+            HouseholdSpendingGroupBy::Month | HouseholdSpendingGroupBy::Event => k.clone(),
+        }
+    };
+    Ok(HouseholdSpendingSummary {
+        from: from.to_string(),
+        to: to.to_string(),
+        currency: summary::REPORT_CURRENCY.to_string(),
+        spend_cents: result.spend_cents,
+        baseline_spend_cents: result.baseline_spend_cents,
+        business_spend_cents: result.business_spend_cents,
+        uncategorised_spend_cents: result.uncategorised_spend_cents,
+        groups: result
+            .groups
+            .iter()
+            .map(|g| HouseholdSpendingGroup {
+                label: label(&g.key),
+                key: g.key.clone(),
+                spend_cents: g.spend_cents,
+                baseline_spend_cents: g.baseline_spend_cents,
+                count: g.count as i32,
+            })
+            .collect(),
+        kinds: result
+            .kinds
+            .iter()
+            .map(|k| HouseholdKindTotal {
+                kind: k.kind.into(),
+                money_in_cents: k.money_in_cents,
+                money_out_cents: k.money_out_cents,
+                count: k.count as i32,
+            })
+            .collect(),
+        unclassified: HouseholdUnclassified {
+            count: result.unclassified.count as i32,
+            money_in_cents: result.unclassified.money_in_cents,
+            money_out_cents: result.unclassified.money_out_cents,
+        },
+        unconverted: result
+            .unconverted
+            .into_iter()
+            .map(|u| HouseholdUnconverted {
+                currency: u.currency,
+                count: u.count as i32,
+                amount_cents: u.amount_cents,
+            })
+            .collect(),
+        needs_review_count: result.needs_review_count as i32,
+    })
+}
+
 // ── Rules ───────────────────────────────────────────────────────────────────
 
 /// Which transactions a rule applies to: every condition given must hold.

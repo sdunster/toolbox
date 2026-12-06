@@ -302,6 +302,26 @@ const ENRICHMENT_FIELDS: [&str; 11] = [
     "SPLITS",
 ];
 
+/// How get_household_spending_summary can group.
+const SPENDING_GROUPS: [&str; 7] = [
+    "CATEGORY",
+    "CATEGORY_GROUP",
+    "MERCHANT",
+    "BENEFICIARY",
+    "ACCOUNT",
+    "MONTH",
+    "EVENT",
+];
+
+/// Its filters, named as `HouseholdSpendingFilter` names them.
+const SPENDING_FILTERS: [&str; 5] = [
+    "accountId",
+    "category",
+    "merchantId",
+    "beneficiaryPersonId",
+    "event",
+];
+
 /// What a link tool returns.
 fn link_result_schema() -> Value {
     json!({ "type": "object", "properties": {
@@ -1230,6 +1250,75 @@ pub fn catalogue() -> Vec<Value> {
             "annotations": { "title": "Remove a statement balance", "destructiveHint": true, "idempotentHint": false },
         }),
         json!({
+            "name": "get_household_spending_summary",
+            "title": "Get a spending summary",
+            "description": "What a HOUSEHOLD instance spent from `from` to `to` (at most two \
+                years), in AUD cents, grouped by `groupBy`. Only kind SPEND, net of REFUND, is \
+                spending: transfers never count, and income, fees, interest, tax and \
+                investments are totalled in `kinds`, beside the spending. A split counts as its \
+                parts; a linked refund takes its purchase's category; other currencies convert \
+                at the posted date's rate. `baselineSpendCents` leaves out spending that \
+                belongs to an event (a trip, a build); `businessSpendCents` is the sole \
+                trader's and is in no group. ALWAYS tell the user what the totals do not yet \
+                rest on: `unclassified` (transactions with no kind, counted nowhere), \
+                `uncategorisedSpendCents`, `unconverted` and `needsReviewCount`. Filters narrow \
+                the spending; `accountId` narrows everything. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "from": { "type": "string", "description": "YYYY-MM-DD." },
+                    "to": { "type": "string", "description": "YYYY-MM-DD." },
+                    "groupBy": { "type": "string", "default": "CATEGORY", "enum": SPENDING_GROUPS,
+                        "description": "CATEGORY_GROUP is the first half of a category id \
+                            (food); BENEFICIARY is who it was for; MONTH lists months oldest \
+                            first, everything else largest first." },
+                    "accountId": { "type": "string" },
+                    "category": { "type": "string", "description": "A category id \
+                        (food.groceries) or a group (food)." },
+                    "merchantId": { "type": "string" },
+                    "beneficiaryPersonId": { "type": "string" },
+                    "event": { "type": "string" },
+                },
+                "required": ["instanceId", "from", "to"],
+            },
+            "outputSchema": wrap("summary", json!({ "type": "object", "properties": {
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "currency": { "type": "string" },
+                "spendCents": { "type": "integer", "description": "Net of refunds." },
+                "baselineSpendCents": { "type": "integer" },
+                "businessSpendCents": { "type": "integer" },
+                "uncategorisedSpendCents": { "type": "integer" },
+                "groups": { "type": "array", "items": { "type": "object", "properties": {
+                    "key": { "type": ["string", "null"], "description": "null: no value for \
+                        the grouping (uncategorised, no merchant, the household, no event)." },
+                    "label": { "type": "string" },
+                    "spendCents": { "type": "integer" },
+                    "baselineSpendCents": { "type": "integer" },
+                    "count": { "type": "integer" },
+                } } },
+                "kinds": { "type": "array", "items": { "type": "object", "properties": {
+                    "kind": { "type": "string", "enum": TXN_KINDS },
+                    "moneyInCents": { "type": "integer" },
+                    "moneyOutCents": { "type": "integer" },
+                    "count": { "type": "integer" },
+                } } },
+                "unclassified": { "type": "object", "properties": {
+                    "count": { "type": "integer" },
+                    "moneyInCents": { "type": "integer" },
+                    "moneyOutCents": { "type": "integer" },
+                } },
+                "unconverted": { "type": "array", "items": { "type": "object", "properties": {
+                    "currency": { "type": "string" },
+                    "count": { "type": "integer" },
+                    "amountCents": { "type": "integer" },
+                } } },
+                "needsReviewCount": { "type": "integer" },
+            } })),
+            "annotations": { "title": "Get a spending summary", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
             "name": "get_household_coverage",
             "title": "Get import coverage",
             "description": "For each account of a HOUSEHOLD instance: the date ranges its \
@@ -1898,6 +1987,44 @@ where
                 ctx.run(doc, json!({ "id": id })).await,
                 "removeHouseholdBalanceCheck",
                 "removedId",
+            )
+        }
+        "get_household_spending_summary" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let Some(from) = string_arg(arguments, "from") else {
+                return Some(missing_argument("from"));
+            };
+            let Some(to) = string_arg(arguments, "to") else {
+                return Some(missing_argument("to"));
+            };
+            let doc = "query McpSpendingSummary($instanceId: ID!, $from: String!, $to: String!, \
+                $groupBy: HouseholdSpendingGroupBy!, $filter: HouseholdSpendingFilter!) { \
+                householdSpendingSummary(instanceId: $instanceId, from: $from, to: $to, \
+                groupBy: $groupBy, filter: $filter) { from to currency spendCents \
+                baselineSpendCents businessSpendCents uncategorisedSpendCents \
+                groups { key label spendCents baselineSpendCents count } \
+                kinds { kind moneyInCents moneyOutCents count } \
+                unclassified { count moneyInCents moneyOutCents } \
+                unconverted { currency count amountCents } needsReviewCount } }";
+            let mut filter = json!({});
+            for key in SPENDING_FILTERS {
+                if let Some(v) = string_arg(arguments, key) {
+                    filter[key] = json!(v);
+                }
+            }
+            let vars = json!({
+                "instanceId": instance_id,
+                "from": from,
+                "to": to,
+                "groupBy": string_arg(arguments, "groupBy").unwrap_or("CATEGORY"),
+                "filter": filter,
+            });
+            rename(
+                ctx.run(doc, vars).await,
+                "householdSpendingSummary",
+                "summary",
             )
         }
         "get_household_coverage" => {

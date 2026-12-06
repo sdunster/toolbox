@@ -28,7 +28,8 @@ use super::household::{
     self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdBalanceCheck,
     HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdFxRate,
     HouseholdImportBatch, HouseholdMerchant, HouseholdPerson, HouseholdReviewQueue, HouseholdRule,
-    HouseholdRuleMatchInput, HouseholdRuleMatches, HouseholdTransaction,
+    HouseholdRuleMatchInput, HouseholdRuleMatches, HouseholdSpendingFilter,
+    HouseholdSpendingGroupBy, HouseholdSpendingSummary, HouseholdTransaction,
     HouseholdTransferSuggestions,
 };
 use super::pagination::{build_connection, pagination_args};
@@ -3920,6 +3921,31 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             limit,
         )
         .await
+    }
+
+    /// What the household spent from `from` to `to` (at most two years),
+    /// in AUD cents, grouped one way. Only kind `SPEND`, net of `REFUND`,
+    /// is spending: transfers never are, and every other kind is totalled
+    /// in `kinds` beside it. A split counts as its parts; a linked refund
+    /// without values of its own takes its purchase's; other currencies
+    /// convert at the rate on or before the posted date; `business`
+    /// spending is totalled apart; spending with an `event` is left out of
+    /// the baseline figures. Nothing is dropped silently: `unclassified`,
+    /// `uncategorisedSpendCents`, `unconverted` and `needsReviewCount` say
+    /// what the totals don't yet rest on. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_spending_summary(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        from: String,
+        to: String,
+        #[graphql(default_with = "HouseholdSpendingGroupBy::Category")]
+        group_by: HouseholdSpendingGroupBy,
+        #[graphql(default)] filter: HouseholdSpendingFilter,
+    ) -> Result<HouseholdSpendingSummary> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::spending_summary(&**app, instance_id.as_str(), &from, &to, group_by, &filter).await
     }
 
     /// The review queue: transactions with no kind yet, or with a field

@@ -130,6 +130,28 @@ const householdPageQuery = graphql`
       differenceCents
       detail
     }
+    householdSpendingSummary(
+      instanceId: $instanceId
+      from: $txnFrom
+      to: $fxTo
+      groupBy: CATEGORY
+    ) {
+      spendCents
+      baselineSpendCents
+      businessSpendCents
+      needsReviewCount
+      unclassified {
+        count
+        moneyInCents
+        moneyOutCents
+      }
+      groups {
+        key
+        label
+        spendCents
+        count
+      }
+    }
     householdTransactions(instanceId: $instanceId, from: $txnFrom, to: $fxTo) {
       id
       accountId
@@ -518,6 +540,54 @@ function Content({ instanceId }: { instanceId: string }) {
                 </td>
                 <td className={`${td} font-mono text-xs text-ink-muted`}>
                   {b.id}
+                </td>
+              </tr>
+            ))}
+          </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">Spending</h2>
+        <p className="text-sm text-ink-muted">
+          The last {TXN_DAYS} days, net of refunds:{" "}
+          <span className="font-mono">
+            {formatCents(data.householdSpendingSummary.spendCents)}
+          </span>{" "}
+          (
+          <span className="font-mono">
+            {formatCents(data.householdSpendingSummary.baselineSpendCents)}
+          </span>{" "}
+          without one-off events
+          {data.householdSpendingSummary.businessSpendCents === 0
+            ? ""
+            : `; ${formatCents(data.householdSpendingSummary.businessSpendCents)} more for the business`}
+          ). Transfers, income, fees, interest and tax are not spending.
+        </p>
+        {data.householdSpendingSummary.unclassified.count > 0 ||
+        data.householdSpendingSummary.needsReviewCount > 0 ? (
+          <p className="text-sm text-ink-muted">
+            Not counted yet: {data.householdSpendingSummary.unclassified.count}{" "}
+            transactions with no kind (
+            {formatCents(
+              data.householdSpendingSummary.unclassified.moneyOutCents,
+            )}{" "}
+            out,{" "}
+            {formatCents(
+              data.householdSpendingSummary.unclassified.moneyInCents,
+            )}{" "}
+            in). {data.householdSpendingSummary.needsReviewCount} transactions
+            are still in the review queue.
+          </p>
+        ) : null}
+        {data.householdSpendingSummary.groups.length === 0 ? null : (
+          <Table headings={["Category", "Lines", "Spent"]}>
+            {data.householdSpendingSummary.groups.map((g) => (
+              <tr key={g.key ?? ""}>
+                <td className={td}>{g.label}</td>
+                <td className={td}>{g.count}</td>
+                <td className={`${td} text-right font-mono`}>
+                  {formatCents(g.spendCents)}
                 </td>
               </tr>
             ))}

@@ -13,6 +13,7 @@ pub mod links;
 pub mod nab;
 pub mod rules;
 pub mod statement;
+pub mod summary;
 
 use crate::db::{
     self, HouseholdAccount, HouseholdAccountFields, HouseholdAccountType, HouseholdPerson,

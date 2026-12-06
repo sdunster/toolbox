@@ -1490,6 +1490,19 @@ type HouseholdImportResult {
 }
 
 """
+Money in and out for one kind, in AUD cents.
+"""
+type HouseholdKindTotal {
+	kind: HouseholdTxnKind!
+	moneyInCents: Int!
+	"""
+	Positive: what went out.
+	"""
+	moneyOutCents: Int!
+	count: Int!
+}
+
+"""
 Which link `unlinkHouseholdTransaction` removes.
 """
 enum HouseholdLinkKind {
@@ -1693,6 +1706,120 @@ type HouseholdRulesApplied {
 	The call stopped at its write limit: call it again to carry on.
 	"""
 	more: Boolean!
+}
+
+"""
+Filters for `householdSpendingSummary`. Each narrows the spending
+(`spendCents`, the groups); `accountId` narrows everything.
+"""
+input HouseholdSpendingFilter {
+	accountId: ID
+	"""
+	A category id (`food.groceries`), or a group (`food`).
+	"""
+	category: String
+	merchantId: ID
+	beneficiaryPersonId: ID
+	event: String
+}
+
+"""
+One group of a spending summary.
+"""
+type HouseholdSpendingGroup {
+	"""
+	What the group is: a category id or group, a merchant, person or
+	account id, a month, an event. `null` for spending with no value
+	for the grouping (no category, no merchant, the household as
+	beneficiary, no event).
+	"""
+	key: String
+	"""
+	The key's name, for display.
+	"""
+	label: String!
+	"""
+	Net of refunds, in AUD cents; negative when refunds outweigh
+	purchases.
+	"""
+	spendCents: Int!
+	"""
+	The same without spending that belongs to an event.
+	"""
+	baselineSpendCents: Int!
+	"""
+	Lines counted (each part of a split counts).
+	"""
+	count: Int!
+}
+
+"""
+How `householdSpendingSummary` groups spending.
+"""
+enum HouseholdSpendingGroupBy {
+	"""
+	By category (`food.groceries`).
+	"""
+	CATEGORY
+	"""
+	By the category's group (`food`).
+	"""
+	CATEGORY_GROUP
+	MERCHANT
+	"""
+	By who it was for; the group with no key is the household.
+	"""
+	BENEFICIARY
+	ACCOUNT
+	"""
+	By calendar month (`YYYY-MM`), oldest first.
+	"""
+	MONTH
+	EVENT
+}
+
+"""
+`householdSpendingSummary`'s result. Every amount is AUD cents.
+"""
+type HouseholdSpendingSummary {
+	from: String!
+	to: String!
+	currency: String!
+	"""
+	Household spending: kind `SPEND` net of `REFUND`, after the filters.
+	"""
+	spendCents: Int!
+	"""
+	The same without spending that belongs to an event.
+	"""
+	baselineSpendCents: Int!
+	"""
+	Spending flagged `business`: the sole trader's, in no group.
+	"""
+	businessSpendCents: Int!
+	"""
+	The part of `spendCents` with no category.
+	"""
+	uncategorisedSpendCents: Int!
+	"""
+	Largest first (months oldest first).
+	"""
+	groups: [HouseholdSpendingGroup!]!
+	"""
+	Every kind in the period, whatever the filters: transfers, income,
+	fees, interest and tax are here, not in the spending.
+	"""
+	kinds: [HouseholdKindTotal!]!
+	"""
+	What has no kind yet, so is counted nowhere above.
+	"""
+	unclassified: HouseholdUnclassified!
+	unconverted: [HouseholdUnconverted!]!
+	"""
+	Transactions in the period still in the review queue: the figures
+	may move once they are settled.
+	"""
+	needsReviewCount: Int!
 }
 
 """
@@ -1911,6 +2038,30 @@ type HouseholdTxnSplit {
 	essential: Boolean
 	business: Boolean
 	event: String
+}
+
+"""
+Transactions with a real amount and no kind yet, in AUD cents.
+"""
+type HouseholdUnclassified {
+	count: Int!
+	moneyInCents: Int!
+	"""
+	Positive: what went out.
+	"""
+	moneyOutCents: Int!
+}
+
+"""
+Lines left out for want of an exchange rate.
+"""
+type HouseholdUnconverted {
+	currency: String!
+	count: Int!
+	"""
+	In that currency, signed.
+	"""
+	amountCents: Int!
 }
 
 """
@@ -3724,6 +3875,19 @@ type QueryRoot {
 	`linkHouseholdTransfer`. Member; refuses another kind.
 	"""
 	householdTransferSuggestions(instanceId: ID!, from: String!, to: String!, maxDaysApart: Int! = 3, limit: Int! = 50): HouseholdTransferSuggestions!
+	"""
+	What the household spent from `from` to `to` (at most two years),
+	in AUD cents, grouped one way. Only kind `SPEND`, net of `REFUND`,
+	is spending: transfers never are, and every other kind is totalled
+	in `kinds` beside it. A split counts as its parts; a linked refund
+	without values of its own takes its purchase's; other currencies
+	convert at the rate on or before the posted date; `business`
+	spending is totalled apart; spending with an `event` is left out of
+	the baseline figures. Nothing is dropped silently: `unclassified`,
+	`uncategorisedSpendCents`, `unconverted` and `needsReviewCount` say
+	what the totals don't yet rest on. Member; refuses another kind.
+	"""
+	householdSpendingSummary(instanceId: ID!, from: String!, to: String!, groupBy: HouseholdSpendingGroupBy! = CATEGORY, filter: HouseholdSpendingFilter! = {accountId: null, category: null, merchantId: null, beneficiaryPersonId: null, event: null}): HouseholdSpendingSummary!
 	"""
 	The review queue: transactions with no kind yet, or with a field
 	proposed below `belowConfidence` that nobody has confirmed — oldest
