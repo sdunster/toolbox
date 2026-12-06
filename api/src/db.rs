@@ -927,6 +927,34 @@ impl HasID for HouseholdAccount {
     }
 }
 
+/// One historical exchange rate to store (`put_household_fx_rates`'s input).
+/// Never an `f64`: the rate is kept as published (`rate`) and as integer
+/// millionths (`rate_micros`) — see `household::fx`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FxRateInput {
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// Quote-currency units per 1 base unit, as published (`"0.6828"`).
+    pub rate: String,
+    /// `rate` × 1,000,000.
+    pub rate_micros: u64,
+}
+
+/// A `household_fx_rate` row: one pair's rate on one day of one household
+/// instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FxRate {
+    pub instance_id: String,
+    /// `AUDUSD` — base AUD, quote USD.
+    pub pair: String,
+    pub date: String,
+    pub rate: String,
+    pub rate_micros: u64,
+    /// Where it came from, e.g. `rba_f11`.
+    pub source: String,
+    pub imported_at: u64,
+}
+
 /// A `project` row — a job a finance instance bills one [`Client`] for.
 /// Finance-only: every write path that creates or updates one rejects a
 /// support instance via [`require_instance_kind`].
@@ -3104,6 +3132,34 @@ pub trait Handler: Sync {
         id: &str,
         fields: &HouseholdAccountFields,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    // ── household_fx_rate ────────────────────────────────────────────────
+    /// Upsert daily rates for `pair`, keyed `{instance_id}#{pair}#{date}`, so
+    /// re-importing a rate overwrites it (idempotent). `BatchWriteItem`, 25
+    /// per request, retrying unprocessed items. Returns how many were written.
+    fn put_household_fx_rates(
+        &self,
+        instance_id: &str,
+        pair: &str,
+        source: &str,
+        rates: &[FxRateInput],
+    ) -> impl Future<Output = Result<usize>> + Send;
+    /// The latest rate dated on or before `date` (weekends and holidays have
+    /// none), via `series-date-index`.
+    fn get_household_fx_rate_on_or_before(
+        &self,
+        instance_id: &str,
+        pair: &str,
+        date: &str,
+    ) -> impl Future<Output = Result<Option<FxRate>>> + Send;
+    /// Rates dated `from..=to` (inclusive), ascending.
+    fn list_household_fx_rates(
+        &self,
+        instance_id: &str,
+        pair: &str,
+        from: &str,
+        to: &str,
+    ) -> impl Future<Output = Result<Vec<FxRate>>> + Send;
 
     // ── project ───────────────────────────────────────────────────────────
     #[allow(clippy::too_many_arguments)]

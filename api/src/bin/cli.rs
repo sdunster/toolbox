@@ -17,6 +17,7 @@ use toolbox::db::{
     UserUpdateShape,
 };
 use toolbox::dynamodb;
+use toolbox::household::fx;
 use toolbox::inbound::routing;
 
 #[derive(Parser, Debug)]
@@ -72,6 +73,11 @@ enum Object {
         #[command(subcommand)]
         cmd: SuppressionCmd,
     },
+    /// Household instances (a family's personal finances).
+    Household {
+        #[command(subcommand)]
+        cmd: HouseholdCmd,
+    },
     /// Finalized invoices (finance instances).
     Invoice {
         #[command(subcommand)]
@@ -103,6 +109,23 @@ enum DocumentCmd {
         /// Every cached PDF in this instance (id or slug).
         #[arg(long)]
         instance: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HouseholdCmd {
+    /// Load AUD/USD exchange rates from the Reserve Bank of Australia's
+    /// table F11.1 CSV (https://www.rba.gov.au/statistics/tables/csv/
+    /// f11.1-data.csv) into a household instance. Idempotent: a date already
+    /// loaded is overwritten. Refuses a file that doesn't parse, writing
+    /// nothing. `--dry-run` parses and reports without writing.
+    FxImport {
+        /// The household instance (id or slug).
+        #[arg(long)]
+        instance: String,
+        /// Path of the CSV file.
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 
@@ -752,6 +775,55 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+async fn run_household(db: &impl Handler, cmd: HouseholdCmd, dry_run: bool) -> Result<()> {
+    match cmd {
+        HouseholdCmd::FxImport { instance, file } => {
+            let instance_id = db::resolve_instance_id(db, &instance).await?;
+            let instance_rec = db
+                .get_instances(&[&instance_id])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(|| anyhow!("no instance with id {instance_id}"))?;
+            db::require_instance_kind(&instance_rec, InstanceKind::Household)
+                .map_err(|e| anyhow!(e))?;
+            let csv = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let parsed = fx::parse_rba_f11(&csv).map_err(|e| anyhow!(e))?;
+            if parsed.rates.is_empty() {
+                bail!("{} contains no AUD/USD rates", file.display());
+            }
+            let first = parsed.rates.iter().map(|r| r.date.as_str()).min();
+            let last = parsed.rates.iter().map(|r| r.date.as_str()).max();
+            let range = format!("{} to {}", first.unwrap_or("?"), last.unwrap_or("?"));
+            if dry_run {
+                println!(
+                    "[dry-run] would import {} {} rates ({range}); {} rows skipped",
+                    parsed.rates.len(),
+                    fx::PAIR_AUDUSD,
+                    parsed.skipped
+                );
+                return Ok(());
+            }
+            let written = db
+                .put_household_fx_rates(
+                    &instance_id,
+                    fx::PAIR_AUDUSD,
+                    fx::SOURCE_RBA_F11,
+                    &parsed.rates,
+                )
+                .await?;
+            println!(
+                "imported {written} {} rates ({range}); {} rows skipped",
+                fx::PAIR_AUDUSD,
+                parsed.skipped
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn run_suppression(db: &impl Handler, cmd: SuppressionCmd, dry_run: bool) -> Result<()> {
     match cmd {
         SuppressionCmd::List => {
@@ -981,6 +1053,7 @@ async fn main() -> Result<()> {
         Object::User { cmd } => run_user(&db, cmd, cli.dry_run).await,
         Object::Member { cmd } => run_member(&db, cmd, cli.dry_run).await,
         Object::Mail { cmd } => run_mail(db, cmd, cli.dry_run).await,
+        Object::Household { cmd } => run_household(&db, cmd, cli.dry_run).await,
         Object::Suppression { cmd } => run_suppression(&db, cmd, cli.dry_run).await,
         Object::Invoice { cmd } => run_document(&db, DocKind::Invoice, cmd, cli.dry_run).await,
         Object::CreditNote { cmd } => {

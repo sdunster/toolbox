@@ -647,6 +647,33 @@ write; `NOT_FOUND` for a missing row and one in another instance alike; superuse
 
 ---
 
+### `{prefix}_household_fx_rate`
+
+One day's exchange rate for one currency pair of a household instance, loaded from the Reserve
+Bank of Australia's table F11.1 (see CLAUDE.md's "Household" entry). Household-only.
+
+| Attribute | Type | Role                                                       |
+| --------- | ---- | ---------------------------------------------------------- |
+| `id`      | S    | Hash key (PK) — `{instance_id}#{pair}#{date}`              |
+| `series`  | S    | GSI hash key — `{instance_id}#{pair}`                      |
+| `date`    | S    | GSI sort key — `YYYY-MM-DD` (a DynamoDB reserved word: `#d`) |
+
+**GSIs:** `series-date-index` (hash `series`, range `date`, ALL) — the on-or-before lookup (`date <=
+:date`, descending, `Limit 1`) and the date-range listing.
+
+**Non-obvious attributes:**
+
+- The key is deterministic, so re-importing a date overwrites it: an idempotent upsert, written with
+  `BatchWriteItem` (25 per request).
+- `instance_id` (S), `pair` (S) — `AUDUSD` (base AUD, quote USD; the rate is USD per 1 AUD); the
+  only supported pair for now.
+- `rate` (S) — as published (`"0.6828"`); `rate_micros` (N) — `rate` × 1,000,000, the integer
+  conversions use. Never a float.
+- `source` (S) — e.g. `rba_f11`. `imported_at` (N) — Unix seconds.
+- Weekends and holidays have no row; consumers look up the nearest earlier one. There is no delete.
+
+---
+
 ### `{prefix}_billable_item`
 
 One line of work recorded against a project, later collected onto an invoice. See CLAUDE.md's

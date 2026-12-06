@@ -1,6 +1,7 @@
 //! MCP tools for household instances (a family's personal finances — see
 //! CLAUDE.md's "Household" entry): the people in the family and their
-//! accounts. Transactions, imports and enrichment arrive in later tools.
+//! accounts, and the AUD/USD exchange rates used to report USD accounts in
+//! AUD. Transactions, imports and enrichment arrive in later tools.
 //!
 //! Every tool runs one fixed GraphQL document as the caller (see
 //! [`super::tool`]), so authorization is the site's: only a real member of a
@@ -50,6 +51,22 @@ fn person_schema() -> Value {
             "archived": { "type": "boolean" },
             "createdAt": { "type": "integer", "description": "Unix seconds." },
             "updatedAt": { "type": "integer", "description": "Unix seconds." },
+        },
+    })
+}
+
+const FX_RATE_FIELDS: &str = "pair date rate rateMicros source";
+
+fn fx_rate_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "pair": { "type": "string", "description": "AUDUSD: base AUD, quote USD." },
+            "date": { "type": "string", "description": "YYYY-MM-DD, the rate's own date \
+                (earlier than the date asked for when that day had no rate)." },
+            "rate": { "type": "string", "description": "USD per 1 AUD, as published, e.g. \"0.6828\"." },
+            "rateMicros": { "type": "integer", "description": "rate x 1,000,000 (682800 for 0.6828)." },
+            "source": { "type": "string", "description": "e.g. rba_f11." },
         },
     })
 }
@@ -210,6 +227,78 @@ pub fn catalogue() -> Vec<Value> {
             "outputSchema": wrap("account", account_schema()),
             "annotations": { "title": "Update household account", "idempotentHint": true },
         }),
+        json!({
+            "name": "import_fx_rates",
+            "title": "Import AUD/USD exchange rates",
+            "description": "Load historical AUD/USD exchange rates into a HOUSEHOLD instance \
+                from the Reserve Bank of Australia's table F11.1 (Exchange Rates - Daily) CSV, \
+                passed inline as `csv` (the file's full text, from \
+                https://www.rba.gov.au/statistics/tables/csv/f11.1-data.csv). OWNER ONLY: a \
+                plain agent is refused. Idempotent: a date already loaded is overwritten, so \
+                re-importing a newer file is safe. Rows without a published rate are skipped \
+                and counted; a file that can't be parsed writes nothing. Sends no email. Fine \
+                for the RBA file (about 150 KB) but an operator can load larger or older \
+                files with the CLI (`cli household fx-import`), which is better for bulk loads. \
+                Returns how many dates were written and the date range.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "csv": { "type": "string", "description": "The RBA F11.1 CSV text." },
+                },
+                "required": ["instanceId", "csv"],
+            },
+            "outputSchema": wrap("result", json!({
+                "type": "object",
+                "properties": {
+                    "pair": { "type": "string" },
+                    "imported": { "type": "integer", "description": "Distinct dates written." },
+                    "skipped": { "type": "integer", "description": "Rows with no usable rate." },
+                    "firstDate": { "type": ["string", "null"] },
+                    "lastDate": { "type": ["string", "null"] },
+                },
+            })),
+            "annotations": { "title": "Import AUD/USD exchange rates", "idempotentHint": true },
+        }),
+        json!({
+            "name": "get_fx_rate",
+            "title": "Get exchange rate",
+            "description": "The AUD/USD exchange rate in force on `date` for a HOUSEHOLD \
+                instance: the nearest published rate dated on or before it (weekends and \
+                public holidays have none), or null when no rate that early is loaded. \
+                `rate` is USD per 1 AUD; to convert USD to AUD, divide by it. Use \
+                `rateMicros` (integer) for arithmetic. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "date": { "type": "string", "description": "YYYY-MM-DD." },
+                    "pair": { "type": "string", "enum": ["AUDUSD"], "default": "AUDUSD" },
+                },
+                "required": ["instanceId", "date"],
+            },
+            "outputSchema": wrap("rate", json!({ "anyOf": [fx_rate_schema(), { "type": "null" }] })),
+            "annotations": { "title": "Get exchange rate", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_fx_rates",
+            "title": "List exchange rates",
+            "description": "The AUD/USD exchange rates dated from `from` to `to` inclusive \
+                (YYYY-MM-DD, at most two years apart), oldest first, for a HOUSEHOLD \
+                instance. Business days only. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "from": { "type": "string", "description": "YYYY-MM-DD." },
+                    "to": { "type": "string", "description": "YYYY-MM-DD." },
+                    "pair": { "type": "string", "enum": ["AUDUSD"], "default": "AUDUSD" },
+                },
+                "required": ["instanceId", "from", "to"],
+            },
+            "outputSchema": wrap("rates", json!({ "type": "array", "items": fx_rate_schema() })),
+            "annotations": { "title": "List exchange rates", "readOnlyHint": true, "idempotentHint": true },
+        }),
     ]
 }
 
@@ -312,6 +401,61 @@ where
             )
         }
         "update_household_account" => update_account(ctx, arguments).await,
+        "import_fx_rates" => {
+            let (Some(instance_id), Some(csv)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "csv"),
+            ) else {
+                return Some(missing_argument("instanceId/csv"));
+            };
+            let doc = "mutation McpImportFxRates($instanceId: ID!, $csv: String!) { \
+                 importHouseholdFxRates(instanceId: $instanceId, csv: $csv) \
+                 { pair imported skipped firstDate lastDate } }";
+            rename(
+                ctx.run(doc, json!({ "instanceId": instance_id, "csv": csv }))
+                    .await,
+                "importHouseholdFxRates",
+                "result",
+            )
+        }
+        "get_fx_rate" => {
+            let (Some(instance_id), Some(date)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "date"),
+            ) else {
+                return Some(missing_argument("instanceId/date"));
+            };
+            let doc = format!(
+                "query McpFxRate($instanceId: ID!, $date: String!, $pair: String = \"AUDUSD\") {{ \
+                 householdFxRate(instanceId: $instanceId, date: $date, pair: $pair) \
+                 {{ {FX_RATE_FIELDS} }} }}"
+            );
+            let mut vars = json!({ "instanceId": instance_id, "date": date });
+            if let Some(pair) = string_arg(arguments, "pair") {
+                vars["pair"] = json!(pair);
+            }
+            rename(ctx.run(&doc, vars).await, "householdFxRate", "rate")
+        }
+        "list_fx_rates" => {
+            let (Some(instance_id), Some(from), Some(to)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "from"),
+                string_arg(arguments, "to"),
+            ) else {
+                return Some(missing_argument("instanceId/from/to"));
+            };
+            let doc = format!(
+                "query McpFxRates($instanceId: ID!, $from: String!, $to: String!, \
+                 $pair: String = \"AUDUSD\") {{ \
+                 householdFxRates(instanceId: $instanceId, from: $from, to: $to, pair: $pair) \
+                 {{ {FX_RATE_FIELDS} }} }}"
+            );
+            let mut vars = json!({ "instanceId": instance_id, "from": from, "to": to });
+            if let Some(pair) = string_arg(arguments, "pair") {
+                vars["pair"] = json!(pair);
+            }
+            rename(ctx.run(&doc, vars).await, "householdFxRates", "rates")
+        }
         _ => return None,
     })
 }

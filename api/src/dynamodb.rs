@@ -21,8 +21,8 @@ use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::scan::builders::ScanFluentBuilder;
 use aws_sdk_dynamodb::types::{
-    ConsumedCapacity, Delete, KeysAndAttributes, Put, ReturnConsumedCapacity, ReturnValue,
-    TransactWriteItem, Update,
+    ConsumedCapacity, Delete, KeysAndAttributes, Put, PutRequest, ReturnConsumedCapacity,
+    ReturnValue, TransactWriteItem, Update, WriteRequest,
 };
 use aws_sdk_dynamodb::{Client, types::AttributeValue};
 use nanoid::nanoid;
@@ -518,6 +518,30 @@ impl TryInto<db::HouseholdAccount> for Item {
                 .i64_field("updated_at")?
                 .ok_or_else(|| anyhow!("HouseholdAccount missing updated_at"))?
                 as u64,
+        })
+    }
+}
+
+impl TryInto<db::FxRate> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::FxRate, Self::Error> {
+        let missing = |f: &str| anyhow!("FxRate missing {f}");
+        Ok(db::FxRate {
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| missing("instance_id"))?,
+            pair: self.string_field("pair")?.ok_or_else(|| missing("pair"))?,
+            date: self.string_field("date")?.ok_or_else(|| missing("date"))?,
+            rate: self.string_field("rate")?.ok_or_else(|| missing("rate"))?,
+            rate_micros: self
+                .i64_field("rate_micros")?
+                .ok_or_else(|| missing("rate_micros"))? as u64,
+            source: self
+                .string_field("source")?
+                .ok_or_else(|| missing("source"))?,
+            imported_at: self
+                .i64_field("imported_at")?
+                .ok_or_else(|| missing("imported_at"))? as u64,
         })
     }
 }
@@ -1702,6 +1726,63 @@ impl Handler {
         Ok(())
     }
 
+    /// `BatchWriteItem` puts of `items` into `table`, 25 per request (the
+    /// API's limit). Unprocessed items (throttling) are retried with a short
+    /// bounded backoff; anything still unprocessed after that fails the call —
+    /// items already written stay written, so a caller simply re-runs an
+    /// idempotent import. Items must have distinct keys (a batch rejects
+    /// duplicates).
+    async fn batch_put_items(
+        &self,
+        table: &str,
+        op: &'static str,
+        items: Vec<HashMap<String, AttributeValue>>,
+    ) -> db::Result<()> {
+        self.ensure_writable()?;
+        let table_name = self.table_name(table);
+        for chunk in items.chunks(BATCH_WRITE_MAX_ITEMS) {
+            let mut pending: Vec<WriteRequest> = Vec::with_capacity(chunk.len());
+            for item in chunk {
+                let put = PutRequest::builder()
+                    .set_item(Some(item.clone()))
+                    .build()
+                    .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+                pending.push(WriteRequest::builder().put_request(put).build());
+            }
+            let mut attempt = 0u32;
+            while !pending.is_empty() {
+                let resp = self
+                    .client
+                    .batch_write_item()
+                    .request_items(table_name.clone(), pending)
+                    .return_consumed_capacity(ReturnConsumedCapacity::Total)
+                    .send()
+                    .await
+                    .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+                batch_record_capacity(op, resp.consumed_capacity(), CapKind::Write);
+                pending = resp
+                    .unprocessed_items
+                    .and_then(|mut t| t.remove(&table_name))
+                    .unwrap_or_default();
+                if pending.is_empty() {
+                    break;
+                }
+                attempt += 1;
+                if attempt > BATCH_WRITE_MAX_RETRIES {
+                    return Err(db::Error::Infrastructure(format!(
+                        "{op}: {} items still unprocessed after {BATCH_WRITE_MAX_RETRIES} retries",
+                        pending.len()
+                    )));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    BATCH_WRITE_BACKOFF_MS << (attempt - 1),
+                ))
+                .await;
+            }
+        }
+        Ok(())
+    }
+
     /// Every row of `table` for one instance, via its `instance_id-index`.
     async fn list_by_instance<R>(
         &self,
@@ -2202,6 +2283,13 @@ fn unprocessed_keys_for(
         .map(|ka| ka.keys)
         .unwrap_or_default()
 }
+
+/// `BatchWriteItem`'s per-request item limit.
+const BATCH_WRITE_MAX_ITEMS: usize = 25;
+/// Retries of a batch's unprocessed items, doubling from
+/// [`BATCH_WRITE_BACKOFF_MS`] (50 ms … 1.6 s).
+const BATCH_WRITE_MAX_RETRIES: u32 = 6;
+const BATCH_WRITE_BACKOFF_MS: u64 = 50;
 
 enum CapKind {
     Read,
@@ -3868,6 +3956,114 @@ impl db::Handler for Handler {
             "HouseholdAccount",
             household_account_attributes(fields),
         )
+        .await
+    }
+
+    // ── household_fx_rate ─────────────────────────────────────────────────
+
+    async fn put_household_fx_rates(
+        &self,
+        instance_id: &str,
+        pair: &str,
+        source: &str,
+        rates: &[db::FxRateInput],
+    ) -> db::Result<usize> {
+        self.ensure_writable()?;
+        let now = crate::clock::now_sec();
+        // One item per date (a batch rejects duplicate keys); a later entry
+        // for a date wins.
+        let by_date: std::collections::BTreeMap<&str, &db::FxRateInput> =
+            rates.iter().map(|r| (r.date.as_str(), r)).collect();
+        let items: Vec<HashMap<String, AttributeValue>> = by_date
+            .values()
+            .map(|r| {
+                HashMap::from([
+                    (
+                        "id".to_string(),
+                        AttributeValue::S(format!("{instance_id}#{pair}#{}", r.date)),
+                    ),
+                    (
+                        "instance_id".to_string(),
+                        AttributeValue::S(instance_id.to_string()),
+                    ),
+                    ("pair".to_string(), AttributeValue::S(pair.to_string())),
+                    (
+                        "series".to_string(),
+                        AttributeValue::S(format!("{instance_id}#{pair}")),
+                    ),
+                    ("date".to_string(), AttributeValue::S(r.date.clone())),
+                    ("rate".to_string(), AttributeValue::S(r.rate.clone())),
+                    (
+                        "rate_micros".to_string(),
+                        AttributeValue::N(r.rate_micros.to_string()),
+                    ),
+                    ("source".to_string(), AttributeValue::S(source.to_string())),
+                    (
+                        "imported_at".to_string(),
+                        AttributeValue::N(now.to_string()),
+                    ),
+                ])
+            })
+            .collect();
+        let count = items.len();
+        self.batch_put_items("household_fx_rate", "put_household_fx_rates", items)
+            .await?;
+        Ok(count)
+    }
+
+    async fn get_household_fx_rate_on_or_before(
+        &self,
+        instance_id: &str,
+        pair: &str,
+        date: &str,
+    ) -> db::Result<Option<db::FxRate>> {
+        let resp = self
+            .client
+            .query()
+            .table_name(self.table_name("household_fx_rate"))
+            .index_name("series-date-index")
+            .key_condition_expression("series = :series AND #d <= :date")
+            .expression_attribute_names("#d", "date")
+            .expression_attribute_values(
+                ":series",
+                AttributeValue::S(format!("{instance_id}#{pair}")),
+            )
+            .expression_attribute_values(":date", AttributeValue::S(date.to_string()))
+            .scan_index_forward(false)
+            .limit(1)
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        record_capacity(
+            "get_household_fx_rate_on_or_before",
+            resp.consumed_capacity(),
+            CapKind::Read,
+        );
+        Ok(hydrate_items::<db::FxRate>(resp.items)?.into_iter().next())
+    }
+
+    async fn list_household_fx_rates(
+        &self,
+        instance_id: &str,
+        pair: &str,
+        from: &str,
+        to: &str,
+    ) -> db::Result<Vec<db::FxRate>> {
+        query_all("list_household_fx_rates", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_fx_rate"))
+                .index_name("series-date-index")
+                .key_condition_expression("series = :series AND #d BETWEEN :from AND :to")
+                .expression_attribute_names("#d", "date")
+                .expression_attribute_values(
+                    ":series",
+                    AttributeValue::S(format!("{instance_id}#{pair}")),
+                )
+                .expression_attribute_values(":from", AttributeValue::S(from.to_string()))
+                .expression_attribute_values(":to", AttributeValue::S(to.to_string()))
+        })
         .await
     }
 

@@ -1118,3 +1118,48 @@ resource "aws_dynamodb_table" "household_account" {
     projection_type = "ALL"
   }
 }
+
+# ── household_fx_rate ────────────────────────────────────────────────────────
+# Historical daily exchange rates per household instance, loaded from the RBA's
+# table F11.1 — see CLAUDE.md's "Household" entry. `id` is
+# `{instance_id}#{pair}#{date}`, so a re-import overwrites.
+
+resource "aws_dynamodb_table" "household_fx_rate" {
+  name                        = "${var.db_prefix}_household_fx_rate"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "series"
+    type = "S"
+  }
+  attribute {
+    name = "date"
+    type = "S"
+  }
+
+  # One pair's rates for one instance (`{instance_id}#{pair}`), by date: the
+  # on-or-before lookup and range listings.
+  global_secondary_index {
+    name = "series-date-index"
+    key_schema {
+      attribute_name = "series"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "date"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}

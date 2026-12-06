@@ -1,4 +1,4 @@
-import { Suspense, type ReactNode } from "react";
+import { Suspense, useState, type ReactNode } from "react";
 import { graphql } from "react-relay";
 import type { HouseholdPageQuery } from "./__generated__/HouseholdPageQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
@@ -7,7 +7,8 @@ import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 
 const householdPageQuery = graphql`
-  query HouseholdPageQuery($instanceId: ID!) @throwOnFieldError {
+  query HouseholdPageQuery($instanceId: ID!, $fxFrom: String!, $fxTo: String!)
+  @throwOnFieldError {
     householdAccounts(instanceId: $instanceId, includeClosed: true) {
       id
       name
@@ -33,8 +34,21 @@ const householdPageQuery = graphql`
       kind
       archived
     }
+    householdFxRates(instanceId: $instanceId, from: $fxFrom, to: $fxTo) {
+      date
+      rate
+      source
+    }
   }
 `;
+
+/** How many days of exchange rates the page lists. */
+const FX_DAYS = 30;
+
+/** `YYYY-MM-DD` of `daysAgo` days before now (UTC, like the rates' own dates). */
+function isoDate(daysAgo: number): string {
+  return new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10);
+}
 
 const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
 const td = "px-3 py-2 align-top text-sm text-ink";
@@ -65,9 +79,14 @@ function Table({
 }
 
 function Content({ instanceId }: { instanceId: string }) {
+  // Fixed for the life of the page so the query's variables stay stable.
+  const [fxRange] = useState(() => ({
+    fxFrom: isoDate(FX_DAYS),
+    fxTo: isoDate(0),
+  }));
   const data = useRetryableLazyLoadQuery<HouseholdPageQuery>(
     householdPageQuery,
-    { instanceId },
+    { instanceId, ...fxRange },
     { fetchPolicy: "store-and-network" },
   );
 
@@ -140,13 +159,40 @@ function Content({ instanceId }: { instanceId: string }) {
           </Table>
         )}
       </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">
+          FX rates (AUD/USD)
+        </h2>
+        {data.householdFxRates.length === 0 ? (
+          <p className="text-sm text-ink-muted">
+            No rates loaded for the last {FX_DAYS} days.
+          </p>
+        ) : (
+          <>
+            <p className="text-sm text-ink-muted">
+              USD per 1 AUD, the last {FX_DAYS} days, newest first.
+            </p>
+            <Table headings={["Date", "Rate", "Source"]}>
+              {[...data.householdFxRates].reverse().map((r) => (
+                <tr key={r.date}>
+                  <td className={td}>{r.date}</td>
+                  <td className={`${td} font-mono`}>{r.rate}</td>
+                  <td className={td}>{r.source}</td>
+                </tr>
+              ))}
+            </Table>
+          </>
+        )}
+      </section>
     </div>
   );
 }
 
 /**
  * `/app/household` — the selected household instance's accounts (closed
- * ones dimmed) and people (archived ones included), read-only: the household
+ * ones dimmed), people (archived ones included) and the last month of
+ * AUD/USD rates, read-only: the household
  * feature is driven through MCP, and this page exists to see what's in the
  * database.
  */

@@ -24,7 +24,7 @@ use super::finance::{
     CreditNote, CsvExportType, ExpenseReceiptInfo, GstReport, InvoicePaymentInfo,
     ProjectFinancialsInfo, ReceivablesReport, ReportBasisType,
 };
-use super::household::{self as hh, HouseholdAccount, HouseholdPerson};
+use super::household::{self as hh, HouseholdAccount, HouseholdFxRate, HouseholdPerson};
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
 use crate::finance::{self, money, report, vehicle};
@@ -3758,6 +3758,37 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         Ok(hh::load_account(ctx, &**app, id.as_str())
             .await?
             .map(HouseholdAccount::new))
+    }
+
+    /// The exchange rate in force on `date` for a household instance: the
+    /// nearest rate dated on or before it (weekends and holidays have none),
+    /// or `null` when nothing is loaded that early. `pair` is `AUDUSD`
+    /// (USD per 1 AUD). Member; refuses another kind of instance.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_fx_rate(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        date: String,
+        #[graphql(default = "AUDUSD")] pair: String,
+    ) -> Result<Option<HouseholdFxRate>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::fx_rate_on_or_before(&**app, instance_id.as_str(), &date, &pair).await
+    }
+
+    /// A household instance's exchange rates dated `from..=to` (`YYYY-MM-DD`,
+    /// at most two years), oldest first. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_fx_rates(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        from: String,
+        to: String,
+        #[graphql(default = "AUDUSD")] pair: String,
+    ) -> Result<Vec<HouseholdFxRate>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::fx_rates_in_range(&**app, instance_id.as_str(), &from, &to, &pair).await
     }
 
     /// Every client of a finance instance, sorted by name

@@ -298,6 +298,13 @@ const TABLES: &[Table] = &[
         ttl: None,
     },
     Table {
+        name: "household_fx_rate",
+        hash: "id",
+        attrs: &[Attr("id", S), Attr("series", S), Attr("date", S)],
+        gsis: &[all("series-date-index", "series", Some("date"))],
+        ttl: None,
+    },
+    Table {
         name: "email_suppression",
         hash: "id",
         attrs: &[Attr("id", S)],

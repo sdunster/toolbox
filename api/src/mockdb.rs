@@ -361,6 +361,35 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn put_household_fx_rates(
+        &self,
+        _instance_id: &str,
+        _pair: &str,
+        _source: &str,
+        _rates: &[db::FxRateInput],
+    ) -> db::Result<usize> {
+        Self::unsupported()
+    }
+
+    async fn get_household_fx_rate_on_or_before(
+        &self,
+        _instance_id: &str,
+        _pair: &str,
+        _date: &str,
+    ) -> db::Result<Option<db::FxRate>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_fx_rates(
+        &self,
+        _instance_id: &str,
+        _pair: &str,
+        _from: &str,
+        _to: &str,
+    ) -> db::Result<Vec<db::FxRate>> {
+        Self::unsupported()
+    }
+
     // ── project ───────────────────────────────────────────────────────────
 
     async fn create_project(

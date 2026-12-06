@@ -3,6 +3,8 @@
 //! importers, dedup and reports as they land), so the GraphQL resolvers only
 //! load rows and call in here.
 
+pub mod fx;
+
 use crate::db::{
     self, HouseholdAccount, HouseholdAccountFields, HouseholdAccountType, HouseholdPerson,
     HouseholdPersonFields, HouseholdPersonKind,

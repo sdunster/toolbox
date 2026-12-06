@@ -678,6 +678,23 @@ local setup, and `SCHEMA.md` for the data model.
     in the repo — tests use synthetic fixtures.
   - The pure rules (validation now) live in `household/`, the resolver bodies in
     `graphql/household.rs`, so `query.rs`/`mutations.rs` only gain thin wrappers.
+  - **FX rates (`household/fx.rs`, `{prefix}_household_fx_rate`): AUD/USD only, per instance,
+    from the RBA.** Some accounts are USD while reporting is AUD, so a household instance holds
+    historical daily rates, loaded deterministically from the Reserve Bank's table F11.1 CSV
+    (`fx::parse_rba_f11` — the `FXRUSD` column found by the `Series ID` row, never by position;
+    a file without one is refused; empty/`CLOSED` cells are skipped and counted). The current
+    F11.1 file only covers 2023 onwards; older years need the RBA's historical files. **A rate is
+    USD per 1 AUD, never an `f64`**: stored as published (`rate`, `"0.6828"`) and as integer
+    millionths (`rate_micros`, ≤ 6 dp, `0 < r ≤ 100`), converted by
+    `fx::usd_cents_to_aud_cents` (AUD = USD ÷ rate, `i128`, half away from zero). Pair code
+    `AUDUSD`; `fx::SUPPORTED_PAIRS` is the list to extend. Rows are keyed
+    `{instance_id}#{pair}#{date}`, so re-importing is an idempotent upsert, and read through
+    `series-date-index`; weekends and holidays have no rate, so a lookup is **on or before** the
+    date (`householdFxRate`, `get_fx_rate`) and returns the rate's own date. Import
+    (`importHouseholdFxRates`, `import_fx_rates`, `cli household fx-import`) is **owner-only**
+    (`InstanceOwner`); any member reads. Writes go through the reusable `BatchWriteItem` helper
+    (`dynamodb.rs`'s `batch_put_items`, 25 per request, bounded retry of unprocessed items).
+    Never commit the real RBA file; tests use short synthetic CSVs.
 
 - **OAuth tokens (`mtoa_`/`mtor_`) are for the MCP interface only and never reach GraphQL.**
   `api/src/oauth.rs` holds one `oauth_grant` row per client a user authorizes (access + refresh

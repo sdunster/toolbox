@@ -35,7 +35,8 @@ use super::finance::{
     CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
 };
 use super::household::{
-    self as hh, HouseholdAccount, HouseholdAccountInput, HouseholdPerson, HouseholdPersonInput,
+    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdPerson,
+    HouseholdPersonInput,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4616,6 +4617,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         Ok(HouseholdAccount::new(
             hh::update_account(ctx, &*self.app, id.as_str(), &input).await?,
         ))
+    }
+
+    /// Load AUD/USD exchange rates into a household instance from the
+    /// Reserve Bank of Australia's table F11.1 CSV (`csv` is the file's text).
+    /// Idempotent: a date already loaded is overwritten. Owner only (a plain
+    /// agent can read rates but not load them); refuses another kind of
+    /// instance and a file that doesn't parse, writing nothing.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
+    async fn import_household_fx_rates(
+        &self,
+        instance_id: ID,
+        csv: String,
+    ) -> Result<FxImportResult> {
+        hh::import_fx_rates(&*self.app, instance_id.as_str(), &csv).await
     }
 
     // ── Clients ───────────────────────────────────────────────────────────────

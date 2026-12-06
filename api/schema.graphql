@@ -877,6 +877,23 @@ input FinanceSettingsInput {
 }
 
 """
+`importHouseholdFxRates`'s result.
+"""
+type FxImportResult {
+	pair: String!
+	"""
+	Distinct dates written (re-importing a date overwrites it).
+	"""
+	imported: Int!
+	"""
+	Rows with a date but no usable rate (empty cell, `CLOSED`, …).
+	"""
+	skipped: Int!
+	firstDate: String
+	lastDate: String
+}
+
+"""
 `gstReport`: the BAS figures for a period.
 """
 type GstReport {
@@ -1001,6 +1018,33 @@ enum HouseholdAccountTypeEnum {
 	LOAN
 	BROKERAGE
 	OTHER
+}
+
+"""
+One day's exchange rate (`household_fx_rate`).
+"""
+type HouseholdFxRate {
+	"""
+	`AUDUSD` — base AUD, quote USD: `rate` is USD per 1 AUD.
+	"""
+	pair: String!
+	"""
+	`YYYY-MM-DD`. For a lookup this is the rate's own date, which is
+	before the asked-for one when that day (a weekend, a holiday) has none.
+	"""
+	date: String!
+	"""
+	As published, e.g. `"0.6828"`.
+	"""
+	rate: String!
+	"""
+	`rate` × 1,000,000 — what conversions use, never a float.
+	"""
+	rateMicros: Int!
+	"""
+	Where it was loaded from, e.g. `rba_f11`.
+	"""
+	source: String!
 }
 
 type HouseholdPerson {
@@ -2062,6 +2106,14 @@ type MutationRoot {
 	"""
 	updateHouseholdAccount(id: ID!, input: HouseholdAccountInput!): HouseholdAccount!
 	"""
+	Load AUD/USD exchange rates into a household instance from the
+	Reserve Bank of Australia's table F11.1 CSV (`csv` is the file's text).
+	Idempotent: a date already loaded is overwritten. Owner only (a plain
+	agent can read rates but not load them); refuses another kind of
+	instance and a file that doesn't parse, writing nothing.
+	"""
+	importHouseholdFxRates(instanceId: ID!, csv: String!): FxImportResult!
+	"""
 	Create a client in a finance instance. Member, like `createProject`;
 	rejects a support instance. See `ClientInput`.
 	"""
@@ -2650,6 +2702,18 @@ type QueryRoot {
 	the caller isn't a member of, alike.
 	"""
 	householdAccount(id: ID!): HouseholdAccount
+	"""
+	The exchange rate in force on `date` for a household instance: the
+	nearest rate dated on or before it (weekends and holidays have none),
+	or `null` when nothing is loaded that early. `pair` is `AUDUSD`
+	(USD per 1 AUD). Member; refuses another kind of instance.
+	"""
+	householdFxRate(instanceId: ID!, date: String!, pair: String! = "AUDUSD"): HouseholdFxRate
+	"""
+	A household instance's exchange rates dated `from..=to` (`YYYY-MM-DD`,
+	at most two years), oldest first. Member; refuses another kind.
+	"""
+	householdFxRates(instanceId: ID!, from: String!, to: String!, pair: String! = "AUDUSD"): [HouseholdFxRate!]!
 	"""
 	Every client of a finance instance, sorted by name
 	case-insensitively. Unpaginated, like `projects`, with the same

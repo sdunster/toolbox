@@ -14,13 +14,14 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use async_graphql::{Context, Enum, ID, InputObject, Object};
+use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
 use crate::app::{App, HasDb};
 use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::Handler as _;
-use crate::household;
+use crate::finance;
+use crate::household::{self, fx};
 
 use super::auth::is_member;
 use super::error::ApiError;
@@ -128,6 +129,46 @@ pub struct HouseholdAccountInput {
     pub opened_on: Option<String>,
     pub closed_on: Option<String>,
     pub notes: Option<String>,
+}
+
+/// One day's exchange rate (`household_fx_rate`).
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdFxRate {
+    /// `AUDUSD` — base AUD, quote USD: `rate` is USD per 1 AUD.
+    pub pair: String,
+    /// `YYYY-MM-DD`. For a lookup this is the rate's own date, which is
+    /// before the asked-for one when that day (a weekend, a holiday) has none.
+    pub date: String,
+    /// As published, e.g. `"0.6828"`.
+    pub rate: String,
+    /// `rate` × 1,000,000 — what conversions use, never a float.
+    pub rate_micros: i64,
+    /// Where it was loaded from, e.g. `rba_f11`.
+    pub source: String,
+}
+
+impl From<db::FxRate> for HouseholdFxRate {
+    fn from(r: db::FxRate) -> Self {
+        Self {
+            pair: r.pair,
+            date: r.date,
+            rate: r.rate,
+            rate_micros: r.rate_micros as i64,
+            source: r.source,
+        }
+    }
+}
+
+/// `importHouseholdFxRates`'s result.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct FxImportResult {
+    pub pair: String,
+    /// Distinct dates written (re-importing a date overwrites it).
+    pub imported: i32,
+    /// Rows with a date but no usable rate (empty cell, `CLOSED`, …).
+    pub skipped: i32,
+    pub first_date: Option<String>,
+    pub last_date: Option<String>,
 }
 
 /// A `household_person` row. See `db::HouseholdPerson`.
@@ -459,4 +500,102 @@ pub async fn update_account<A: App + HasDb>(
         updated_at: crate::clock::now_sec(),
         ..current
     })
+}
+
+// ── FX rates ────────────────────────────────────────────────────────────────
+
+/// The longest span `householdFxRates` returns, in days (two years, like the
+/// finance reports): ~500 business-day rows.
+const MAX_FX_RANGE_DAYS: i64 = 731;
+
+/// `importHouseholdFxRates`: the caller's `InstanceOwner` guard has run.
+/// Parses RBA table F11.1 (`household::fx::parse_rba_f11`) and upserts every
+/// AUD/USD rate; a file that doesn't parse writes nothing.
+pub async fn import_fx_rates<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    csv: &str,
+) -> Result<FxImportResult> {
+    let instance = household_instance(app, instance_id).await?;
+    if csv.len() > fx::MAX_CSV_BYTES {
+        return Err(anyhow!(
+            "csv is too large ({} bytes; at most {})",
+            csv.len(),
+            fx::MAX_CSV_BYTES
+        ));
+    }
+    let parsed = fx::parse_rba_f11(csv).map_err(|e| anyhow!(e))?;
+    if parsed.rates.len() > fx::MAX_RATES {
+        return Err(anyhow!(
+            "csv has {} rates; at most {} per import",
+            parsed.rates.len(),
+            fx::MAX_RATES
+        ));
+    }
+    if parsed.rates.is_empty() {
+        return Err(anyhow!("csv contains no AUD/USD rates"));
+    }
+    let imported = app
+        .db()
+        .put_household_fx_rates(
+            &instance.id,
+            fx::PAIR_AUDUSD,
+            fx::SOURCE_RBA_F11,
+            &parsed.rates,
+        )
+        .await?;
+    let first_date = parsed.rates.iter().map(|r| r.date.as_str()).min();
+    let last_date = parsed.rates.iter().map(|r| r.date.as_str()).max();
+    Ok(FxImportResult {
+        pair: fx::PAIR_AUDUSD.to_string(),
+        imported: imported as i32,
+        skipped: parsed.skipped as i32,
+        first_date: first_date.map(str::to_string),
+        last_date: last_date.map(str::to_string),
+    })
+}
+
+/// `householdFxRate`: the nearest rate on or before `date`.
+pub async fn fx_rate_on_or_before<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    date: &str,
+    pair: &str,
+) -> Result<Option<HouseholdFxRate>> {
+    let instance = household_instance(app, instance_id).await?;
+    let pair = fx::validate_pair(pair).map_err(|e| anyhow!(e))?;
+    let date = finance::validate_item_date(date).map_err(|e| anyhow!(e))?;
+    Ok(app
+        .db()
+        .get_household_fx_rate_on_or_before(&instance.id, pair, &date)
+        .await?
+        .map(HouseholdFxRate::from))
+}
+
+/// `householdFxRates`: rates dated `from..=to`, ascending.
+pub async fn fx_rates_in_range<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    from: &str,
+    to: &str,
+    pair: &str,
+) -> Result<Vec<HouseholdFxRate>> {
+    let instance = household_instance(app, instance_id).await?;
+    let pair = fx::validate_pair(pair).map_err(|e| anyhow!(e))?;
+    let from = finance::validate_item_date(from).map_err(|e| anyhow!(e))?;
+    let to = finance::validate_item_date(to).map_err(|e| anyhow!(e))?;
+    let days = finance::report::days_between(&from, &to);
+    if days < 0 {
+        return Err(anyhow!("from must be on or before to"));
+    }
+    if days > MAX_FX_RANGE_DAYS {
+        return Err(anyhow!("A range can cover at most two years"));
+    }
+    Ok(app
+        .db()
+        .list_household_fx_rates(&instance.id, pair, &from, &to)
+        .await?
+        .into_iter()
+        .map(HouseholdFxRate::from)
+        .collect())
 }
