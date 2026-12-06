@@ -361,6 +361,84 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn create_household_import_batch(
+        &self,
+        _batch: &db::HouseholdImportBatch,
+    ) -> db::Result<db::BatchCreate> {
+        Self::unsupported()
+    }
+
+    async fn get_household_import_batches<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdImportBatch>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_import_batches_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdImportBatch>> {
+        Self::unsupported()
+    }
+
+    async fn complete_household_import_batch(
+        &self,
+        _id: &str,
+        _result: &db::ImportBatchResult,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn put_household_raw_rows(&self, _rows: &[db::HouseholdRawRow]) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn list_household_raw_rows(
+        &self,
+        _batch_id: &str,
+    ) -> db::Result<Vec<db::HouseholdRawRow>> {
+        Self::unsupported()
+    }
+
+    async fn get_household_import_keys<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdImportKey>>> {
+        Self::unsupported()
+    }
+
+    async fn insert_household_txns(&self, _txns: &[db::HouseholdTxn]) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_household_txns_by_account(
+        &self,
+        _account_id: &str,
+        _from: Option<&str>,
+        _to: Option<&str>,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_txns_by_instance(
+        &self,
+        _instance_id: &str,
+        _from: Option<&str>,
+        _to: Option<&str>,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        Self::unsupported()
+    }
+
+    async fn household_txn_neighbour(
+        &self,
+        _account_id: &str,
+        _date: &str,
+        _which: db::Neighbour,
+    ) -> db::Result<Option<db::HouseholdTxn>> {
+        Self::unsupported()
+    }
+
     async fn put_household_fx_rates(
         &self,
         _instance_id: &str,

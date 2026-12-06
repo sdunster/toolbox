@@ -122,6 +122,70 @@ fn account_props() -> serde_json::Map<String, Value> {
     }
 }
 
+/// The fields every import-batch tool returns.
+const BATCH_FIELDS: &str = "id accountId filename fileSha256 parser parserVersion rangeStart \
+    rangeEnd complete rowCount excluded { lineNo reason } openingBalanceCents \
+    closingBalanceCents insertedCount existingCount reconciliation reconciliationDetail \
+    createdAt completedAt";
+
+/// The fields every transaction tool returns.
+const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
+    balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo";
+
+fn batch_schema() -> Value {
+    let opt_int = json!({ "type": ["integer", "null"] });
+    let opt_str = json!({ "type": ["string", "null"] });
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "accountId": { "type": "string" },
+            "filename": { "type": "string" },
+            "fileSha256": { "type": "string" },
+            "parser": { "type": "string" },
+            "parserVersion": { "type": "integer" },
+            "rangeStart": { "type": "string", "description": "YYYY-MM-DD: first day the file \
+                covers." },
+            "rangeEnd": { "type": "string", "description": "YYYY-MM-DD: last day the file \
+                covers completely." },
+            "complete": { "type": "boolean" },
+            "rowCount": { "type": "integer" },
+            "excluded": { "type": "array", "items": { "type": "object", "properties": {
+                "lineNo": { "type": "integer" }, "reason": { "type": "string" } } } },
+            "openingBalanceCents": opt_int,
+            "closingBalanceCents": opt_int,
+            "insertedCount": opt_int,
+            "existingCount": opt_int,
+            "reconciliation": { "type": ["string", "null"], "enum": ["OK", "MISMATCH", "UNCHECKED", null] },
+            "reconciliationDetail": opt_str,
+            "createdAt": { "type": "integer" },
+            "completedAt": opt_int,
+        },
+    })
+}
+
+fn txn_schema() -> Value {
+    let opt_str = json!({ "type": ["string", "null"] });
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "accountId": { "type": "string" },
+            "postedDate": { "type": "string" },
+            "amountCents": { "type": "integer", "description": "Signed: negative is money out \
+                of the account." },
+            "currency": { "type": "string" },
+            "description": { "type": "string" },
+            "balanceAfterCents": { "type": ["integer", "null"] },
+            "bankTxnType": opt_str,
+            "bankCategory": opt_str,
+            "bankMerchant": opt_str,
+            "batchId": { "type": "string" },
+            "lineNo": { "type": "integer" },
+        },
+    })
+}
+
 pub fn catalogue() -> Vec<Value> {
     let mut create_props = account_props();
     create_props.insert("instanceId".into(), json!({ "type": "string" }));
@@ -299,6 +363,80 @@ pub fn catalogue() -> Vec<Value> {
             "outputSchema": wrap("rates", json!({ "type": "array", "items": fx_rate_schema() })),
             "annotations": { "title": "List exchange rates", "readOnlyHint": true, "idempotentHint": true },
         }),
+        json!({
+            "name": "import_household_statement",
+            "title": "Import a bank statement",
+            "description": "Import one bank export into a HOUSEHOLD account, passed inline as \
+                `content` (the file's full text). Only NAB CSV transaction exports are supported \
+                so far. Use it for a month or so of new transactions; years of history are \
+                better loaded with the CLI (`cli household import`). Everything is checked \
+                before anything is written — the account number in the file against the \
+                account's, and the running balance row by row — and a file that fails is refused \
+                with the line at fault. Safe to repeat: the same file again returns \
+                `alreadyImported: true`, and transactions already imported from an overlapping \
+                file are skipped, not doubled. NAB rows not yet processed are left out (see \
+                `excluded`); export again later to pick them up. Check `reconciliation`: \
+                MISMATCH means the balances don't line up with the account's other \
+                transactions (a missing or doubled stretch) — tell the user. Any member. Sends \
+                no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "accountId": { "type": "string", "description": "From list_household_accounts." },
+                    "filename": { "type": "string", "description": "The file's name, for the record." },
+                    "content": { "type": "string", "description": "The CSV text, verbatim." },
+                },
+                "required": ["accountId", "filename", "content"],
+            },
+            "outputSchema": wrap("result", json!({
+                "type": "object",
+                "properties": {
+                    "batch": batch_schema(),
+                    "alreadyImported": { "type": "boolean" },
+                },
+            })),
+            "annotations": { "title": "Import a bank statement", "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_imports",
+            "title": "List statement imports",
+            "description": "The statement imports of a HOUSEHOLD instance, newest first, \
+                optionally for one account: the range each file covered, how many transactions \
+                it added or found already there, what it left out, and whether its balances \
+                reconciled. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "accountId": { "type": "string" },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("imports", json!({ "type": "array", "items": batch_schema() })),
+            "annotations": { "title": "List statement imports", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_transactions",
+            "title": "List transactions",
+            "description": "The imported transactions of a HOUSEHOLD instance dated `from` to \
+                `to` inclusive (YYYY-MM-DD, at most two years apart), oldest first — every \
+                account's, or one account's. Amounts are signed integer cents from the \
+                account's side (negative = money out) in the account's currency. Transfers \
+                between the household's own accounts appear once in each account. Any member \
+                can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "accountId": { "type": "string" },
+                    "from": { "type": "string", "description": "YYYY-MM-DD." },
+                    "to": { "type": "string", "description": "YYYY-MM-DD." },
+                },
+                "required": ["instanceId", "from", "to"],
+            },
+            "outputSchema": wrap("transactions", json!({ "type": "array", "items": txn_schema() })),
+            "annotations": { "title": "List transactions", "readOnlyHint": true, "idempotentHint": true },
+        }),
     ]
 }
 
@@ -455,6 +593,74 @@ where
                 vars["pair"] = json!(pair);
             }
             rename(ctx.run(&doc, vars).await, "householdFxRates", "rates")
+        }
+        "import_household_statement" => {
+            let (Some(account_id), Some(filename), Some(content)) = (
+                string_arg(arguments, "accountId"),
+                string_arg(arguments, "filename"),
+                string_arg(arguments, "content"),
+            ) else {
+                return Some(missing_argument("accountId/filename/content"));
+            };
+            let doc = format!(
+                "mutation McpImportStatement($accountId: ID!, $filename: String!, \
+                 $content: String!) {{ importHouseholdStatement(accountId: $accountId, \
+                 filename: $filename, content: $content) {{ alreadyImported \
+                 batch {{ {BATCH_FIELDS} }} }} }}"
+            );
+            rename(
+                ctx.run(
+                    &doc,
+                    json!({ "accountId": account_id, "filename": filename, "content": content }),
+                )
+                .await,
+                "importHouseholdStatement",
+                "result",
+            )
+        }
+        "list_household_imports" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpImports($instanceId: ID!, $accountId: ID) {{ \
+                 householdImportBatches(instanceId: $instanceId, accountId: $accountId) \
+                 {{ {BATCH_FIELDS} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id,
+                "accountId": string_arg(arguments, "accountId"),
+            });
+            rename(
+                ctx.run(&doc, vars).await,
+                "householdImportBatches",
+                "imports",
+            )
+        }
+        "list_household_transactions" => {
+            let (Some(instance_id), Some(from), Some(to)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "from"),
+                string_arg(arguments, "to"),
+            ) else {
+                return Some(missing_argument("instanceId/from/to"));
+            };
+            let doc = format!(
+                "query McpTransactions($instanceId: ID!, $accountId: ID, $from: String!, \
+                 $to: String!) {{ householdTransactions(instanceId: $instanceId, \
+                 accountId: $accountId, from: $from, to: $to) {{ {TXN_FIELDS} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id,
+                "accountId": string_arg(arguments, "accountId"),
+                "from": from,
+                "to": to,
+            });
+            rename(
+                ctx.run(&doc, vars).await,
+                "householdTransactions",
+                "transactions",
+            )
         }
         _ => return None,
     })

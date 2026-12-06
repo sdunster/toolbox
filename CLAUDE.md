@@ -695,6 +695,30 @@ local setup, and `SCHEMA.md` for the data model.
     (`InstanceOwner`); any member reads. Writes go through the reusable `BatchWriteItem` helper
     (`dynamodb.rs`'s `batch_put_items`, 25 per request, bounded retry of unprocessed items).
     Never commit the real RBA file; tests use short synthetic CSVs.
+  - **Statement imports (`household/import.rs`, `nab.rs`, `statement.rs`).** One bank export into
+    one account, by MCP `import_household_statement` (`importHouseholdStatement`, any member;
+    monthly files inline) or `cli household import` (the multi-year backfill; matches each file
+    to its account by the account number it names). A parser yields whole days, oldest first, or
+    refuses the file naming the line; NAB CSV is the only one so far (header-detected, and only
+    into an account whose `institution` is `nab`). **Everything is checked before anything is
+    written**: the file's account number against the account's, and the running balance row by
+    row (`statement::check_balance_chain`). NAB rows with no `Processed On` may still change, so
+    they and every row on or after the earliest one are left out (`excluded`) and the batch's
+    `range_end` stops the day before. **Each step is safe to repeat**: the batch and its file
+    reservation (`{account_id}#file#{sha256}`) are one transaction — the same file again reports
+    `alreadyImported`, or resumes an import a crash left `importing`; the file's bytes go to S3
+    (`household-imports/…`, kept forever) and every row verbatim to `household_raw_row`, both by
+    deterministic keys; and **each transaction is inserted with its identity reservation
+    (`{account_id}#fp#{fingerprint}#{occurrence_idx}`) in one `TransactWriteItems`** (25 per
+    call), so an overlapping file skips what's there. The fingerprint is
+    `statement::fingerprint` over account, date, amount and normalised description; identical
+    same-day rows are told apart by `occurrence_idx`, counted within the file — sound only
+    because parsers yield whole days. Changing the normaliser or fingerprint needs a new
+    `FINGERPRINT_VERSION` and a migration. Finally the file's opening/closing balance is compared
+    with the account's transactions either side of its range (`reconciliation`: `ok`/`mismatch`/
+    `unchecked`) — a mismatch is recorded and reported, not refused. Transactions are facts from
+    the export and are never edited; `householdTransactions` lists them (≤ 2 years). Never put a
+    real export in the repo or a test.
 
 - **OAuth tokens (`mtoa_`/`mtor_`) are for the MCP interface only and never reach GraphQL.**
   `api/src/oauth.rs` holds one `oauth_grant` row per client a user authorizes (access + refresh

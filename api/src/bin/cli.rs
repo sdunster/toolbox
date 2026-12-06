@@ -127,6 +127,25 @@ enum HouseholdCmd {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Import bank exports (NAB CSV so far) into a household instance's
+    /// accounts — the multi-year backfill; monthly files go through MCP's
+    /// `import_household_statement`. Each file is matched to its account by
+    /// the account number it names (or `--account`), checked in full (account
+    /// number, running balance) before anything is written, and imported
+    /// exactly as the mutation does: safe to repeat, overlapping transactions
+    /// skipped. Needs `MAIL_BUCKET` against a real database (the file is kept
+    /// there). `--dry-run` checks every file and writes nothing.
+    Import {
+        /// The household instance (id or slug).
+        #[arg(long)]
+        instance: String,
+        /// The account (id) — only needed when a file names no account number.
+        #[arg(long)]
+        account: Option<String>,
+        /// The export files.
+        #[arg(long = "file", required = true)]
+        files: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -775,8 +794,108 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// `household import`: every file in turn, stopping at the first failure
+/// (the files already imported stay imported — rerunning is safe).
+async fn import_statements(
+    db: &impl Handler,
+    storage: &impl toolbox::storage::Handler,
+    instance: &str,
+    account_id: Option<&str>,
+    files: &[PathBuf],
+    dry_run: bool,
+) -> Result<()> {
+    use toolbox::household::{import, statement::fmt_cents};
+    let instance_id = db::resolve_instance_id(db, instance).await?;
+    let instance_rec = db
+        .get_instances(&[&instance_id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| anyhow!("no instance with id {instance_id}"))?;
+    db::require_instance_kind(&instance_rec, InstanceKind::Household).map_err(|e| anyhow!(e))?;
+    let accounts = db.list_household_accounts_by_instance(&instance_id).await?;
+    for file in files {
+        let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let parsed = import::parse_any(&text).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+        let account = match account_id {
+            Some(id) => accounts
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or_else(|| anyhow!("no account {id} in this instance"))?,
+            None => import::match_account(parsed.account_number.as_deref(), &accounts)
+                .map_err(|e| anyhow!("{}: {e}", file.display()))?,
+        };
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "statement.csv".into());
+        if dry_run {
+            let c = import::check_file(&bytes, account)
+                .map_err(|e| anyhow!("{}: {e}", file.display()))?;
+            println!(
+                "[dry-run] {name} → {}: {} transactions {} to {}, {} excluded; balance {} → {}",
+                account.fields.name,
+                c.statement.rows.len(),
+                c.range_start,
+                c.range_end,
+                c.statement.excluded.len(),
+                c.chain.map_or("?".into(), |b| fmt_cents(b.opening_cents)),
+                c.chain.map_or("?".into(), |b| fmt_cents(b.closing_cents)),
+            );
+            continue;
+        }
+        let out = import::import_file(db, storage, account, &name, &bytes, None)
+            .await
+            .map_err(|e| anyhow!("{}: {e}", file.display()))?;
+        let b = &out.batch;
+        match (&b.result, out.already_imported) {
+            (_, true) => println!(
+                "{name} → {}: already imported (batch {})",
+                account.fields.name, b.id
+            ),
+            (Some(r), false) => println!(
+                "{name} → {}: {} added, {} already there, {} excluded, {} to {}; reconciliation {}{}",
+                account.fields.name,
+                r.inserted_count,
+                r.existing_count,
+                b.excluded.len(),
+                b.range_start,
+                b.range_end,
+                r.reconciliation.as_str(),
+                r.reconciliation_detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default(),
+            ),
+            (None, false) => println!("{name}: batch {} unfinished", b.id),
+        }
+    }
+    Ok(())
+}
+
 async fn run_household(db: &impl Handler, cmd: HouseholdCmd, dry_run: bool) -> Result<()> {
     match cmd {
+        HouseholdCmd::Import {
+            instance,
+            account,
+            files,
+        } => {
+            let use_s3 = std::env::var("MAIL_BUCKET").is_ok_and(|b| !b.trim().is_empty());
+            if !use_s3 && !dry_run && std::env::var("AWS_ENDPOINT_URL_DYNAMODB").is_err() {
+                bail!("MAIL_BUCKET is required (the bucket imported files are kept in)");
+            }
+            if use_s3 {
+                let storage = toolbox::s3storage::Storage::new().await?;
+                import_statements(db, &storage, &instance, account.as_deref(), &files, dry_run)
+                    .await?;
+            } else {
+                let storage = toolbox::mockstorage::Storage::from_env();
+                import_statements(db, &storage, &instance, account.as_deref(), &files, dry_run)
+                    .await?;
+            }
+        }
         HouseholdCmd::FxImport { instance, file } => {
             let instance_id = db::resolve_instance_id(db, &instance).await?;
             let instance_rec = db

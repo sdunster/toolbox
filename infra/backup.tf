@@ -36,6 +36,10 @@ locals {
     aws_dynamodb_table.household_person,
     aws_dynamodb_table.household_account,
     aws_dynamodb_table.household_fx_rate,
+    aws_dynamodb_table.household_import_batch,
+    aws_dynamodb_table.household_raw_row,
+    aws_dynamodb_table.household_txn,
+    aws_dynamodb_table.household_import_key,
   ]
 }
 

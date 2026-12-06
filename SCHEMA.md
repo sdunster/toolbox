@@ -674,6 +674,97 @@ Bank of Australia's table F11.1 (see CLAUDE.md's "Household" entry). Household-o
 
 ---
 
+### `{prefix}_household_import_batch`
+
+One bank export imported into one household account (see CLAUDE.md's "Household" entry).
+Household-only. Written `importing` when the import starts; finishing adds the result and sets
+`complete`. Never deleted.
+
+| Attribute     | Type | Role                                     |
+| ------------- | ---- | ---------------------------------------- |
+| `id`          | S    | Hash key (PK)                            |
+| `instance_id` | S    | GSI hash key                             |
+| `created_at`  | N    | GSI sort key — Unix seconds              |
+
+**GSIs:** `instance_id-created_at-index` (ALL) — an instance's imports, newest first.
+
+**Non-obvious attributes:**
+
+- `account_id` (S), `filename` (S), `file_sha256` (S) — hex sha256 of the file's bytes; `s3_key`
+  (S) — the file itself, kept forever in the mail bucket under `household-imports/`.
+- `parser` (S, e.g. `nab_csv`), `parser_version` (N), `header` (S, JSON array — the header row
+  verbatim).
+- `range_start`/`range_end` (S, `YYYY-MM-DD`) — the days the file is authoritative for; ends
+  before any day the bank hadn't finished processing.
+- `status` (S, a reserved word: `#st`) — `importing` | `complete`. `row_count` (N) — data rows,
+  excluded ones included; `excluded` (S, JSON `[{line_no, reason}]`, absent when none).
+- `opening_balance_cents`/`closing_balance_cents` (N, absent without a running balance).
+- On completion: `inserted_count`, `existing_count` (N), `reconciliation` (S — `ok` | `mismatch` |
+  `unchecked`), `reconciliation_detail` (S, absent when `ok`), `completed_at` (N).
+- `uploaded_by_user_id` (S) — absent for CLI imports.
+
+---
+
+### `{prefix}_household_raw_row`
+
+Every data row of an imported file, verbatim — the evidence behind each transaction. Never edited.
+
+| Attribute  | Type | Role                                   |
+| ---------- | ---- | -------------------------------------- |
+| `id`       | S    | Hash key (PK) — `{batch_id}#{line_no:06}` |
+| `batch_id` | S    | GSI hash key                           |
+| `line_no`  | N    | GSI sort key — the header is line 1    |
+
+**GSIs:** `batch_id-line_no-index` (ALL) — a batch's rows in file order.
+
+**Non-obvious attributes:** `cells` (S) — JSON array of the row's cells as the file had them. The
+key is deterministic, so a resumed import rewrites the same rows.
+
+---
+
+### `{prefix}_household_txn`
+
+One canonical, deduplicated transaction: what the bank's export says. Never edited (enrichment
+will live beside these fields).
+
+| Attribute     | Type | Role                                          |
+| ------------- | ---- | --------------------------------------------- |
+| `id`          | S    | Hash key (PK)                                 |
+| `account_id`  | S    | GSI hash key                                  |
+| `instance_id` | S    | GSI hash key                                  |
+| `posted_key`  | S    | GSI sort key — `{posted_date}#{seq:04}`       |
+
+**GSIs:** `account_id-posted_key-index` and `instance_id-posted_key-index` (both ALL) — listings by
+date, and an account's nearest transaction before/after a date (reconciliation).
+
+**Non-obvious attributes:**
+
+- `posted_date` (S), `amount_cents` (N, signed from the account's side), `currency` (S),
+  `balance_after_cents` (N, absent when the export has none). `seq` orders a day's rows as they
+  happened, so the running balance chains in `posted_key` order.
+- `raw_description` (S, as the bank wrote it), `description_norm` (S — uppercased, whitespace
+  collapsed). `bank_txn_type`, `bank_category`, `bank_merchant` (S, absent when blank).
+- `fingerprint` (S) — first 32 hex digits of sha256(account, date, amount, normalised description);
+  `fingerprint_version` (N); `occurrence_idx` (N) — how many earlier rows of the same file share
+  the fingerprint (identical same-day rows).
+- `batch_id` (S), `line_no` (N) — the import that first wrote it, and where.
+
+---
+
+### `{prefix}_household_import_key`
+
+Uniqueness reservations, each written in one transaction with what it reserves
+(`attribute_not_exists(id)`), so neither a file nor a transaction is ever imported twice.
+
+| Attribute | Type | Role          |
+| --------- | ---- | ------------- |
+| `id`      | S    | Hash key (PK) |
+
+- `{account_id}#file#{sha256}` → `batch_id` (S): the same file again finds its batch.
+- `{account_id}#fp#{fingerprint}#{occurrence_idx}` → `txn_id` (S): an overlapping file skips it.
+
+---
+
 ### `{prefix}_billable_item`
 
 One line of work recorded against a project, later collected onto an invoice. See CLAUDE.md's

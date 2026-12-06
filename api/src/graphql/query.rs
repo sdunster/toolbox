@@ -24,7 +24,10 @@ use super::finance::{
     CreditNote, CsvExportType, ExpenseReceiptInfo, GstReport, InvoicePaymentInfo,
     ProjectFinancialsInfo, ReceivablesReport, ReportBasisType,
 };
-use super::household::{self as hh, HouseholdAccount, HouseholdFxRate, HouseholdPerson};
+use super::household::{
+    self as hh, HouseholdAccount, HouseholdFxRate, HouseholdImportBatch, HouseholdPerson,
+    HouseholdTransaction,
+};
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
 use crate::finance::{self, money, report, vehicle};
@@ -3789,6 +3792,47 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdFxRate>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::fx_rates_in_range(&**app, instance_id.as_str(), &from, &to, &pair).await
+    }
+
+    /// A household instance's statement imports, newest first — optionally
+    /// one account's. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_import_batches(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        account_id: Option<ID>,
+    ) -> Result<Vec<HouseholdImportBatch>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::list_import_batches(
+            &**app,
+            instance_id.as_str(),
+            account_id.as_ref().map(|a| a.as_str()),
+        )
+        .await
+    }
+
+    /// A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
+    /// at most two years), oldest first — every account's, or one's.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_transactions(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        account_id: Option<ID>,
+        from: String,
+        to: String,
+    ) -> Result<Vec<HouseholdTransaction>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::list_transactions(
+            &**app,
+            instance_id.as_str(),
+            account_id.as_ref().map(|a| a.as_str()),
+            &from,
+            &to,
+        )
+        .await
     }
 
     /// Every client of a finance instance, sorted by name

@@ -112,7 +112,7 @@ pub fn parse_rate_micros(raw: &str) -> Result<u64, String> {
 }
 
 /// Split one CSV line into cells, honouring double quotes (`"a,b"`, `""`).
-fn split_csv_line(line: &str) -> Vec<String> {
+pub(crate) fn split_csv_line(line: &str) -> Vec<String> {
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;

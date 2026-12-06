@@ -1021,6 +1021,17 @@ enum HouseholdAccountTypeEnum {
 }
 
 """
+A row of an export the parser left out.
+"""
+type HouseholdExcludedRow {
+	"""
+	The line in the file (the header is line 1).
+	"""
+	lineNo: Int!
+	reason: String!
+}
+
+"""
 One day's exchange rate (`household_fx_rate`).
 """
 type HouseholdFxRate {
@@ -1047,6 +1058,62 @@ type HouseholdFxRate {
 	source: String!
 }
 
+"""
+One bank export imported into one account (`household_import_batch`).
+"""
+type HouseholdImportBatch {
+	id: ID!
+	accountId: ID!
+	filename: String!
+	fileSha256: String!
+	"""
+	e.g. `nab_csv`.
+	"""
+	parser: String!
+	parserVersion: Int!
+	"""
+	`YYYY-MM-DD`: the days this file is authoritative for.
+	"""
+	rangeStart: String!
+	rangeEnd: String!
+	"""
+	`true` once every transaction is in; an unfinished import resumes
+	when the same file is imported again.
+	"""
+	complete: Boolean!
+	"""
+	Data rows in the file, excluded ones included.
+	"""
+	rowCount: Int!
+	excluded: [HouseholdExcludedRow!]!
+	openingBalanceCents: Int
+	closingBalanceCents: Int
+	"""
+	Transactions this import added.
+	"""
+	insertedCount: Int
+	"""
+	Transactions already there (overlap with an earlier file).
+	"""
+	existingCount: Int
+	reconciliation: ReconciliationStatusType
+	reconciliationDetail: String
+	createdAt: Int!
+	completedAt: Int
+}
+
+"""
+`importHouseholdStatement`'s result.
+"""
+type HouseholdImportResult {
+	batch: HouseholdImportBatch!
+	"""
+	The same file had already been imported into this account: nothing
+	was written, and `batch` is that earlier import.
+	"""
+	alreadyImported: Boolean!
+}
+
 type HouseholdPerson {
 	id: ID!
 	name: String!
@@ -1071,6 +1138,41 @@ input HouseholdPersonInput {
 enum HouseholdPersonKindType {
 	ADULT
 	CHILD
+}
+
+"""
+One transaction (`household_txn`) — what the bank's export says, never
+edited.
+"""
+type HouseholdTransaction {
+	id: ID!
+	accountId: ID!
+	"""
+	`YYYY-MM-DD`.
+	"""
+	postedDate: String!
+	"""
+	Signed from the account's perspective (a purchase is negative), in
+	`currency`.
+	"""
+	amountCents: Int!
+	currency: String!
+	"""
+	As the bank wrote it.
+	"""
+	description: String!
+	balanceAfterCents: Int
+	"""
+	The bank's own type (`EFTPOS DEBIT`), category and merchant name.
+	"""
+	bankTxnType: String
+	bankCategory: String
+	bankMerchant: String
+	"""
+	The import that added it, and its line in that file.
+	"""
+	batchId: ID!
+	lineNo: Int!
 }
 
 """
@@ -2114,6 +2216,17 @@ type MutationRoot {
 	"""
 	importHouseholdFxRates(instanceId: ID!, csv: String!): FxImportResult!
 	"""
+	Import one bank export (`content` is the file's text; only NAB CSV so
+	far) into a household account. Checks everything first — the file's
+	account number against the account's, and its running balance — and
+	refuses a file that fails, writing nothing. Safe to repeat: the same
+	file again reports `alreadyImported` (or finishes an interrupted
+	import), and transactions already there from an overlapping file are
+	skipped. Any member; `NOT_FOUND` for an account that's missing or not
+	yours.
+	"""
+	importHouseholdStatement(accountId: ID!, filename: String!, content: String!): HouseholdImportResult!
+	"""
 	Create a client in a finance instance. Member, like `createProject`;
 	rejects a support instance. See `ClientInput`.
 	"""
@@ -2715,6 +2828,17 @@ type QueryRoot {
 	"""
 	householdFxRates(instanceId: ID!, from: String!, to: String!, pair: String! = "AUDUSD"): [HouseholdFxRate!]!
 	"""
+	A household instance's statement imports, newest first — optionally
+	one account's. Member; refuses another kind.
+	"""
+	householdImportBatches(instanceId: ID!, accountId: ID): [HouseholdImportBatch!]!
+	"""
+	A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
+	at most two years), oldest first — every account's, or one's.
+	Member; refuses another kind.
+	"""
+	householdTransactions(instanceId: ID!, accountId: ID, from: String!, to: String!): [HouseholdTransaction!]!
+	"""
 	Every client of a finance instance, sorted by name
 	case-insensitively. Unpaginated, like `projects`, with the same
 	guard and kind check.
@@ -2894,6 +3018,24 @@ type ReceivablesReport {
 	What each client owes across all their projects, largest first.
 	"""
 	byClient: [ClientReceivable!]!
+}
+
+"""
+Whether an import's balances agree with the account's other transactions.
+"""
+enum ReconciliationStatusType {
+	"""
+	The balances line up with the transactions either side.
+	"""
+	OK
+	"""
+	They don't: a gap or a duplicate — see `reconciliationDetail`.
+	"""
+	MISMATCH
+	"""
+	Nothing to compare with (no balances, or no neighbours yet).
+	"""
+	UNCHECKED
 }
 
 """

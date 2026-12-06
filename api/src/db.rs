@@ -940,6 +940,210 @@ pub struct FxRateInput {
     pub rate_micros: u64,
 }
 
+/// Where an import batch is: `Importing` from the moment its row is written
+/// until every transaction is in, then `Complete`. A batch left `Importing`
+/// (a crash, a timeout) is resumed by importing the same file again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportBatchStatus {
+    Importing,
+    Complete,
+}
+
+impl ImportBatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Importing => "importing",
+            Self::Complete => "complete",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "importing" => Some(Self::Importing),
+            "complete" => Some(Self::Complete),
+            _ => None,
+        }
+    }
+}
+
+/// Whether an import's balances agree with the transactions either side of
+/// it: `Ok`, `Mismatch` (a gap or a duplicate somewhere — see the detail), or
+/// `Unchecked` (no balances, or nothing either side to compare with).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconciliationStatus {
+    Ok,
+    Mismatch,
+    Unchecked,
+}
+
+impl ReconciliationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Mismatch => "mismatch",
+            Self::Unchecked => "unchecked",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ok" => Some(Self::Ok),
+            "mismatch" => Some(Self::Mismatch),
+            "unchecked" => Some(Self::Unchecked),
+            _ => None,
+        }
+    }
+}
+
+/// A row of an export the parser left out, and why (stored on the batch).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImportExcludedRow {
+    pub line_no: u32,
+    pub reason: String,
+}
+
+/// A `household_import_batch` row: one bank export, imported into one
+/// account. Append-only apart from finishing (`complete_household_import_batch`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HouseholdImportBatch {
+    pub id: String,
+    pub instance_id: String,
+    pub account_id: String,
+    pub filename: String,
+    /// Hex sha256 of the file's bytes — the same file twice is one batch.
+    pub file_sha256: String,
+    /// Where the file's exact bytes are kept (the mail bucket), forever.
+    pub s3_key: String,
+    pub parser: String,
+    pub parser_version: u32,
+    /// The file's header row, verbatim (a JSON string attribute).
+    pub header: Vec<String>,
+    /// `YYYY-MM-DD`: the days this file is authoritative for.
+    pub range_start: String,
+    pub range_end: String,
+    pub status: ImportBatchStatus,
+    /// Data rows in the file (excluded ones included).
+    pub row_count: u32,
+    pub excluded: Vec<ImportExcludedRow>,
+    pub opening_balance_cents: Option<i64>,
+    pub closing_balance_cents: Option<i64>,
+    pub uploaded_by_user_id: Option<String>,
+    pub created_at: u64,
+    /// Set by `complete_household_import_batch`.
+    pub result: Option<ImportBatchResult>,
+}
+
+/// What finishing an import records on its batch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportBatchResult {
+    /// Transactions this import wrote.
+    pub inserted_count: u32,
+    /// Transactions that were already there (an interrupted import resumed).
+    pub existing_count: u32,
+    pub reconciliation: ReconciliationStatus,
+    pub reconciliation_detail: Option<String>,
+    pub completed_at: u64,
+}
+
+impl HasID for HouseholdImportBatch {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A `household_raw_row`: one data row of an imported file, verbatim.
+/// `id = {batch_id}#{line_no:06}`; never edited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdRawRow {
+    pub batch_id: String,
+    pub line_no: u32,
+    pub cells: Vec<String>,
+}
+
+impl HouseholdRawRow {
+    pub fn id_for(batch_id: &str, line_no: u32) -> String {
+        format!("{batch_id}#{line_no:06}")
+    }
+}
+
+/// A `household_txn`: one canonical (deduplicated) transaction. The fields
+/// here are facts from the bank's export and are never edited; enrichment
+/// (category, merchant, links…) will live beside them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdTxn {
+    pub id: String,
+    pub instance_id: String,
+    pub account_id: String,
+    /// `YYYY-MM-DD`.
+    pub posted_date: String,
+    /// `{posted_date}#{seq:04}` — the sort key of both listing GSIs; `seq`
+    /// orders a day's transactions as they happened.
+    pub posted_key: String,
+    /// Signed, from the account's perspective, in `currency`.
+    pub amount_cents: i64,
+    pub currency: String,
+    pub raw_description: String,
+    pub description_norm: String,
+    pub balance_after_cents: Option<i64>,
+    pub bank_txn_type: Option<String>,
+    pub bank_category: Option<String>,
+    pub bank_merchant: Option<String>,
+    pub fingerprint: String,
+    pub fingerprint_version: u32,
+    pub occurrence_idx: u32,
+    /// The import that first wrote it, and its line in that file.
+    pub batch_id: String,
+    pub line_no: u32,
+    pub created_at: u64,
+}
+
+impl HouseholdTxn {
+    /// The `household_import_key` row reserving this transaction's identity.
+    pub fn key_id(&self) -> String {
+        format!(
+            "{}#fp#{}#{}",
+            self.account_id, self.fingerprint, self.occurrence_idx
+        )
+    }
+}
+
+impl HasID for HouseholdTxn {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// A `household_import_key` row: a uniqueness reservation — either a file
+/// (`{account_id}#file#{sha256}` → `batch_id`) or a transaction identity
+/// (`{account_id}#fp#{fingerprint}#{occurrence}` → `txn_id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdImportKey {
+    pub id: String,
+    pub batch_id: Option<String>,
+    pub txn_id: Option<String>,
+}
+
+impl HasID for HouseholdImportKey {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// [`Handler::create_household_import_batch`]'s outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchCreate {
+    Created,
+    /// The same file was already imported into this account, as this batch.
+    Exists(String),
+}
+
+/// Which neighbour [`Handler::household_txn_neighbour`] looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Neighbour {
+    /// The latest transaction dated before the date.
+    Before,
+    /// The earliest transaction dated after the date.
+    After,
+}
+
 /// A `household_fx_rate` row: one pair's rate on one day of one household
 /// instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3132,6 +3336,75 @@ pub trait Handler: Sync {
         id: &str,
         fields: &HouseholdAccountFields,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    // ── household imports ────────────────────────────────────────────────
+    /// Write a new `Importing` batch and its file reservation
+    /// (`{account_id}#file#{sha256}`) in one transaction. `Exists(batch_id)`
+    /// when that file was already imported into the account.
+    fn create_household_import_batch(
+        &self,
+        batch: &HouseholdImportBatch,
+    ) -> impl Future<Output = Result<BatchCreate>> + Send;
+    fn get_household_import_batches<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> impl Future<Output = Result<Vec<Option<HouseholdImportBatch>>>> + Send;
+    /// Every batch of an instance, newest first (`instance_id-created_at-index`).
+    fn list_household_import_batches_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdImportBatch>>> + Send;
+    /// Mark a batch `Complete` with its result.
+    fn complete_household_import_batch(
+        &self,
+        id: &str,
+        result: &ImportBatchResult,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Upsert raw rows (deterministic ids, so a resumed import rewrites the
+    /// same rows).
+    fn put_household_raw_rows(
+        &self,
+        rows: &[HouseholdRawRow],
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// A batch's raw rows in file order (`batch_id-line_no-index`).
+    fn list_household_raw_rows(
+        &self,
+        batch_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdRawRow>>> + Send;
+    fn get_household_import_keys<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> impl Future<Output = Result<Vec<Option<HouseholdImportKey>>>> + Send;
+    /// Insert transactions, each with its identity reservation
+    /// ([`HouseholdTxn::key_id`]), in one transaction (at most 50). `false`
+    /// (nothing written) when any identity is already taken.
+    fn insert_household_txns(
+        &self,
+        txns: &[HouseholdTxn],
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// An account's transactions, oldest first, optionally within
+    /// `from..=to` (`YYYY-MM-DD`) — `account_id-posted_key-index`.
+    fn list_household_txns_by_account(
+        &self,
+        account_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<HouseholdTxn>>> + Send;
+    /// Every account's transactions of an instance, oldest first —
+    /// `instance_id-posted_key-index`.
+    fn list_household_txns_by_instance(
+        &self,
+        instance_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<HouseholdTxn>>> + Send;
+    /// The account's nearest transaction strictly before or after `date`.
+    fn household_txn_neighbour(
+        &self,
+        account_id: &str,
+        date: &str,
+        which: Neighbour,
+    ) -> impl Future<Output = Result<Option<HouseholdTxn>>> + Send;
 
     // ── household_fx_rate ────────────────────────────────────────────────
     /// Upsert daily rates for `pair`, keyed `{instance_id}#{pair}#{date}`, so

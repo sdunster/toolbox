@@ -448,6 +448,138 @@ impl TryInto<db::Instance> for Item {
     }
 }
 
+impl TryInto<db::HouseholdImportBatch> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdImportBatch, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdImportBatch missing {f}");
+        let status = self.string_field("status")?.ok_or_else(|| need("status"))?;
+        let header: Vec<String> = match self.string_field("header")? {
+            Some(j) => serde_json::from_str(&j).map_err(|e| anyhow!("bad header JSON: {e}"))?,
+            None => Vec::new(),
+        };
+        let excluded: Vec<db::ImportExcludedRow> = match self.string_field("excluded")? {
+            Some(j) => serde_json::from_str(&j).map_err(|e| anyhow!("bad excluded JSON: {e}"))?,
+            None => Vec::new(),
+        };
+        let result = match self.i64_field("completed_at")? {
+            None => None,
+            Some(completed_at) => {
+                let rec = self
+                    .string_field("reconciliation")?
+                    .ok_or_else(|| need("reconciliation"))?;
+                Some(db::ImportBatchResult {
+                    inserted_count: self.i64_field("inserted_count")?.unwrap_or(0) as u32,
+                    existing_count: self.i64_field("existing_count")?.unwrap_or(0) as u32,
+                    reconciliation: db::ReconciliationStatus::parse(&rec)
+                        .ok_or_else(|| anyhow!("unrecognized reconciliation: {rec}"))?,
+                    reconciliation_detail: self.string_field("reconciliation_detail")?,
+                    completed_at: completed_at as u64,
+                })
+            }
+        };
+        Ok(db::HouseholdImportBatch {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            account_id: self
+                .string_field("account_id")?
+                .ok_or_else(|| need("account_id"))?,
+            filename: self
+                .string_field("filename")?
+                .ok_or_else(|| need("filename"))?,
+            file_sha256: self
+                .string_field("file_sha256")?
+                .ok_or_else(|| need("file_sha256"))?,
+            s3_key: self.string_field("s3_key")?.ok_or_else(|| need("s3_key"))?,
+            parser: self.string_field("parser")?.ok_or_else(|| need("parser"))?,
+            parser_version: self.i64_field("parser_version")?.unwrap_or(0) as u32,
+            header,
+            range_start: self
+                .string_field("range_start")?
+                .ok_or_else(|| need("range_start"))?,
+            range_end: self
+                .string_field("range_end")?
+                .ok_or_else(|| need("range_end"))?,
+            status: db::ImportBatchStatus::parse(&status)
+                .ok_or_else(|| anyhow!("unrecognized batch status: {status}"))?,
+            row_count: self.i64_field("row_count")?.unwrap_or(0) as u32,
+            excluded,
+            opening_balance_cents: self.i64_field("opening_balance_cents")?,
+            closing_balance_cents: self.i64_field("closing_balance_cents")?,
+            uploaded_by_user_id: self.string_field("uploaded_by_user_id")?,
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+            result,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdRawRow> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdRawRow, Self::Error> {
+        let cells = self
+            .string_field("cells")?
+            .ok_or_else(|| anyhow!("HouseholdRawRow missing cells"))?;
+        Ok(db::HouseholdRawRow {
+            batch_id: self
+                .string_field("batch_id")?
+                .ok_or_else(|| anyhow!("HouseholdRawRow missing batch_id"))?,
+            line_no: self
+                .i64_field("line_no")?
+                .ok_or_else(|| anyhow!("HouseholdRawRow missing line_no"))?
+                as u32,
+            cells: serde_json::from_str(&cells).map_err(|e| anyhow!("bad cells JSON: {e}"))?,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdTxn> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdTxn, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdTxn missing {f}");
+        let s = |f: &str| -> Result<String, HydrationError> {
+            Ok(self.string_field(f)?.ok_or_else(|| need(f))?)
+        };
+        let n = |f: &str| -> Result<i64, HydrationError> {
+            Ok(self.i64_field(f)?.ok_or_else(|| need(f))?)
+        };
+        Ok(db::HouseholdTxn {
+            id: self.id()?,
+            instance_id: s("instance_id")?,
+            account_id: s("account_id")?,
+            posted_date: s("posted_date")?,
+            posted_key: s("posted_key")?,
+            amount_cents: n("amount_cents")?,
+            currency: s("currency")?,
+            raw_description: self.string_field("raw_description")?.unwrap_or_default(),
+            description_norm: self.string_field("description_norm")?.unwrap_or_default(),
+            balance_after_cents: self.i64_field("balance_after_cents")?,
+            bank_txn_type: self.string_field("bank_txn_type")?,
+            bank_category: self.string_field("bank_category")?,
+            bank_merchant: self.string_field("bank_merchant")?,
+            fingerprint: s("fingerprint")?,
+            fingerprint_version: n("fingerprint_version")? as u32,
+            occurrence_idx: n("occurrence_idx")? as u32,
+            batch_id: s("batch_id")?,
+            line_no: n("line_no")? as u32,
+            created_at: n("created_at")? as u64,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdImportKey> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdImportKey, Self::Error> {
+        Ok(db::HouseholdImportKey {
+            id: self.id()?,
+            batch_id: self.string_field("batch_id")?,
+            txn_id: self.string_field("txn_id")?,
+        })
+    }
+}
+
 impl TryInto<db::HouseholdPerson> for Item {
     type Error = HydrationError;
     fn try_into(self) -> Result<db::HouseholdPerson, Self::Error> {
@@ -1408,12 +1540,94 @@ fn household_account_attributes(
     ]
 }
 
+/// A `household_import_batch` row as written when the import starts.
+fn import_batch_item(b: &db::HouseholdImportBatch) -> HashMap<String, AttributeValue> {
+    let str_ = |v: &str| AttributeValue::S(v.to_string());
+    let num = |v: i64| AttributeValue::N(v.to_string());
+    let mut item = HashMap::from([
+        ("id".to_string(), str_(&b.id)),
+        ("instance_id".to_string(), str_(&b.instance_id)),
+        ("account_id".to_string(), str_(&b.account_id)),
+        ("filename".to_string(), str_(&b.filename)),
+        ("file_sha256".to_string(), str_(&b.file_sha256)),
+        ("s3_key".to_string(), str_(&b.s3_key)),
+        ("parser".to_string(), str_(&b.parser)),
+        ("parser_version".to_string(), num(b.parser_version.into())),
+        (
+            "header".to_string(),
+            str_(&serde_json::to_string(&b.header).unwrap_or_default()),
+        ),
+        ("range_start".to_string(), str_(&b.range_start)),
+        ("range_end".to_string(), str_(&b.range_end)),
+        ("status".to_string(), str_(b.status.as_str())),
+        ("row_count".to_string(), num(b.row_count.into())),
+        ("created_at".to_string(), num(b.created_at as i64)),
+    ]);
+    if !b.excluded.is_empty() {
+        item.insert(
+            "excluded".to_string(),
+            str_(&serde_json::to_string(&b.excluded).unwrap_or_default()),
+        );
+    }
+    if let Some(v) = b.opening_balance_cents {
+        item.insert("opening_balance_cents".to_string(), num(v));
+    }
+    if let Some(v) = b.closing_balance_cents {
+        item.insert("closing_balance_cents".to_string(), num(v));
+    }
+    if let Some(u) = &b.uploaded_by_user_id {
+        item.insert("uploaded_by_user_id".to_string(), str_(u));
+    }
+    item
+}
+
+/// A `household_txn` row. Optional attributes are omitted when absent.
+fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
+    let str_ = |v: &str| AttributeValue::S(v.to_string());
+    let num = |v: i64| AttributeValue::N(v.to_string());
+    let mut item = HashMap::from([
+        ("id".to_string(), str_(&t.id)),
+        ("instance_id".to_string(), str_(&t.instance_id)),
+        ("account_id".to_string(), str_(&t.account_id)),
+        ("posted_date".to_string(), str_(&t.posted_date)),
+        ("posted_key".to_string(), str_(&t.posted_key)),
+        ("amount_cents".to_string(), num(t.amount_cents)),
+        ("currency".to_string(), str_(&t.currency)),
+        ("fingerprint".to_string(), str_(&t.fingerprint)),
+        (
+            "fingerprint_version".to_string(),
+            num(t.fingerprint_version.into()),
+        ),
+        ("occurrence_idx".to_string(), num(t.occurrence_idx.into())),
+        ("batch_id".to_string(), str_(&t.batch_id)),
+        ("line_no".to_string(), num(t.line_no.into())),
+        ("created_at".to_string(), num(t.created_at as i64)),
+    ]);
+    let optional = [
+        ("raw_description", Some(t.raw_description.as_str())),
+        ("description_norm", Some(t.description_norm.as_str())),
+        ("bank_txn_type", t.bank_txn_type.as_deref()),
+        ("bank_category", t.bank_category.as_deref()),
+        ("bank_merchant", t.bank_merchant.as_deref()),
+    ];
+    for (name, value) in optional {
+        if let Some(v) = value.filter(|v| !v.is_empty()) {
+            item.insert(name.to_string(), str_(v));
+        }
+    }
+    if let Some(b) = t.balance_after_cents {
+        item.insert("balance_after_cents".to_string(), num(b));
+    }
+    item
+}
+
 /// The attribute name an `(alias, placeholder, value)` entry stands for —
 /// what a `PutItem` (which takes no aliases) writes it as.
 fn unaliased(name: &str) -> &str {
     match name {
         "#n" => "name",
         "#k" => "kind",
+        "#st" => "status",
         other => other,
     }
 }
@@ -1676,6 +1890,33 @@ impl Handler {
         } else {
             Ok(())
         }
+    }
+
+    /// Transactions on one of `household_txn`'s listing GSIs (hash `key`,
+    /// sort `posted_key`), oldest first, optionally within `from..=to`.
+    async fn list_txns_by(
+        &self,
+        index: &'static str,
+        key: &'static str,
+        value: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        op: &'static str,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        let lo = from.unwrap_or("0000-00-00").to_string();
+        // `{to}~` sorts after every `{to}#seq`.
+        let hi = format!("{}~", to.unwrap_or("9999-12-31"));
+        query_all(op, || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_txn"))
+                .index_name(index)
+                .key_condition_expression(format!("{key} = :v AND posted_key BETWEEN :lo AND :hi"))
+                .expression_attribute_values(":v", AttributeValue::S(value.to_string()))
+                .expression_attribute_values(":lo", AttributeValue::S(lo.clone()))
+                .expression_attribute_values(":hi", AttributeValue::S(hi.clone()))
+        })
+        .await
     }
 
     /// A new instance-scoped row's item: `id`, `instance_id`, `created_at`,
@@ -3957,6 +4198,296 @@ impl db::Handler for Handler {
             household_account_attributes(fields),
         )
         .await
+    }
+
+    // ── household imports ─────────────────────────────────────────────────
+
+    async fn create_household_import_batch(
+        &self,
+        batch: &db::HouseholdImportBatch,
+    ) -> db::Result<db::BatchCreate> {
+        self.ensure_writable()?;
+        let key_id = format!("{}#file#{}", batch.account_id, batch.file_sha256);
+        let put_batch = Put::builder()
+            .table_name(self.table_name("household_import_batch"))
+            .set_item(Some(import_batch_item(batch)))
+            .condition_expression("attribute_not_exists(id)")
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        let put_key = Put::builder()
+            .table_name(self.table_name("household_import_key"))
+            .item("id", AttributeValue::S(key_id.clone()))
+            .item("batch_id", AttributeValue::S(batch.id.clone()))
+            .condition_expression("attribute_not_exists(id)")
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        let written = self
+            .transact_write(
+                "create_household_import_batch",
+                vec![
+                    TransactWriteItem::builder().put(put_batch).build(),
+                    TransactWriteItem::builder().put(put_key).build(),
+                ],
+            )
+            .await?;
+        if written {
+            return Ok(db::BatchCreate::Created);
+        }
+        let existing = self
+            .get_household_import_keys(&[key_id.as_str()])
+            .await?
+            .into_iter()
+            .next()
+            .flatten()
+            .and_then(|k| k.batch_id)
+            .ok_or_else(|| {
+                db::Error::Infrastructure(format!(
+                    "creating import batch {} failed, and no reservation exists for its file",
+                    batch.id
+                ))
+            })?;
+        Ok(db::BatchCreate::Exists(existing))
+    }
+
+    async fn get_household_import_batches<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdImportBatch>>> {
+        self.get_records_consistent("household_import_batch", ids)
+            .await
+    }
+
+    async fn list_household_import_batches_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdImportBatch>> {
+        query_all("list_household_import_batches_by_instance", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_import_batch"))
+                .index_name("instance_id-created_at-index")
+                .key_condition_expression("instance_id = :instance_id")
+                .expression_attribute_values(
+                    ":instance_id",
+                    AttributeValue::S(instance_id.to_string()),
+                )
+                .scan_index_forward(false)
+        })
+        .await
+    }
+
+    async fn complete_household_import_batch(
+        &self,
+        id: &str,
+        result: &db::ImportBatchResult,
+    ) -> db::Result<()> {
+        let num = |v: i64| Some(AttributeValue::N(v.to_string()));
+        self.replace_row_attributes(
+            "household_import_batch",
+            "complete_household_import_batch",
+            id,
+            "HouseholdImportBatch",
+            vec![
+                (
+                    "#st",
+                    ":status",
+                    Some(AttributeValue::S(
+                        db::ImportBatchStatus::Complete.as_str().to_string(),
+                    )),
+                ),
+                (
+                    "inserted_count",
+                    ":inserted",
+                    num(result.inserted_count.into()),
+                ),
+                (
+                    "existing_count",
+                    ":existing",
+                    num(result.existing_count.into()),
+                ),
+                (
+                    "reconciliation",
+                    ":rec",
+                    Some(AttributeValue::S(
+                        result.reconciliation.as_str().to_string(),
+                    )),
+                ),
+                (
+                    "reconciliation_detail",
+                    ":rec_detail",
+                    result
+                        .reconciliation_detail
+                        .as_ref()
+                        .map(|d| AttributeValue::S(d.clone())),
+                ),
+                (
+                    "completed_at",
+                    ":completed_at",
+                    num(result.completed_at as i64),
+                ),
+            ],
+        )
+        .await
+    }
+
+    async fn put_household_raw_rows(&self, rows: &[db::HouseholdRawRow]) -> db::Result<()> {
+        let items = rows
+            .iter()
+            .map(|r| {
+                HashMap::from([
+                    (
+                        "id".to_string(),
+                        AttributeValue::S(db::HouseholdRawRow::id_for(&r.batch_id, r.line_no)),
+                    ),
+                    (
+                        "batch_id".to_string(),
+                        AttributeValue::S(r.batch_id.clone()),
+                    ),
+                    (
+                        "line_no".to_string(),
+                        AttributeValue::N(r.line_no.to_string()),
+                    ),
+                    (
+                        "cells".to_string(),
+                        AttributeValue::S(serde_json::to_string(&r.cells).unwrap_or_default()),
+                    ),
+                ])
+            })
+            .collect();
+        self.batch_put_items("household_raw_row", "put_household_raw_rows", items)
+            .await
+    }
+
+    async fn list_household_raw_rows(
+        &self,
+        batch_id: &str,
+    ) -> db::Result<Vec<db::HouseholdRawRow>> {
+        query_all("list_household_raw_rows", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_raw_row"))
+                .index_name("batch_id-line_no-index")
+                .key_condition_expression("batch_id = :batch_id")
+                .expression_attribute_values(":batch_id", AttributeValue::S(batch_id.to_string()))
+        })
+        .await
+    }
+
+    async fn get_household_import_keys<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdImportKey>>> {
+        self.get_records_consistent("household_import_key", ids)
+            .await
+    }
+
+    async fn insert_household_txns(&self, txns: &[db::HouseholdTxn]) -> db::Result<bool> {
+        if txns.is_empty() {
+            return Ok(true);
+        }
+        if txns.len() > 50 {
+            return Err(db::Error::Infrastructure(format!(
+                "insert_household_txns: {} transactions in one call (at most 50)",
+                txns.len()
+            )));
+        }
+        let mut items = Vec::with_capacity(txns.len() * 2);
+        for t in txns {
+            let put_txn = Put::builder()
+                .table_name(self.table_name("household_txn"))
+                .set_item(Some(household_txn_item(t)))
+                .condition_expression("attribute_not_exists(id)")
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            let put_key = Put::builder()
+                .table_name(self.table_name("household_import_key"))
+                .item("id", AttributeValue::S(t.key_id()))
+                .item("txn_id", AttributeValue::S(t.id.clone()))
+                .condition_expression("attribute_not_exists(id)")
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            items.push(TransactWriteItem::builder().put(put_txn).build());
+            items.push(TransactWriteItem::builder().put(put_key).build());
+        }
+        self.transact_write("insert_household_txns", items).await
+    }
+
+    async fn list_household_txns_by_account(
+        &self,
+        account_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        self.list_txns_by(
+            "account_id-posted_key-index",
+            "account_id",
+            account_id,
+            from,
+            to,
+            "list_household_txns_by_account",
+        )
+        .await
+    }
+
+    async fn list_household_txns_by_instance(
+        &self,
+        instance_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        self.list_txns_by(
+            "instance_id-posted_key-index",
+            "instance_id",
+            instance_id,
+            from,
+            to,
+            "list_household_txns_by_instance",
+        )
+        .await
+    }
+
+    async fn household_txn_neighbour(
+        &self,
+        account_id: &str,
+        date: &str,
+        which: db::Neighbour,
+    ) -> db::Result<Option<db::HouseholdTxn>> {
+        // posted_key is `{date}#{seq}`: everything dated before `date` sorts
+        // below the bare date, everything after above `{date}~` ('~' > '#').
+        let (condition, bound, forward) = match which {
+            db::Neighbour::Before => (
+                "account_id = :a AND posted_key < :k",
+                date.to_string(),
+                false,
+            ),
+            db::Neighbour::After => (
+                "account_id = :a AND posted_key > :k",
+                format!("{date}~"),
+                true,
+            ),
+        };
+        let resp = self
+            .client
+            .query()
+            .table_name(self.table_name("household_txn"))
+            .index_name("account_id-posted_key-index")
+            .key_condition_expression(condition)
+            .expression_attribute_values(":a", AttributeValue::S(account_id.to_string()))
+            .expression_attribute_values(":k", AttributeValue::S(bound))
+            .scan_index_forward(forward)
+            .limit(1)
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        record_capacity(
+            "household_txn_neighbour",
+            resp.consumed_capacity(),
+            CapKind::Read,
+        );
+        Ok(hydrate_items::<db::HouseholdTxn>(resp.items)?
+            .into_iter()
+            .next())
     }
 
     // ── household_fx_rate ─────────────────────────────────────────────────

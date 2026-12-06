@@ -5,10 +5,15 @@ import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoad
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
+import { formatCents } from "../../lib/money";
 
 const householdPageQuery = graphql`
-  query HouseholdPageQuery($instanceId: ID!, $fxFrom: String!, $fxTo: String!)
-  @throwOnFieldError {
+  query HouseholdPageQuery(
+    $instanceId: ID!
+    $fxFrom: String!
+    $fxTo: String!
+    $txnFrom: String!
+  ) @throwOnFieldError {
     householdAccounts(instanceId: $instanceId, includeClosed: true) {
       id
       name
@@ -39,11 +44,43 @@ const householdPageQuery = graphql`
       rate
       source
     }
+    householdImportBatches(instanceId: $instanceId) {
+      id
+      accountId
+      filename
+      rangeStart
+      rangeEnd
+      complete
+      rowCount
+      insertedCount
+      existingCount
+      excluded {
+        lineNo
+        reason
+      }
+      reconciliation
+      reconciliationDetail
+      createdAt
+    }
+    householdTransactions(instanceId: $instanceId, from: $txnFrom, to: $fxTo) {
+      id
+      accountId
+      postedDate
+      amountCents
+      currency
+      description
+      balanceAfterCents
+      bankTxnType
+      bankCategory
+    }
   }
 `;
 
 /** How many days of exchange rates the page lists. */
 const FX_DAYS = 30;
+
+/** How many days of transactions the page lists. */
+const TXN_DAYS = 60;
 
 /** `YYYY-MM-DD` of `daysAgo` days before now (UTC, like the rates' own dates). */
 function isoDate(daysAgo: number): string {
@@ -83,11 +120,16 @@ function Content({ instanceId }: { instanceId: string }) {
   const [fxRange] = useState(() => ({
     fxFrom: isoDate(FX_DAYS),
     fxTo: isoDate(0),
+    txnFrom: isoDate(TXN_DAYS),
   }));
   const data = useRetryableLazyLoadQuery<HouseholdPageQuery>(
     householdPageQuery,
     { instanceId, ...fxRange },
     { fetchPolicy: "store-and-network" },
+  );
+
+  const accountName = new Map(
+    data.householdAccounts.map((a) => [a.id, a.name] as const),
   );
 
   return (
@@ -162,6 +204,105 @@ function Content({ instanceId }: { instanceId: string }) {
 
       <section className="flex flex-col gap-3">
         <h2 className="text-lg font-semibold text-ink-strong">
+          Statement imports
+        </h2>
+        {data.householdImportBatches.length === 0 ? (
+          <p className="text-sm text-ink-muted">No imports yet.</p>
+        ) : (
+          <Table
+            headings={[
+              "Imported",
+              "Account",
+              "File",
+              "Covers",
+              "Rows",
+              "Added",
+              "Already there",
+              "Left out",
+              "Reconciled",
+              "Id",
+            ]}
+          >
+            {data.householdImportBatches.map((b) => (
+              <tr key={b.id}>
+                <td className={td}>
+                  {new Date(b.createdAt * 1000).toLocaleString()}
+                </td>
+                <td className={td}>{accountName.get(b.accountId)}</td>
+                <td className={td}>{b.filename}</td>
+                <td className={td}>
+                  {b.rangeStart} – {b.rangeEnd}
+                </td>
+                <td className={td}>{b.rowCount}</td>
+                <td className={td}>{b.complete ? b.insertedCount : "—"}</td>
+                <td className={td}>{b.existingCount}</td>
+                <td
+                  className={td}
+                  title={b.excluded
+                    .map((e) => `line ${e.lineNo}: ${e.reason}`)
+                    .join("\n")}
+                >
+                  {b.excluded.length || ""}
+                </td>
+                <td className={td} title={b.reconciliationDetail ?? undefined}>
+                  {b.complete ? b.reconciliation : "Unfinished"}
+                </td>
+                <td className={`${td} font-mono text-xs text-ink-muted`}>
+                  {b.id}
+                </td>
+              </tr>
+            ))}
+          </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">Transactions</h2>
+        {data.householdTransactions.length === 0 ? (
+          <p className="text-sm text-ink-muted">
+            No transactions in the last {TXN_DAYS} days.
+          </p>
+        ) : (
+          <>
+            <p className="text-sm text-ink-muted">
+              Every account, the last {TXN_DAYS} days, newest first.
+            </p>
+            <Table
+              headings={[
+                "Date",
+                "Account",
+                "Description",
+                "Type",
+                "Bank category",
+                "Amount",
+                "Balance",
+              ]}
+            >
+              {[...data.householdTransactions].reverse().map((t) => (
+                <tr key={t.id}>
+                  <td className={`${td} whitespace-nowrap`}>{t.postedDate}</td>
+                  <td className={td}>{accountName.get(t.accountId)}</td>
+                  <td className={td}>{t.description}</td>
+                  <td className={td}>{t.bankTxnType}</td>
+                  <td className={td}>{t.bankCategory}</td>
+                  <td className={`${td} text-right font-mono`}>
+                    {formatCents(t.amountCents)}
+                    {t.currency === "AUD" ? "" : ` ${t.currency}`}
+                  </td>
+                  <td className={`${td} text-right font-mono`}>
+                    {t.balanceAfterCents == null
+                      ? ""
+                      : formatCents(t.balanceAfterCents)}
+                  </td>
+                </tr>
+              ))}
+            </Table>
+          </>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">
           FX rates (AUD/USD)
         </h2>
         {data.householdFxRates.length === 0 ? (
@@ -191,8 +332,9 @@ function Content({ instanceId }: { instanceId: string }) {
 
 /**
  * `/app/household` — the selected household instance's accounts (closed
- * ones dimmed), people (archived ones included) and the last month of
- * AUD/USD rates, read-only: the household
+ * ones dimmed), people (archived ones included), statement imports, the
+ * last two months of transactions and the last month of AUD/USD rates,
+ * read-only: the household
  * feature is driven through MCP, and this page exists to see what's in the
  * database.
  */

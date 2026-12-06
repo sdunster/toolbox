@@ -305,6 +305,54 @@ const TABLES: &[Table] = &[
         ttl: None,
     },
     Table {
+        name: "household_import_batch",
+        hash: "id",
+        attrs: &[Attr("id", S), Attr("instance_id", S), Attr("created_at", N)],
+        gsis: &[all(
+            "instance_id-created_at-index",
+            "instance_id",
+            Some("created_at"),
+        )],
+        ttl: None,
+    },
+    Table {
+        name: "household_raw_row",
+        hash: "id",
+        attrs: &[Attr("id", S), Attr("batch_id", S), Attr("line_no", N)],
+        gsis: &[all("batch_id-line_no-index", "batch_id", Some("line_no"))],
+        ttl: None,
+    },
+    Table {
+        name: "household_txn",
+        hash: "id",
+        attrs: &[
+            Attr("id", S),
+            Attr("account_id", S),
+            Attr("instance_id", S),
+            Attr("posted_key", S),
+        ],
+        gsis: &[
+            all(
+                "account_id-posted_key-index",
+                "account_id",
+                Some("posted_key"),
+            ),
+            all(
+                "instance_id-posted_key-index",
+                "instance_id",
+                Some("posted_key"),
+            ),
+        ],
+        ttl: None,
+    },
+    Table {
+        name: "household_import_key",
+        hash: "id",
+        attrs: &[Attr("id", S)],
+        gsis: &[],
+        ttl: None,
+    },
+    Table {
         name: "email_suppression",
         hash: "id",
         attrs: &[Attr("id", S)],

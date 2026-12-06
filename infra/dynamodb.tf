@@ -1163,3 +1163,168 @@ resource "aws_dynamodb_table" "household_fx_rate" {
     projection_type = "ALL"
   }
 }
+
+# ── household_import_batch ────────────────────────────────────────────────────
+# One bank export imported into one household account: its range, balances,
+# what it left out and how it reconciled — see CLAUDE.md's "Household" entry.
+resource "aws_dynamodb_table" "household_import_batch" {
+  name                        = "${var.db_prefix}_household_import_batch"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+  attribute {
+    name = "created_at"
+    type = "N"
+  }
+
+  # An instance's imports, newest first.
+  global_secondary_index {
+    name = "instance_id-created_at-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "created_at"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}
+
+# ── household_raw_row ─────────────────────────────────────────────────────────
+# Every data row of an imported file, verbatim (`{batch_id}#{line_no}`).
+# Never edited: the evidence behind each transaction.
+resource "aws_dynamodb_table" "household_raw_row" {
+  name                        = "${var.db_prefix}_household_raw_row"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "batch_id"
+    type = "S"
+  }
+  attribute {
+    name = "line_no"
+    type = "N"
+  }
+
+  # A batch's rows in file order.
+  global_secondary_index {
+    name = "batch_id-line_no-index"
+    key_schema {
+      attribute_name = "batch_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "line_no"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}
+
+# ── household_txn ─────────────────────────────────────────────────────────────
+# Canonical, deduplicated household transactions — facts from the bank's
+# export. `posted_key` is `{posted_date}#{seq}`.
+resource "aws_dynamodb_table" "household_txn" {
+  name                        = "${var.db_prefix}_household_txn"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "account_id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+  attribute {
+    name = "posted_key"
+    type = "S"
+  }
+
+  # One account's transactions by date (listings, reconciliation neighbours).
+  global_secondary_index {
+    name = "account_id-posted_key-index"
+    key_schema {
+      attribute_name = "account_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "posted_key"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+
+  # Every account's transactions by date.
+  global_secondary_index {
+    name = "instance_id-posted_key-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "posted_key"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}
+
+# ── household_import_key ──────────────────────────────────────────────────────
+# Uniqueness reservations for imports, written in the same transaction as
+# what they reserve: `{account_id}#file#{sha256}` → batch, and
+# `{account_id}#fp#{fingerprint}#{occurrence}` → transaction.
+resource "aws_dynamodb_table" "household_import_key" {
+  name                        = "${var.db_prefix}_household_import_key"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+}

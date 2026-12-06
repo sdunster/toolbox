@@ -1,0 +1,303 @@
+//! Integration tests for household statement imports against **DynamoDB
+//! Local**, through the real schema and `mcp::handle_post` with real `mtoa_`
+//! tokens. Every file is synthetic, built in NAB's exact export shape.
+//!
+//!   - an import, its repeat (`alreadyImported`), and an overlapping file
+//!     (only the new days are added, identical same-day rows kept apart) —
+//!     but one that disagrees about a shared day is refused;
+//!   - reconciliation against the transactions either side: OK for a file
+//!     that carries on from the last, MISMATCH for one after a gap;
+//!   - not-yet-processed rows left out, and the range stopping short of them;
+//!   - refusals that write nothing: another account's number, a broken
+//!     running balance, a non-NAB account, an outsider.
+//!
+//! # Running this test
+//!
+//! ```sh
+//! make local-up && make local-tables
+//! cd api && set -a && . ../local/local.env && set +a
+//! cargo test --test mcp_household_import_dynamodb_local
+//! ```
+//!
+//! Every test **skips itself** when no reachable local DynamoDB is configured.
+
+mod common;
+
+use common::mcp::*;
+use serde_json::{Value, json};
+use toolbox::db;
+
+const NUMBER: &str = "123456789";
+
+struct World {
+    f: Fixture,
+    instance: String,
+    account: String,
+    member_token: String,
+    outsider_token: String,
+}
+
+async fn world() -> Option<World> {
+    let prefix = local_db_prefix().await?;
+    let f = fixture(&prefix).await;
+    let (instance, _) = make_instance(&f, "mcp-hh-import", db::InstanceKind::Household).await;
+    let member = make_user(&f, "mcp-hh-import-member", false).await;
+    let outsider = make_user(&f, "mcp-hh-import-outsider", false).await;
+    add_member(&f, &member, &instance, false).await;
+    let member_token = access_token_for(&f, &member).await;
+    let account = call_tool(
+        &f,
+        &member_token,
+        "create_household_account",
+        json!({"instanceId": instance, "name": "Everyday", "institution": "nab",
+               "accountType": "TRANSACTION", "accountNumber": NUMBER}),
+    )
+    .await
+    .unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    Some(World {
+        outsider_token: access_token_for(&f, &outsider).await,
+        f,
+        instance,
+        account,
+        member_token,
+    })
+}
+
+async fn call(w: &World, name: &str, args: Value) -> Result<Value, String> {
+    call_tool(&w.f, &w.member_token, name, args).await
+}
+
+/// One row, oldest-first input: (`DD Mon YY`, cents, details, processed).
+type Row<'a> = (&'a str, i64, &'a str, bool);
+
+/// A NAB export of `rows` (given oldest first), newest first, with the
+/// running balance chained from `opening`.
+fn nab_csv(number: &str, opening: i64, rows: &[Row]) -> String {
+    let mut bal = opening;
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|(date, cents, details, processed)| {
+            bal += cents;
+            format!(
+                "{date},{},{number},,TRANSFER,{details},{},,,{}",
+                money(*cents),
+                money(bal),
+                if *processed { date } else { "" }
+            )
+        })
+        .collect();
+    lines.reverse();
+    format!(
+        "Date,Amount,Account Number,,Transaction Type,Transaction Details,Balance,Category,\
+         Merchant Name,Processed On\n{}\n",
+        lines.join("\n")
+    )
+}
+
+fn money(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    format!("{sign}{}.{:02}", cents.abs() / 100, cents.abs() % 100)
+}
+
+async fn import(w: &World, filename: &str, content: &str) -> Result<Value, String> {
+    call(
+        w,
+        "import_household_statement",
+        json!({"accountId": w.account, "filename": filename, "content": content}),
+    )
+    .await
+    .map(|v| v["result"].clone())
+}
+
+async fn transactions(w: &World) -> Vec<Value> {
+    call(
+        w,
+        "list_household_transactions",
+        json!({"instanceId": w.instance, "from": "2026-01-01", "to": "2026-12-31"}),
+    )
+    .await
+    .unwrap()["transactions"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+const JAN: [Row; 3] = [
+    ("05 Jan 26", 10_000, "PAY", true),
+    ("09 Jan 26", -450, "COFFEE", true),
+    ("09 Jan 26", -450, "COFFEE", true),
+];
+const FEB: [Row; 2] = [
+    ("02 Feb 26", -2_000, "GROCERIES", true),
+    ("20 Feb 26", 300, "REFUND", true),
+];
+
+#[tokio::test]
+async fn import_repeat_and_overlap() {
+    let Some(w) = world().await else { return };
+    let jan = nab_csv(NUMBER, 0, &JAN);
+    let first = import(&w, "jan.csv", &jan).await.unwrap();
+    let batch = &first["batch"];
+    assert_eq!(first["alreadyImported"], false);
+    assert_eq!(
+        batch["insertedCount"], 3,
+        "identical same-day rows both kept"
+    );
+    assert_eq!(batch["existingCount"], 0);
+    assert_eq!(batch["rangeStart"], "2026-01-05");
+    assert_eq!(batch["rangeEnd"], "2026-01-09");
+    assert_eq!(batch["openingBalanceCents"], 0);
+    assert_eq!(batch["closingBalanceCents"], 9_100);
+    assert_eq!(batch["reconciliation"], "UNCHECKED");
+    assert_eq!(batch["complete"], true);
+
+    let again = import(&w, "jan-again.csv", &jan).await.unwrap();
+    assert_eq!(again["alreadyImported"], true);
+    assert_eq!(again["batch"]["id"], batch["id"]);
+
+    // Jan + Feb in one file: only Feb is new.
+    let both: Vec<Row> = JAN.iter().chain(FEB.iter()).copied().collect();
+    let overlap = import(&w, "jan-feb.csv", &nab_csv(NUMBER, 0, &both))
+        .await
+        .unwrap();
+    assert_eq!(overlap["batch"]["insertedCount"], 2);
+    assert_eq!(overlap["batch"]["existingCount"], 3);
+
+    // A file that disagrees with an earlier import about a shared day (NAB
+    // rewording a description) is refused, not doubled.
+    let reworded = nab_csv(NUMBER, 0, &both).replace("GROCERIES", "GROCERIES PTY");
+    let err = import(&w, "reworded.csv", &reworded).await.unwrap_err();
+    assert!(err.contains("on 2026-02-02"), "{err}");
+
+    let txns = transactions(&w).await;
+    let amounts: Vec<i64> = txns
+        .iter()
+        .map(|t| t["amountCents"].as_i64().unwrap())
+        .collect();
+    assert_eq!(amounts, [10_000, -450, -450, -2_000, 300]);
+    assert_eq!(txns[4]["balanceAfterCents"], 7_400);
+    assert_eq!(txns[0]["description"], "PAY");
+
+    // A file carrying on from the last balance reconciles; one after a gap
+    // (its opening balance skips money) doesn't, but is still imported.
+    let mar = nab_csv(NUMBER, 7_400, &[("03 Mar 26", -100, "BUS", true)]);
+    let ok = import(&w, "mar.csv", &mar).await.unwrap();
+    assert_eq!(ok["batch"]["reconciliation"], "OK");
+    let may = nab_csv(NUMBER, 5_000, &[("04 May 26", -100, "BUS", true)]);
+    let gap = import(&w, "may.csv", &may).await.unwrap();
+    assert_eq!(gap["batch"]["reconciliation"], "MISMATCH");
+    assert!(
+        gap["batch"]["reconciliationDetail"]
+            .as_str()
+            .unwrap()
+            .contains("opens at 50.00"),
+        "{}",
+        gap["batch"]
+    );
+
+    let imports = call(
+        &w,
+        "list_household_imports",
+        json!({"instanceId": w.instance, "accountId": w.account}),
+    )
+    .await
+    .unwrap();
+    let names: Vec<&str> = imports["imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 4);
+    assert!(names.contains(&"jan.csv") && names.contains(&"may.csv"));
+}
+
+#[tokio::test]
+async fn unprocessed_rows_are_left_out() {
+    let Some(w) = world().await else { return };
+    let rows = [
+        ("05 Jan 26", 10_000, "PAY", true),
+        ("07 Jan 26", -100, "BUS", true),
+        ("07 Jan 26", -200, "PENDING", false),
+        ("08 Jan 26", -300, "LATER", true),
+    ];
+    let out = import(&w, "pending.csv", &nab_csv(NUMBER, 0, &rows))
+        .await
+        .unwrap();
+    let b = &out["batch"];
+    assert_eq!(b["insertedCount"], 1, "{b}");
+    assert_eq!(b["rangeEnd"], "2026-01-06");
+    assert_eq!(b["excluded"].as_array().unwrap().len(), 3);
+    assert_eq!(b["rowCount"], 4);
+}
+
+#[tokio::test]
+async fn refusals_write_nothing() {
+    let Some(w) = world().await else { return };
+    let other = nab_csv("987654321", 0, &JAN);
+    let err = import(&w, "other.csv", &other).await.unwrap_err();
+    assert!(err.contains("is for account 987654321"), "{err}");
+
+    let broken = nab_csv(NUMBER, 0, &JAN).replace("91.00", "92.00");
+    let err = import(&w, "broken.csv", &broken).await.unwrap_err();
+    assert!(err.contains("running balance"), "{err}");
+
+    let err = import(&w, "notes.csv", "hello\n").await.unwrap_err();
+    assert!(err.contains("unrecognised"), "{err}");
+
+    let chase = call(
+        &w,
+        "create_household_account",
+        json!({"instanceId": w.instance, "name": "US", "institution": "chase",
+               "accountType": "TRANSACTION", "currency": "USD"}),
+    )
+    .await
+    .unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let err = call(
+        &w,
+        "import_household_statement",
+        json!({"accountId": chase, "filename": "x.csv", "content": nab_csv(NUMBER, 0, &JAN)}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("is a chase account"), "{err}");
+
+    // An outsider's attempt reads exactly like a missing account.
+    let args = |id: &str| json!({"accountId": id, "filename": "x.csv", "content": "x"});
+    let hidden = call_tool(
+        &w.f,
+        &w.outsider_token,
+        "import_household_statement",
+        args(&w.account),
+    )
+    .await
+    .unwrap_err();
+    let missing = call_tool(
+        &w.f,
+        &w.outsider_token,
+        "import_household_statement",
+        args("no-such-account"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        hidden.replace(&w.account, "ID"),
+        missing.replace("no-such-account", "ID")
+    );
+
+    assert!(transactions(&w).await.is_empty());
+    let imports = call(
+        &w,
+        "list_household_imports",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(imports["imports"], json!([]));
+}

@@ -35,8 +35,8 @@ use super::finance::{
     CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
 };
 use super::household::{
-    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdPerson,
-    HouseholdPersonInput,
+    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdImportResult,
+    HouseholdPerson, HouseholdPersonInput,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4631,6 +4631,25 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         csv: String,
     ) -> Result<FxImportResult> {
         hh::import_fx_rates(&*self.app, instance_id.as_str(), &csv).await
+    }
+
+    /// Import one bank export (`content` is the file's text; only NAB CSV so
+    /// far) into a household account. Checks everything first — the file's
+    /// account number against the account's, and its running balance — and
+    /// refuses a file that fails, writing nothing. Safe to repeat: the same
+    /// file again reports `alreadyImported` (or finishes an interrupted
+    /// import), and transactions already there from an overlapping file are
+    /// skipped. Any member; `NOT_FOUND` for an account that's missing or not
+    /// yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn import_household_statement(
+        &self,
+        ctx: &Context<'_>,
+        account_id: ID,
+        filename: String,
+        content: String,
+    ) -> Result<HouseholdImportResult> {
+        hh::import_statement(ctx, &*self.app, account_id.as_str(), &filename, &content).await
     }
 
     // ── Clients ───────────────────────────────────────────────────────────────

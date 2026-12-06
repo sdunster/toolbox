@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
-use crate::app::{App, HasDb};
+use crate::app::{App, HasDb, HasStorage};
 use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::Handler as _;
@@ -598,4 +598,258 @@ pub async fn fx_rates_in_range<A: App + HasDb>(
         .into_iter()
         .map(HouseholdFxRate::from)
         .collect())
+}
+
+// ── Statement imports and transactions ──────────────────────────────────────
+
+/// Whether an import's balances agree with the account's other transactions.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ReconciliationStatusType {
+    /// The balances line up with the transactions either side.
+    Ok,
+    /// They don't: a gap or a duplicate — see `reconciliationDetail`.
+    Mismatch,
+    /// Nothing to compare with (no balances, or no neighbours yet).
+    Unchecked,
+}
+
+impl From<db::ReconciliationStatus> for ReconciliationStatusType {
+    fn from(s: db::ReconciliationStatus) -> Self {
+        match s {
+            db::ReconciliationStatus::Ok => Self::Ok,
+            db::ReconciliationStatus::Mismatch => Self::Mismatch,
+            db::ReconciliationStatus::Unchecked => Self::Unchecked,
+        }
+    }
+}
+
+/// A row of an export the parser left out.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdExcludedRow {
+    /// The line in the file (the header is line 1).
+    pub line_no: i32,
+    pub reason: String,
+}
+
+/// One bank export imported into one account (`household_import_batch`).
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdImportBatch {
+    pub id: ID,
+    pub account_id: ID,
+    pub filename: String,
+    pub file_sha256: String,
+    /// e.g. `nab_csv`.
+    pub parser: String,
+    pub parser_version: i32,
+    /// `YYYY-MM-DD`: the days this file is authoritative for.
+    pub range_start: String,
+    pub range_end: String,
+    /// `true` once every transaction is in; an unfinished import resumes
+    /// when the same file is imported again.
+    pub complete: bool,
+    /// Data rows in the file, excluded ones included.
+    pub row_count: i32,
+    pub excluded: Vec<HouseholdExcludedRow>,
+    pub opening_balance_cents: Option<i64>,
+    pub closing_balance_cents: Option<i64>,
+    /// Transactions this import added.
+    pub inserted_count: Option<i32>,
+    /// Transactions already there (overlap with an earlier file).
+    pub existing_count: Option<i32>,
+    pub reconciliation: Option<ReconciliationStatusType>,
+    pub reconciliation_detail: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+impl From<db::HouseholdImportBatch> for HouseholdImportBatch {
+    fn from(b: db::HouseholdImportBatch) -> Self {
+        let r = b.result.as_ref();
+        Self {
+            id: ID(b.id.clone()),
+            account_id: ID(b.account_id.clone()),
+            filename: b.filename.clone(),
+            file_sha256: b.file_sha256.clone(),
+            parser: b.parser.clone(),
+            parser_version: b.parser_version as i32,
+            range_start: b.range_start.clone(),
+            range_end: b.range_end.clone(),
+            complete: b.status == db::ImportBatchStatus::Complete,
+            row_count: b.row_count as i32,
+            excluded: b
+                .excluded
+                .iter()
+                .map(|e| HouseholdExcludedRow {
+                    line_no: e.line_no as i32,
+                    reason: e.reason.clone(),
+                })
+                .collect(),
+            opening_balance_cents: b.opening_balance_cents,
+            closing_balance_cents: b.closing_balance_cents,
+            inserted_count: r.map(|r| r.inserted_count as i32),
+            existing_count: r.map(|r| r.existing_count as i32),
+            reconciliation: r.map(|r| r.reconciliation.into()),
+            reconciliation_detail: r.and_then(|r| r.reconciliation_detail.clone()),
+            created_at: b.created_at as i64,
+            completed_at: r.map(|r| r.completed_at as i64),
+        }
+    }
+}
+
+/// `importHouseholdStatement`'s result.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdImportResult {
+    pub batch: HouseholdImportBatch,
+    /// The same file had already been imported into this account: nothing
+    /// was written, and `batch` is that earlier import.
+    pub already_imported: bool,
+}
+
+/// One transaction (`household_txn`) — what the bank's export says, never
+/// edited.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdTransaction {
+    pub id: ID,
+    pub account_id: ID,
+    /// `YYYY-MM-DD`.
+    pub posted_date: String,
+    /// Signed from the account's perspective (a purchase is negative), in
+    /// `currency`.
+    pub amount_cents: i64,
+    pub currency: String,
+    /// As the bank wrote it.
+    pub description: String,
+    pub balance_after_cents: Option<i64>,
+    /// The bank's own type (`EFTPOS DEBIT`), category and merchant name.
+    pub bank_txn_type: Option<String>,
+    pub bank_category: Option<String>,
+    pub bank_merchant: Option<String>,
+    /// The import that added it, and its line in that file.
+    pub batch_id: ID,
+    pub line_no: i32,
+}
+
+impl From<db::HouseholdTxn> for HouseholdTransaction {
+    fn from(t: db::HouseholdTxn) -> Self {
+        Self {
+            id: ID(t.id),
+            account_id: ID(t.account_id),
+            posted_date: t.posted_date,
+            amount_cents: t.amount_cents,
+            currency: t.currency,
+            description: t.raw_description,
+            balance_after_cents: t.balance_after_cents,
+            bank_txn_type: t.bank_txn_type,
+            bank_category: t.bank_category,
+            bank_merchant: t.bank_merchant,
+            batch_id: ID(t.batch_id),
+            line_no: t.line_no as i32,
+        }
+    }
+}
+
+/// The longest span `householdTransactions` returns, in days.
+const MAX_TXN_RANGE_DAYS: i64 = 731;
+
+/// `importHouseholdStatement`: an account the caller can see, in a live
+/// household instance, then `household::import::import_file`.
+pub async fn import_statement<A: App + HasDb + HasStorage>(
+    ctx: &Context<'_>,
+    app: &A,
+    account_id: &str,
+    filename: &str,
+    content: &str,
+) -> Result<HouseholdImportResult> {
+    let account = load_account(ctx, app, account_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("HouseholdAccount", account_id))?;
+    household_instance(app, &account.instance_id).await?;
+    let user_id = match ctx.data_opt::<AuthInfo>() {
+        Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
+        _ => None,
+    };
+    let outcome = household::import::import_file(
+        app.db(),
+        app.storage(),
+        &account,
+        filename,
+        content.as_bytes(),
+        user_id,
+    )
+    .await?;
+    Ok(HouseholdImportResult {
+        batch: outcome.batch.into(),
+        already_imported: outcome.already_imported,
+    })
+}
+
+/// An account of `instance_id`, refused (`NOT_FOUND`) if it's another's.
+async fn instance_account<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: &str,
+) -> Result<db::HouseholdAccount> {
+    app.db()
+        .get_household_accounts(&[account_id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|a| a.instance_id == instance_id)
+        .ok_or_else(|| ApiError::not_found("HouseholdAccount", account_id).into())
+}
+
+/// `householdImportBatches`: newest first, optionally one account's.
+pub async fn list_import_batches<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: Option<&str>,
+) -> Result<Vec<HouseholdImportBatch>> {
+    let instance = household_instance(app, instance_id).await?;
+    if let Some(a) = account_id {
+        instance_account(app, &instance.id, a).await?;
+    }
+    Ok(app
+        .db()
+        .list_household_import_batches_by_instance(&instance.id)
+        .await?
+        .into_iter()
+        .filter(|b| account_id.is_none_or(|a| b.account_id == a))
+        .map(HouseholdImportBatch::from)
+        .collect())
+}
+
+/// `householdTransactions`: dated `from..=to` (at most two years), oldest
+/// first, every account's or one's.
+pub async fn list_transactions<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Result<Vec<HouseholdTransaction>> {
+    let instance = household_instance(app, instance_id).await?;
+    let from = finance::validate_item_date(from).map_err(|e| anyhow!(e))?;
+    let to = finance::validate_item_date(to).map_err(|e| anyhow!(e))?;
+    let days = finance::report::days_between(&from, &to);
+    if days < 0 {
+        return Err(anyhow!("from must be on or before to"));
+    }
+    if days > MAX_TXN_RANGE_DAYS {
+        return Err(anyhow!("A range can cover at most two years"));
+    }
+    let txns = match account_id {
+        Some(a) => {
+            let account = instance_account(app, &instance.id, a).await?;
+            app.db()
+                .list_household_txns_by_account(&account.id, Some(&from), Some(&to))
+                .await?
+        }
+        None => {
+            app.db()
+                .list_household_txns_by_instance(&instance.id, Some(&from), Some(&to))
+                .await?
+        }
+    };
+    Ok(txns.into_iter().map(HouseholdTransaction::from).collect())
 }
