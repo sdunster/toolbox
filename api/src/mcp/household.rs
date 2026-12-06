@@ -2,7 +2,8 @@
 //! CLAUDE.md's "Household" entry): the people in the family and their
 //! accounts, the AUD/USD exchange rates used to report USD accounts in AUD,
 //! statement imports with their conflicts and coverage, balance checks, and
-//! enrichment (categories, merchants, the review queue, propose and confirm).
+//! enrichment (categories, merchants, the review queue, propose and confirm)
+//! and rules.
 //!
 //! Every tool runs one fixed GraphQL document as the caller (see
 //! [`super::tool`]), so authorization is the site's: only a real member of a
@@ -191,9 +192,86 @@ fn balance_check_schema() -> Value {
 const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
     balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo \
     kind category merchantId tags beneficiaryPersonId essential business event \
-    provenance { field source confidence confirmed }";
+    provenance { field source confidence confirmed ruleId }";
 
 const MERCHANT_FIELDS: &str = "id name createdAt updatedAt";
+
+const RULE_FIELDS: &str = "id name priority disabled createdAt updatedAt \
+    match { descriptionContains bankTxnType bankCategory accountId amountMinCents \
+    amountMaxCents } \
+    set { kind category merchantId tags beneficiaryPersonId essential business event }";
+
+/// A rule's `match`, as input and (with nulls) as output.
+fn rule_match_schema() -> Value {
+    json!({ "type": "object", "description": "Every condition given must hold. At least one \
+        of descriptionContains, bankTxnType or bankCategory is required - an account or an \
+        amount alone is too broad.", "properties": {
+        "descriptionContains": { "type": ["string", "null"], "description": "Text the bank's \
+            description contains, ignoring case and spacing; at least 3 characters. Pick the \
+            stable part (\"WOOLWORTHS\", not the store number or date)." },
+        "bankTxnType": { "type": ["string", "null"], "description": "The bank's own \
+            transaction type (a transaction's bankTxnType), exactly, ignoring case." },
+        "bankCategory": { "type": ["string", "null"], "description": "The bank's own category \
+            (a transaction's bankCategory), exactly, ignoring case." },
+        "accountId": { "type": ["string", "null"], "description": "Only this account." },
+        "amountMinCents": { "type": ["integer", "null"], "description": "Inclusive lower \
+            bound on the signed amount (a purchase is negative)." },
+        "amountMaxCents": { "type": ["integer", "null"] },
+    } })
+}
+
+fn rule_schema() -> Value {
+    let mut set = enrichment_props();
+    set.remove("txnId");
+    json!({ "type": "object", "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "priority": { "type": "integer" },
+        "disabled": { "type": "boolean" },
+        "match": rule_match_schema(),
+        "set": { "type": "object", "properties": set },
+        "createdAt": { "type": "integer" },
+        "updatedAt": { "type": "integer" },
+    } })
+}
+
+/// The arguments `create_household_rule` and `update_household_rule` share.
+fn rule_input_props() -> serde_json::Map<String, Value> {
+    let mut set = enrichment_props();
+    set.remove("txnId");
+    let props = json!({
+        "name": { "type": "string", "description": "What the rule is, for people: \
+            \"Woolworths is groceries\"." },
+        "priority": { "type": "integer", "default": 100, "minimum": 0, "maximum": 10000,
+            "description": "Lower runs first; for each field the first matching rule wins, \
+                so give a specific rule a lower number than the general one it overrides." },
+        "disabled": { "type": "boolean", "default": false,
+            "description": "Keep the rule but never apply it." },
+        "match": rule_match_schema(),
+        "set": { "type": "object", "description": "The enrichment values matching \
+            transactions get; at least one.", "properties": set },
+    });
+    match props {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+/// The GraphQL `HouseholdRuleInput` from a rule tool's arguments.
+fn rule_input(arguments: &Value) -> Option<Value> {
+    let (name, matcher, set) = (
+        string_arg(arguments, "name")?,
+        arguments.get("match").filter(|v| v.is_object())?,
+        arguments.get("set").filter(|v| v.is_object())?,
+    );
+    let mut input = json!({ "name": name, "match": matcher, "set": set });
+    for key in ["priority", "disabled"] {
+        if let Some(v) = arguments.get(key).filter(|v| !v.is_null()) {
+            input[key] = v.clone();
+        }
+    }
+    Some(input)
+}
 
 const TXN_KINDS: [&str; 9] = [
     "SPEND",
@@ -336,6 +414,8 @@ fn txn_schema() -> Value {
                     "source": { "type": "string", "enum": ["RULE", "LLM", "HUMAN"] },
                     "confidence": { "type": "integer" },
                     "confirmed": { "type": "boolean" },
+                    "ruleId": { "type": ["string", "null"], "description": "The rule \
+                        that set it, when source is RULE." },
                 } } },
         },
     })
@@ -353,6 +433,10 @@ pub fn catalogue() -> Vec<Value> {
         "confidence".into(),
         json!({ "type": "integer", "minimum": 0, "maximum": 100 }),
     );
+    let mut create_rule_props = rule_input_props();
+    create_rule_props.insert("instanceId".into(), json!({ "type": "string" }));
+    let mut update_rule_props = rule_input_props();
+    update_rule_props.insert("id".into(), json!({ "type": "string" }));
     let mut confirmation_props = enrichment_props();
     confirmation_props.insert(
         "clear".into(),
@@ -745,7 +829,8 @@ pub fn catalogue() -> Vec<Value> {
                 Give only the fields you can judge, and an honest `confidence` (0-100) per \
                 transaction: below 80 it stays in the review queue for the user. Proposals are \
                 recorded as coming from an AI and are unconfirmed. A field the user set or \
-                confirmed is NEVER overwritten - it comes back in `skipped`. The bank's own \
+                confirmed, or that a rule set, is NEVER overwritten - it comes back in \
+                `skipped`. The bank's own \
                 data (amount, date, description) never changes. The whole batch is checked \
                 before anything is written. Any member. Sends no email.",
             "inputSchema": {
@@ -811,6 +896,97 @@ pub fn catalogue() -> Vec<Value> {
                     "after": { "type": "object" },
                 } } })),
             "annotations": { "title": "Get a transaction's enrichment history", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_rules",
+            "title": "List rules",
+            "description": "The rules of a HOUSEHOLD instance, in the order they run: each \
+                says that transactions matching `match` get the enrichment values in `set`. \
+                Rules are applied by code to new imports, and to existing transactions by \
+                apply_household_rules. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "instanceId": { "type": "string" } },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("rules", json!({ "type": "array", "items": rule_schema() })),
+            "annotations": { "title": "List rules", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "preview_household_rule",
+            "title": "Preview a rule's matches",
+            "description": "What a rule's `match` would catch among the transactions already \
+                imported: `total`, and the newest `limit` of them. Call it before \
+                create_household_rule and show the user what the rule would catch - a match \
+                that is too loose mislabels transactions. Changes nothing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "match": rule_match_schema(),
+                    "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 50 },
+                },
+                "required": ["instanceId", "match"],
+            },
+            "outputSchema": wrap("matches", json!({ "type": "object", "properties": {
+                "total": { "type": "integer" },
+                "transactions": { "type": "array", "items": txn_schema() },
+            } })),
+            "annotations": { "title": "Preview a rule's matches", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "create_household_rule",
+            "title": "Add a rule",
+            "description": "Add a rule to a HOUSEHOLD instance: transactions matching `match` \
+                get the values in `set`, recorded as coming from the rule. A rule is the \
+                USER'S standing decision - add one only when the user asks for it or agrees \
+                to it, after preview_household_rule. Rule values replace an AI proposal and \
+                keep the transaction out of the review queue, but never replace anything the \
+                user set or confirmed. Creating a rule changes no existing transaction: \
+                apply_household_rules does that, and new imports pick it up by themselves. \
+                Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": create_rule_props,
+                "required": ["instanceId", "name", "match", "set"],
+            },
+            "outputSchema": wrap("rule", rule_schema()),
+            "annotations": { "title": "Add a rule" },
+        }),
+        json!({
+            "name": "update_household_rule",
+            "title": "Replace a rule",
+            "description": "Replace a household rule, whole: give every part, not just what \
+                changes (list_household_rules has the current values). There is no delete - \
+                `disabled: true` switches a rule off. Values the rule already set on \
+                transactions stay as they are. Only with the user's agreement. Any member. \
+                Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": update_rule_props,
+                "required": ["id", "name", "match", "set"],
+            },
+            "outputSchema": wrap("rule", rule_schema()),
+            "annotations": { "title": "Replace a rule", "idempotentHint": true },
+        }),
+        json!({
+            "name": "apply_household_rules",
+            "title": "Apply the rules",
+            "description": "Run the enabled rules over every transaction of a HOUSEHOLD \
+                instance. A rule's value replaces an unconfirmed AI proposal, never anything \
+                the user set or confirmed. Safe to repeat. One call changes at most 300 \
+                transactions: when `more` is true, call it again. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "instanceId": { "type": "string" } },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("applied", json!({ "type": "object", "properties": {
+                "checked": { "type": "integer" },
+                "changed": { "type": "integer" },
+                "more": { "type": "boolean" },
+            } })),
+            "annotations": { "title": "Apply the rules", "idempotentHint": true },
         }),
         json!({
             "name": "record_household_balance",
@@ -1286,6 +1462,87 @@ where
                 ctx.run(doc, json!({ "txnId": txn_id })).await,
                 "householdEnrichmentHistory",
                 "history",
+            )
+        }
+        "list_household_rules" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpRules($instanceId: ID!) {{ householdRules(instanceId: $instanceId) \
+                 {{ {RULE_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id })).await,
+                "householdRules",
+                "rules",
+            )
+        }
+        "preview_household_rule" => {
+            let (Some(instance_id), Some(matcher)) = (
+                string_arg(arguments, "instanceId"),
+                arguments.get("match").filter(|v| v.is_object()),
+            ) else {
+                return Some(missing_argument("instanceId/match"));
+            };
+            let doc = format!(
+                "query McpRuleMatches($instanceId: ID!, $match: HouseholdRuleMatchInput!, \
+                 $limit: Int!) {{ householdRuleMatches(instanceId: $instanceId, match: $match, \
+                 limit: $limit) {{ total transactions {{ {TXN_FIELDS} }} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id,
+                "match": matcher,
+                "limit": arguments.get("limit").and_then(Value::as_i64).unwrap_or(20),
+            });
+            rename(ctx.run(&doc, vars).await, "householdRuleMatches", "matches")
+        }
+        "create_household_rule" => {
+            let (Some(instance_id), Some(input)) =
+                (string_arg(arguments, "instanceId"), rule_input(arguments))
+            else {
+                return Some(missing_argument("instanceId/name/match/set"));
+            };
+            let doc = format!(
+                "mutation McpCreateRule($instanceId: ID!, $input: HouseholdRuleInput!) {{ \
+                 createHouseholdRule(instanceId: $instanceId, input: $input) \
+                 {{ {RULE_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id, "input": input }))
+                    .await,
+                "createHouseholdRule",
+                "rule",
+            )
+        }
+        "update_household_rule" => {
+            let (Some(id), Some(input)) = (string_arg(arguments, "id"), rule_input(arguments))
+            else {
+                return Some(missing_argument("id/name/match/set"));
+            };
+            let doc = format!(
+                "mutation McpUpdateRule($id: ID!, $input: HouseholdRuleInput!) {{ \
+                 updateHouseholdRule(id: $id, input: $input) {{ {RULE_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "id": id, "input": input })).await,
+                "updateHouseholdRule",
+                "rule",
+            )
+        }
+        "apply_household_rules" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            rename(
+                ctx.run(
+                    "mutation McpApplyRules($instanceId: ID!) { \
+                     applyHouseholdRules(instanceId: $instanceId) { checked changed more } }",
+                    json!({ "instanceId": instance_id }),
+                )
+                .await,
+                "applyHouseholdRules",
+                "applied",
             )
         }
         "record_household_balance" => {

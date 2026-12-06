@@ -27,8 +27,8 @@ use super::finance::{
 use super::household::{
     self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdBalanceCheck,
     HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdFxRate,
-    HouseholdImportBatch, HouseholdMerchant, HouseholdPerson, HouseholdReviewQueue,
-    HouseholdTransaction,
+    HouseholdImportBatch, HouseholdMerchant, HouseholdPerson, HouseholdReviewQueue, HouseholdRule,
+    HouseholdRuleMatchInput, HouseholdRuleMatches, HouseholdTransaction,
 };
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3862,6 +3862,33 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdMerchant>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::list_merchants(&**app, instance_id.as_str()).await
+    }
+
+    /// A household instance's rules, in the order they run. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_rules(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<Vec<HouseholdRule>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::list_rules(&**app, instance_id.as_str()).await
+    }
+
+    /// What a rule's `match` would catch among the transactions already
+    /// imported: the total, and the newest `limit` (≤ 50). Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_rule_matches(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        #[graphql(name = "match")] matcher: HouseholdRuleMatchInput,
+        #[graphql(default = 20)] limit: i32,
+    ) -> Result<HouseholdRuleMatches> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::rule_matches(&**app, instance_id.as_str(), &matcher, limit).await
     }
 
     /// The review queue: transactions with no kind yet, or with a field

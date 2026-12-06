@@ -432,3 +432,292 @@ async fn refusals_write_nothing() {
     }
     assert_eq!(review(&w).await["total"], 4);
 }
+
+/// Rules: previewed, created, applied on demand and at import, in priority
+/// order, outranking an AI client and never a person.
+#[tokio::test]
+async fn rules_apply_on_demand_and_at_import() {
+    let Some(w) = world().await else { return };
+    let [salary, transfer, groceries, notice] = &w.txns[..] else {
+        panic!("expected four transactions, got {:?}", w.txns);
+    };
+    let listed = call(
+        &w,
+        "list_household_rules",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["rules"], json!([]));
+
+    // An AI guess on the groceries, and the user's decision on the salary.
+    propose(
+        &w,
+        json!([{"txnId": groceries, "kind": "FEE", "category": "other.misc", "confidence": 90}]),
+    )
+    .await
+    .unwrap();
+    confirm(&w, json!([{"txnId": salary, "kind": "TAX"}]))
+        .await
+        .unwrap();
+
+    let preview = call(
+        &w,
+        "preview_household_rule",
+        json!({"instanceId": w.instance, "match": {"descriptionContains": "woolworths"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["matches"]["total"], 1);
+    assert_eq!(preview["matches"]["transactions"][0]["id"], *groceries);
+
+    let rule = |name: &str, priority: i64, m: Value, set: Value| {
+        json!({"instanceId": w.instance, "name": name, "priority": priority,
+               "match": m, "set": set})
+    };
+    let general = call(
+        &w,
+        "create_household_rule",
+        rule(
+            "Groceries",
+            100,
+            json!({"bankCategory": "groceries", "amountMaxCents": -1}),
+            json!({"kind": "SPEND", "category": "food.groceries", "essential": true}),
+        ),
+    )
+    .await
+    .unwrap()["rule"]
+        .clone();
+    assert_eq!(general["match"]["bankCategory"], "GROCERIES");
+    assert_eq!(general["set"]["category"], "food.groceries");
+    let specific = call(
+        &w,
+        "create_household_rule",
+        rule(
+            "Woolworths is alcohol here",
+            10,
+            json!({"descriptionContains": " Woolworths  1234 "}),
+            json!({"category": "food.alcohol"}),
+        ),
+    )
+    .await
+    .unwrap()["rule"]
+        .clone();
+    assert_eq!(specific["match"]["descriptionContains"], "WOOLWORTHS 1234");
+    for (name, m, set) in [
+        (
+            "Notices",
+            json!({"descriptionContains": "debit int rate"}),
+            json!({"kind": "NOTICE"}),
+        ),
+        (
+            "Salary",
+            json!({"bankTxnType": "salary"}),
+            json!({"kind": "INCOME"}),
+        ),
+    ] {
+        call(&w, "create_household_rule", rule(name, 100, m, set))
+            .await
+            .unwrap();
+    }
+    // Creating rules changed nothing yet.
+    assert_eq!(review(&w).await["total"], 2);
+
+    let applied = call(
+        &w,
+        "apply_household_rules",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap()["applied"]
+        .clone();
+    assert_eq!(applied, json!({"checked": 4, "changed": 2, "more": false}));
+    let again = call(
+        &w,
+        "apply_household_rules",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again["applied"]["changed"], 0);
+
+    let listed = call(
+        &w,
+        "list_household_transactions",
+        json!({"instanceId": w.instance, "from": "2026-01-01", "to": "2026-01-31"}),
+    )
+    .await
+    .unwrap();
+    let by_id = |id: &str| {
+        listed["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    // The rules replaced the AI's guess, the specific one winning its field.
+    let g = by_id(groceries);
+    assert_eq!(g["kind"], "SPEND");
+    assert_eq!(g["category"], "food.alcohol");
+    assert_eq!(g["essential"], true);
+    assert_eq!(prov(&g, "CATEGORY")["source"], "RULE");
+    assert_eq!(prov(&g, "CATEGORY")["ruleId"], specific["id"]);
+    assert_eq!(prov(&g, "KIND")["ruleId"], general["id"]);
+    assert_eq!(by_id(notice)["kind"], "NOTICE");
+    // The user's decision on the salary stands, and the transfer matched nothing.
+    assert_eq!(by_id(salary)["kind"], "TAX");
+    assert_eq!(by_id(transfer)["kind"], Value::Null);
+    assert_eq!(review(&w).await["total"], 1);
+
+    // An AI client can't overwrite a rule's value.
+    let later = propose(
+        &w,
+        json!([{"txnId": groceries, "kind": "FEE", "event": "Party", "confidence": 99}]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(later[0]["skipped"], json!(["KIND"]));
+    assert_eq!(later[0]["applied"], json!(["EVENT"]));
+    let history = call(
+        &w,
+        "get_household_enrichment_history",
+        json!({"txnId": groceries}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        history["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["source"] == "RULE" && h["action"] == "PROPOSE")
+    );
+
+    // A disabled rule stops applying; what it set stays.
+    let mut off = rule(
+        "Groceries",
+        100,
+        json!({"bankCategory": "groceries"}),
+        json!({"kind": "SPEND"}),
+    );
+    off["id"] = general["id"].clone();
+    off["disabled"] = json!(true);
+    let updated = call(&w, "update_household_rule", off).await.unwrap();
+    assert_eq!(updated["rule"]["disabled"], true);
+    assert_eq!(updated["rule"]["set"]["category"], Value::Null);
+
+    // A new import is enriched as it arrives: the salary rule and the
+    // specific Woolworths rule hit, the disabled one doesn't.
+    let account = by_id(salary)["accountId"].clone();
+    let feb = "Date,Amount,Account Number,,Transaction Type,Transaction Details,Balance,\
+Category,Merchant Name,Processed On
+10 Feb 26,-50.00,123456789,,EFTPOS DEBIT,WOOLWORTHS 1234 SYDNEY,19050.00,Groceries,Woolworths,10 Feb 26
+05 Feb 26,10000.00,123456789,,SALARY,ACME PTY LTD,19100.00,Income,,05 Feb 26
+";
+    call(
+        &w,
+        "import_household_statement",
+        json!({"accountId": account, "filename": "feb.csv", "content": feb}),
+    )
+    .await
+    .unwrap();
+    let feb = call(
+        &w,
+        "list_household_transactions",
+        json!({"instanceId": w.instance, "from": "2026-02-01", "to": "2026-02-28"}),
+    )
+    .await
+    .unwrap();
+    let feb = feb["transactions"].as_array().unwrap();
+    assert_eq!(feb[0]["kind"], "INCOME");
+    assert_eq!(prov(&feb[0], "KIND")["source"], "RULE");
+    assert_eq!(feb[1]["category"], "food.alcohol");
+    assert_eq!(feb[1]["kind"], Value::Null);
+
+    // Refusals, and an outsider.
+    for (bad, needle) in [
+        (
+            rule(
+                "x",
+                100,
+                json!({"accountId": account}),
+                json!({"kind": "SPEND"}),
+            ),
+            "too broad",
+        ),
+        (
+            rule(
+                "x",
+                100,
+                json!({"descriptionContains": "ab"}),
+                json!({"kind": "SPEND"}),
+            ),
+            "at least 3",
+        ),
+        (
+            rule("x", 100, json!({"bankCategory": "Fuel"}), json!({})),
+            "at least one field",
+        ),
+        (
+            rule(
+                "x",
+                100,
+                json!({"bankCategory": "Fuel"}),
+                json!({"category": "nope.nope"}),
+            ),
+            "not a category",
+        ),
+        (
+            rule(
+                "x",
+                100,
+                json!({"bankCategory": "Fuel"}),
+                json!({"merchantId": "nope"}),
+            ),
+            "not a merchant",
+        ),
+        (
+            rule(
+                "x",
+                100,
+                json!({"bankCategory": "Fuel", "accountId": "nope"}),
+                json!({"kind": "SPEND"}),
+            ),
+            "",
+        ),
+    ] {
+        let err = call(&w, "create_household_rule", bad).await.unwrap_err();
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+    for (tool, args) in [
+        ("list_household_rules", json!({"instanceId": w.instance})),
+        ("apply_household_rules", json!({"instanceId": w.instance})),
+        (
+            "preview_household_rule",
+            json!({"instanceId": w.instance, "match": {"bankCategory": "Fuel"}}),
+        ),
+        (
+            "create_household_rule",
+            rule(
+                "x",
+                100,
+                json!({"bankCategory": "Fuel"}),
+                json!({"kind": "SPEND"}),
+            ),
+        ),
+        (
+            "update_household_rule",
+            json!({"id": specific["id"], "name": "x",
+                   "match": {"bankCategory": "Fuel"}, "set": {"kind": "SPEND"}}),
+        ),
+    ] {
+        assert!(
+            call_tool(&w.f, &w.outsider_token, tool, args)
+                .await
+                .is_err(),
+            "{tool}"
+        );
+    }
+}

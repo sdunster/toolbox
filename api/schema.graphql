@@ -1228,6 +1228,33 @@ enum HouseholdEnrichmentField {
 }
 
 """
+Enrichment values to set; a field left out is left alone. A blank string
+or an empty `tags` is refused — clearing is `clear` on a confirmation.
+"""
+input HouseholdEnrichmentInput {
+	kind: HouseholdTxnKind
+	"""
+	A category id from `householdCategories`.
+	"""
+	category: String
+	"""
+	A merchant of this household (`householdMerchants`).
+	"""
+	merchantId: ID
+	"""
+	Lowercased and de-duplicated; at most 10.
+	"""
+	tags: [String!]
+	"""
+	A person of this household.
+	"""
+	beneficiaryPersonId: ID
+	essential: Boolean
+	business: Boolean
+	event: String
+}
+
+"""
 One transaction's proposed enrichment.
 """
 input HouseholdEnrichmentProposal {
@@ -1342,6 +1369,10 @@ type HouseholdFieldProvenance {
 	A person confirmed it; a proposal never overwrites it.
 	"""
 	confirmed: Boolean!
+	"""
+	The rule that set it, when `source` is `RULE`.
+	"""
+	ruleId: ID
 }
 
 """
@@ -1511,6 +1542,111 @@ enum HouseholdReviewReason {
 	A field was proposed with low confidence and nobody has confirmed it.
 	"""
 	LOW_CONFIDENCE
+}
+
+"""
+"Transactions like this mean that": applied by code to new imports and
+on demand, as source `RULE`.
+"""
+type HouseholdRule {
+	id: ID!
+	name: String!
+	priority: Int!
+	disabled: Boolean!
+	match: HouseholdRuleMatch!
+	set: HouseholdEnrichmentValues!
+	createdAt: Int!
+	updatedAt: Int!
+}
+
+"""
+A rule, whole: `updateHouseholdRule` replaces every part.
+"""
+input HouseholdRuleInput {
+	name: String!
+	"""
+	0–10,000, default 100. Lower runs first, and for each field the
+	first matching rule wins.
+	"""
+	priority: Int
+	"""
+	A disabled rule is kept but never applied.
+	"""
+	disabled: Boolean! = false
+	match: HouseholdRuleMatchInput!
+	"""
+	The enrichment values it sets; at least one.
+	"""
+	set: HouseholdEnrichmentInput!
+}
+
+type HouseholdRuleMatch {
+	descriptionContains: String
+	bankTxnType: String
+	bankCategory: String
+	accountId: ID
+	amountMinCents: Int
+	amountMaxCents: Int
+}
+
+"""
+Which transactions a rule applies to: every condition given must hold.
+"""
+input HouseholdRuleMatchInput {
+	"""
+	Text the bank's description contains, ignoring case and spacing; at
+	least 3 characters.
+	"""
+	descriptionContains: String
+	"""
+	The bank's own transaction type, exactly (ignoring case).
+	"""
+	bankTxnType: String
+	"""
+	The bank's own category, exactly (ignoring case).
+	"""
+	bankCategory: String
+	"""
+	Only this account.
+	"""
+	accountId: ID
+	"""
+	Inclusive bounds on the signed amount (a purchase is negative).
+	"""
+	amountMinCents: Int
+	amountMaxCents: Int
+}
+
+"""
+What a matcher catches among the transactions already imported.
+"""
+type HouseholdRuleMatches {
+	"""
+	How many transactions match.
+	"""
+	total: Int!
+	"""
+	The newest of them, newest first.
+	"""
+	transactions: [HouseholdTransaction!]!
+}
+
+"""
+What `applyHouseholdRules` did.
+"""
+type HouseholdRulesApplied {
+	"""
+	Transactions looked at.
+	"""
+	checked: Int!
+	"""
+	Transactions whose enrichment changed.
+	"""
+	changed: Int!
+	"""
+	The call stopped at its write limit: call it again to carry on.
+	"""
+	more: Boolean!
 }
 
 """
@@ -2668,10 +2804,30 @@ type MutationRoot {
 	"""
 	updateHouseholdMerchant(id: ID!, name: String!): HouseholdMerchant!
 	"""
+	Add a rule: transactions matching `match` get the values in `set`,
+	as source `RULE`. New imports are enriched by the rules as they
+	arrive; creating a rule changes no existing transaction —
+	`applyHouseholdRules` does. Member; refuses another kind.
+	"""
+	createHouseholdRule(instanceId: ID!, input: HouseholdRuleInput!): HouseholdRule!
+	"""
+	Replace a rule, whole (`disabled: true` switches it off; there is no
+	delete). Values it already set on transactions stay. Any member;
+	`NOT_FOUND` for one that's missing or not yours.
+	"""
+	updateHouseholdRule(id: ID!, input: HouseholdRuleInput!): HouseholdRule!
+	"""
+	Run the enabled rules over every transaction of the instance. A rule
+	replaces an AI client's unconfirmed value, never one a person set or
+	confirmed. Safe to repeat; changes at most 300 transactions a call
+	(`more` says to call again). Member; refuses another kind.
+	"""
+	applyHouseholdRules(instanceId: ID!): HouseholdRulesApplied!
+	"""
 	Propose enrichment for up to 50 transactions (source `LLM`, each with
 	a 0–100 confidence). The whole batch is validated before anything is
-	written. A field a person set or confirmed is never overwritten — it
-	comes back in `skipped`. Applied fields are unconfirmed. The bank's
+	written. A field a person set or confirmed, or that a rule set, is
+	never overwritten — it comes back in `skipped`. Applied fields are unconfirmed. The bank's
 	own facts never change. Member; refuses another kind.
 	"""
 	proposeHouseholdEnrichment(instanceId: ID!, proposals: [HouseholdEnrichmentProposal!]!): [HouseholdEnrichmentResult!]!
@@ -3324,6 +3480,17 @@ type QueryRoot {
 	kind.
 	"""
 	householdMerchants(instanceId: ID!): [HouseholdMerchant!]!
+	"""
+	A household instance's rules, in the order they run. Member; refuses
+	another kind.
+	"""
+	householdRules(instanceId: ID!): [HouseholdRule!]!
+	"""
+	What a rule's `match` would catch among the transactions already
+	imported: the total, and the newest `limit` (≤ 50). Member; refuses
+	another kind.
+	"""
+	householdRuleMatches(instanceId: ID!, match: HouseholdRuleMatchInput!, limit: Int! = 20): HouseholdRuleMatches!
 	"""
 	The review queue: transactions with no kind yet, or with a field
 	proposed below `belowConfidence` that nobody has confirmed — oldest

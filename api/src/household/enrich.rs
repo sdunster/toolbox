@@ -5,9 +5,10 @@
 //! `llm`, `human`), how confident they were (0–100) and whether a person has
 //! confirmed it. Two operations change it, both pure here:
 //!
-//! - [`apply_proposal`]: a rule or an AI client suggests values. **A
-//!   proposal never overwrites a field a human set or confirmed** — that
-//!   field is reported as skipped.
+//! - [`apply_proposal`] (an AI client) and [`apply_sourced`] (a rule):
+//!   values that didn't come from a person. **Neither ever overwrites a
+//!   field a human set or confirmed**, and an AI client's proposal doesn't
+//!   overwrite a rule's value either — such fields are reported as skipped.
 //! - [`apply_confirmation`]: a person's decision. Fields given are set as
 //!   theirs; fields named in `clear` are removed; and every other field
 //!   already set is marked confirmed, so "yes, that's right" is one call.
@@ -73,18 +74,7 @@ impl Field {
 }
 
 /// Values to set: `None` leaves a field alone.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Patch {
-    pub kind: Option<TxnKind>,
-    /// A canonical category id.
-    pub category: Option<String>,
-    pub merchant_id: Option<String>,
-    pub tags: Option<Vec<String>>,
-    pub beneficiary_person_id: Option<String>,
-    pub essential: Option<bool>,
-    pub business: Option<bool>,
-    pub event: Option<String>,
-}
+pub type Patch = crate::db::EnrichmentPatch;
 
 impl Patch {
     /// The fields this patch sets.
@@ -102,6 +92,20 @@ impl Patch {
                 Field::Event => self.event.is_some(),
             })
             .collect()
+    }
+
+    /// Copy one field's value from another patch.
+    pub fn copy_field(&mut self, field: Field, from: &Patch) {
+        match field {
+            Field::Kind => self.kind = from.kind,
+            Field::Category => self.category = from.category.clone(),
+            Field::Merchant => self.merchant_id = from.merchant_id.clone(),
+            Field::Tags => self.tags = from.tags.clone(),
+            Field::Beneficiary => self.beneficiary_person_id = from.beneficiary_person_id.clone(),
+            Field::Essential => self.essential = from.essential,
+            Field::Business => self.business = from.business,
+            Field::Event => self.event = from.event.clone(),
+        }
     }
 }
 
@@ -230,52 +234,73 @@ fn unset(e: &mut TxnEnrichment, field: Field) {
     e.prov.remove(field.as_str());
 }
 
-/// What [`apply_proposal`] did.
+/// What [`apply_proposal`] or [`apply_sourced`] did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Proposed {
     pub enrichment: TxnEnrichment,
-    /// Fields the proposal set.
+    /// Fields whose value or provenance changed.
     pub applied: Vec<Field>,
-    /// Fields left alone because a human set or confirmed them.
+    /// Fields left alone because something that outranks the writer set
+    /// them: a person always, and a rule over an AI client.
     pub skipped: Vec<Field>,
 }
 
-/// Apply a rule's or an AI client's suggestion (`source` is never `Human`
-/// here — use [`apply_confirmation`]). Applied fields are unconfirmed.
-pub fn apply_proposal(
+/// Who outranks whom when nothing is confirmed: a person, then a rule (a
+/// person approved it), then an AI client's guess.
+fn rank(source: EnrichmentSource) -> u8 {
+    match source {
+        EnrichmentSource::Llm => 1,
+        EnrichmentSource::Rule => 2,
+        EnrichmentSource::Human => 3,
+    }
+}
+
+/// Apply values that didn't come from a person. Each field of `patch` is
+/// set with the provenance `prov_for` gives it (unconfirmed), unless the
+/// field is locked: confirmed, or set by a source that outranks the new
+/// one. A field already holding the same value and provenance is neither
+/// applied nor skipped, so applying the same thing twice changes nothing.
+pub fn apply_sourced(
     current: &TxnEnrichment,
     patch: &Patch,
-    source: EnrichmentSource,
-    confidence: u8,
+    prov_for: impl Fn(Field) -> FieldProvenance,
 ) -> Proposed {
     let mut enrichment = current.clone();
     let mut applied = Vec::new();
     let mut skipped = Vec::new();
     for field in patch.fields() {
+        let prov = prov_for(field);
         let locked = current
             .prov
             .get(field.as_str())
-            .is_some_and(|p| p.confirmed || p.source == EnrichmentSource::Human);
+            .is_some_and(|p| p.confirmed || rank(p.source) > rank(prov.source));
         if locked {
             skipped.push(field);
             continue;
         }
-        set(&mut enrichment, field, patch);
-        enrichment.prov.insert(
-            field.as_str().to_string(),
-            FieldProvenance {
-                source,
-                confidence: confidence.min(100),
-                confirmed: false,
-            },
-        );
-        applied.push(field);
+        let mut next = enrichment.clone();
+        set(&mut next, field, patch);
+        next.prov.insert(field.as_str().to_string(), prov);
+        if next != enrichment {
+            enrichment = next;
+            applied.push(field);
+        }
     }
     Proposed {
         enrichment,
         applied,
         skipped,
     }
+}
+
+/// Apply an AI client's suggestion. Applied fields are unconfirmed.
+pub fn apply_proposal(current: &TxnEnrichment, patch: &Patch, confidence: u8) -> Proposed {
+    apply_sourced(current, patch, |_| FieldProvenance {
+        source: EnrichmentSource::Llm,
+        confidence: confidence.min(100),
+        confirmed: false,
+        rule_id: None,
+    })
 }
 
 /// Apply a person's decision: `clear` removes fields, `patch` sets fields
@@ -295,6 +320,7 @@ pub fn apply_confirmation(
         source: EnrichmentSource::Human,
         confidence: 100,
         confirmed: true,
+        rule_id: None,
     };
     let mut e = current.clone();
     let mut changed = Vec::new();
@@ -306,10 +332,13 @@ pub fn apply_confirmation(
             }
         } else if setting.contains(&field) {
             set(&mut e, field, patch);
-            e.prov.insert(field.as_str().to_string(), human);
+            e.prov.insert(field.as_str().to_string(), human.clone());
             changed.push(field);
         } else if is_set(&e, field) {
-            let p = e.prov.entry(field.as_str().to_string()).or_insert(human);
+            let p = e
+                .prov
+                .entry(field.as_str().to_string())
+                .or_insert_with(|| human.clone());
             if !p.confirmed {
                 p.confirmed = true;
                 changed.push(field);
@@ -352,6 +381,16 @@ mod tests {
             kind: Some(kind),
             category: Some(category.into()),
             ..Default::default()
+        }
+    }
+
+    fn by_rule(id: &str) -> impl Fn(Field) -> FieldProvenance {
+        let id = id.to_string();
+        move |_| FieldProvenance {
+            source: S::Rule,
+            confidence: 100,
+            confirmed: false,
+            rule_id: Some(id.clone()),
         }
     }
 
@@ -418,26 +457,89 @@ mod tests {
         let out = apply_proposal(
             &TxnEnrichment::default(),
             &patch(TxnKind::Spend, "food.groceries"),
-            S::Llm,
             70,
         );
         assert_eq!(out.applied, [Field::Kind, Field::Category]);
         assert!(out.skipped.is_empty());
         assert_eq!(out.enrichment.kind, Some(TxnKind::Spend));
-        let p = out.enrichment.prov["category"];
+        let p = &out.enrichment.prov["category"];
         assert_eq!((p.source, p.confidence, p.confirmed), (S::Llm, 70, false));
-        // A later proposal replaces an unconfirmed one.
+        // A later proposal replaces an unconfirmed one; only what differs
+        // counts as applied.
         let again = apply_proposal(
             &out.enrichment,
             &patch(TxnKind::Spend, "food.eating_out"),
-            S::Rule,
-            100,
+            70,
         );
+        assert_eq!(again.applied, [Field::Category]);
         assert_eq!(
             again.enrichment.category.as_deref(),
             Some("food.eating_out")
         );
-        assert_eq!(again.enrichment.prov["category"].source, S::Rule);
+        // The very same proposal again changes nothing.
+        let same = apply_proposal(
+            &again.enrichment,
+            &patch(TxnKind::Spend, "food.eating_out"),
+            70,
+        );
+        assert!(same.applied.is_empty() && same.skipped.is_empty());
+        assert_eq!(same.enrichment, again.enrichment);
+    }
+
+    #[test]
+    fn a_rule_outranks_an_ai_client_but_not_a_person() {
+        let guess = apply_proposal(
+            &TxnEnrichment::default(),
+            &patch(TxnKind::Spend, "other.misc"),
+            90,
+        )
+        .enrichment;
+        // A rule replaces the guess and records which rule it was.
+        let ruled = apply_sourced(
+            &guess,
+            &patch(TxnKind::Fee, "financial.bank_fees"),
+            by_rule("r1"),
+        );
+        assert_eq!(ruled.applied, [Field::Kind, Field::Category]);
+        let p = &ruled.enrichment.prov["kind"];
+        assert_eq!((p.source, p.rule_id.as_deref()), (S::Rule, Some("r1")));
+        // Applying the rule again is a no-op.
+        let twice = apply_sourced(
+            &ruled.enrichment,
+            &patch(TxnKind::Fee, "financial.bank_fees"),
+            by_rule("r1"),
+        );
+        assert!(twice.applied.is_empty());
+        // An AI client can't overwrite the rule's values, only add to them.
+        let later = apply_proposal(
+            &ruled.enrichment,
+            &Patch {
+                kind: Some(TxnKind::Spend),
+                event: Some("Trip".into()),
+                ..Default::default()
+            },
+            99,
+        );
+        assert_eq!(later.skipped, [Field::Kind]);
+        assert_eq!(later.applied, [Field::Event]);
+        assert_eq!(later.enrichment.kind, Some(TxnKind::Fee));
+        // A person's decision beats the rule, and then the rule can't undo it.
+        let (decided, _) = apply_confirmation(
+            &ruled.enrichment,
+            &Patch {
+                kind: Some(TxnKind::Tax),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let rerun = apply_sourced(
+            &decided,
+            &patch(TxnKind::Fee, "financial.bank_fees"),
+            by_rule("r1"),
+        );
+        assert_eq!(rerun.skipped, [Field::Kind, Field::Category]);
+        assert_eq!(rerun.enrichment, decided);
     }
 
     #[test]
@@ -451,12 +553,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        let out = apply_proposal(
-            &confirmed,
-            &patch(TxnKind::Spend, "food.groceries"),
-            S::Llm,
-            99,
-        );
+        let out = apply_proposal(&confirmed, &patch(TxnKind::Spend, "food.groceries"), 99);
         assert_eq!(out.skipped, [Field::Kind]);
         assert_eq!(out.applied, [Field::Category]);
         assert_eq!(out.enrichment.kind, Some(TxnKind::Transfer));
@@ -466,9 +563,9 @@ mod tests {
         let (locked, changed) =
             apply_confirmation(&out.enrichment, &Patch::default(), &[]).unwrap();
         assert_eq!(changed, [Field::Category]);
-        let p = locked.prov["category"];
+        let p = &locked.prov["category"];
         assert_eq!((p.source, p.confirmed), (S::Llm, true));
-        let out = apply_proposal(&locked, &patch(TxnKind::Fee, "other.misc"), S::Rule, 100);
+        let out = apply_proposal(&locked, &patch(TxnKind::Fee, "other.misc"), 100);
         assert_eq!(out.skipped, [Field::Kind, Field::Category]);
         assert_eq!(out.enrichment, locked);
     }
@@ -484,7 +581,6 @@ mod tests {
                 tags: Some(vec!["a".into()]),
                 ..Default::default()
             },
-            S::Llm,
             40,
         )
         .enrichment;
@@ -540,12 +636,10 @@ mod tests {
     fn review_queue() {
         let empty = TxnEnrichment::default();
         assert_eq!(needs_review(&empty, 80), Some(ReviewReason::NoKind));
-        let low =
-            apply_proposal(&empty, &patch(TxnKind::Spend, "other.misc"), S::Llm, 60).enrichment;
+        let low = apply_proposal(&empty, &patch(TxnKind::Spend, "other.misc"), 60).enrichment;
         assert_eq!(needs_review(&low, 80), Some(ReviewReason::LowConfidence));
         assert_eq!(needs_review(&low, 60), None);
-        let high =
-            apply_proposal(&empty, &patch(TxnKind::Spend, "other.misc"), S::Llm, 90).enrichment;
+        let high = apply_proposal(&empty, &patch(TxnKind::Spend, "other.misc"), 90).enrichment;
         assert_eq!(needs_review(&high, 80), None);
         let (confirmed, _) = apply_confirmation(&low, &Patch::default(), &[]).unwrap();
         assert_eq!(needs_review(&confirmed, 80), None);
@@ -556,7 +650,6 @@ mod tests {
                 category: Some("other.misc".into()),
                 ..Default::default()
             },
-            S::Llm,
             100,
         )
         .enrichment;

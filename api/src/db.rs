@@ -1160,13 +1160,93 @@ impl EnrichmentSource {
 }
 
 /// Where one enrichment field's value came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FieldProvenance {
     pub source: EnrichmentSource,
     /// 0–100.
     pub confidence: u8,
     /// A person has confirmed it; a proposal never overwrites it.
     pub confirmed: bool,
+    /// The `household_rule` that set it, when `source` is `Rule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+}
+
+/// Enrichment values to set: `None` leaves a field alone. Also what a
+/// [`HouseholdRule`] sets, stored as JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EnrichmentPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TxnKind>,
+    /// A canonical category id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merchant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beneficiary_person_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub essential: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub business: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+}
+
+/// Which transactions a [`HouseholdRule`] applies to: every condition
+/// given must hold (`household::rules::matches`). Stored as JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RuleMatch {
+    /// Normalised like a transaction's description (uppercase, whitespace
+    /// collapsed); matches when the description contains it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description_contains: Option<String>,
+    /// The bank's own transaction type, uppercased; exact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank_txn_type: Option<String>,
+    /// The bank's own category, uppercased; exact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Inclusive bounds on the signed amount (a purchase is negative).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_min_cents: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_max_cents: Option<i64>,
+}
+
+/// Every editable `household_rule` attribute, already validated
+/// (`household::rules::validate_rule`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdRuleFields {
+    pub name: String,
+    /// Lower runs first; per field, the first matching rule wins.
+    pub priority: i32,
+    pub disabled: bool,
+    pub matcher: RuleMatch,
+    pub set: EnrichmentPatch,
+}
+
+/// A `household_rule` row: a deterministic "transactions like this mean
+/// that", applied at import and on demand as source `rule`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdRule {
+    pub id: String,
+    pub instance_id: String,
+    pub fields: HouseholdRuleFields,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl HasID for HouseholdRule {
+    fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 /// A transaction's enrichment, stored as one JSON attribute (`enrichment`,
@@ -3781,6 +3861,26 @@ pub trait Handler: Sync {
         &self,
         id: &str,
         name: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn create_household_rule(
+        &self,
+        instance_id: &str,
+        fields: &HouseholdRuleFields,
+    ) -> impl Future<Output = Result<HouseholdRule>> + Send;
+    fn get_household_rules<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> impl Future<Output = Result<Vec<Option<HouseholdRule>>>> + Send;
+    /// Every rule of an instance, disabled ones included, in no order.
+    fn list_household_rules_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdRule>>> + Send;
+    /// Full replace.
+    fn update_household_rule(
+        &self,
+        id: &str,
+        fields: &HouseholdRuleFields,
     ) -> impl Future<Output = Result<()>> + Send;
 
     // ── household_balance_check ──────────────────────────────────────────

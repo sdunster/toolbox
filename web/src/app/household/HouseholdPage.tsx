@@ -95,6 +95,30 @@ const householdPageQuery = graphql`
       }
       createdAt
     }
+    householdRules(instanceId: $instanceId) {
+      id
+      name
+      priority
+      disabled
+      match {
+        descriptionContains
+        bankTxnType
+        bankCategory
+        accountId
+        amountMinCents
+        amountMaxCents
+      }
+      set {
+        kind
+        category
+        merchantId
+        tags
+        beneficiaryPersonId
+        essential
+        business
+        event
+      }
+    }
     householdBalanceChecks(instanceId: $instanceId) {
       id
       accountId
@@ -319,6 +343,64 @@ function Content({ instanceId }: { instanceId: string }) {
               </tr>
             ))}
           </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">Rules</h2>
+        {data.householdRules.length === 0 ? (
+          <p className="text-sm text-ink-muted">No rules yet.</p>
+        ) : (
+          <>
+            <p className="text-sm text-ink-muted">
+              In the order they run: for each field, the first matching rule
+              wins.
+            </p>
+            <Table headings={["Priority", "Name", "Matches", "Sets"]}>
+              {data.householdRules.map((r) => (
+                <tr key={r.id} className={r.disabled ? "opacity-50" : ""}>
+                  <td className={td}>{r.priority}</td>
+                  <td className={td}>
+                    {r.name}
+                    {r.disabled ? " (disabled)" : ""}
+                  </td>
+                  <td className={td}>
+                    {[
+                      r.match.descriptionContains &&
+                        `description contains "${r.match.descriptionContains}"`,
+                      r.match.bankTxnType && `type ${r.match.bankTxnType}`,
+                      r.match.bankCategory &&
+                        `bank category ${r.match.bankCategory}`,
+                      r.match.accountId &&
+                        `account ${accountName.get(r.match.accountId) ?? r.match.accountId}`,
+                      r.match.amountMinCents != null &&
+                        `at least ${formatCents(r.match.amountMinCents)}`,
+                      r.match.amountMaxCents != null &&
+                        `at most ${formatCents(r.match.amountMaxCents)}`,
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </td>
+                  <td className={td}>
+                    {[
+                      r.set.kind,
+                      r.set.category,
+                      r.set.merchantId && `merchant ${r.set.merchantId}`,
+                      r.set.tags.length > 0 && `tags ${r.set.tags.join(" ")}`,
+                      r.set.beneficiaryPersonId &&
+                        `for ${r.set.beneficiaryPersonId}`,
+                      r.set.essential != null &&
+                        (r.set.essential ? "essential" : "discretionary"),
+                      r.set.business && "business",
+                      r.set.event && `event ${r.set.event}`,
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </td>
+                </tr>
+              ))}
+            </Table>
+          </>
         )}
       </section>
 

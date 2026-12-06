@@ -43,6 +43,7 @@ locals {
     aws_dynamodb_table.household_conflict,
     aws_dynamodb_table.household_balance_check,
     aws_dynamodb_table.household_merchant,
+    aws_dynamodb_table.household_rule,
     aws_dynamodb_table.household_enrichment_event,
   ]
 }

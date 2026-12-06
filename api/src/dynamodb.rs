@@ -661,6 +661,42 @@ impl TryInto<db::HouseholdMerchant> for Item {
     }
 }
 
+impl TryInto<db::HouseholdRule> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdRule, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdRule missing {f}");
+        let matcher = self
+            .string_field("matcher")?
+            .ok_or_else(|| need("matcher"))?;
+        let set = self
+            .string_field("set_values")?
+            .ok_or_else(|| need("set_values"))?;
+        Ok(db::HouseholdRule {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            fields: db::HouseholdRuleFields {
+                name: self.string_field("name")?.ok_or_else(|| need("name"))?,
+                priority: self
+                    .i64_field("priority")?
+                    .ok_or_else(|| need("priority"))? as i32,
+                disabled: self.bool_field("disabled")?.unwrap_or(false),
+                matcher: serde_json::from_str(&matcher)
+                    .map_err(|e| anyhow!("bad rule matcher JSON: {e}"))?,
+                set: serde_json::from_str(&set)
+                    .map_err(|e| anyhow!("bad rule set_values JSON: {e}"))?,
+            },
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+            updated_at: self
+                .i64_field("updated_at")?
+                .ok_or_else(|| need("updated_at"))? as u64,
+        })
+    }
+}
+
 impl TryInto<db::HouseholdEnrichmentEvent> for Item {
     type Error = HydrationError;
     fn try_into(self) -> Result<db::HouseholdEnrichmentEvent, Self::Error> {
@@ -1645,6 +1681,37 @@ fn household_person_attributes(
     ]
 }
 
+/// Every editable `household_rule` attribute as `(name, placeholder,
+/// value)`. `disabled` is only ever written `true`.
+fn household_rule_attributes(
+    f: &db::HouseholdRuleFields,
+) -> Vec<(&'static str, &'static str, Option<AttributeValue>)> {
+    let json = |v: String| Some(AttributeValue::S(v));
+    vec![
+        ("#n", ":name", Some(AttributeValue::S(f.name.clone()))),
+        (
+            "priority",
+            ":priority",
+            Some(AttributeValue::N(f.priority.to_string())),
+        ),
+        (
+            "disabled",
+            ":disabled",
+            f.disabled.then_some(AttributeValue::Bool(true)),
+        ),
+        (
+            "matcher",
+            ":matcher",
+            json(serde_json::to_string(&f.matcher).unwrap_or_default()),
+        ),
+        (
+            "set_values",
+            ":set_values",
+            json(serde_json::to_string(&f.set).unwrap_or_default()),
+        ),
+    ]
+}
+
 /// Every editable `household_account` attribute as `(name, placeholder,
 /// value)`. `holder_person_ids` is a string set, absent when empty (a set
 /// can't be empty in DynamoDB anyway).
@@ -1795,6 +1862,13 @@ fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
     }
     if let Some(b) = t.balance_after_cents {
         item.insert("balance_after_cents".to_string(), num(b));
+    }
+    // Rules may have enriched it before it was first written.
+    if !t.enrichment.is_empty() {
+        item.insert(
+            "enrichment".to_string(),
+            str_(&serde_json::to_string(&t.enrichment).unwrap_or_default()),
+        );
     }
     item
 }
@@ -4954,6 +5028,60 @@ impl db::Handler for Handler {
             id,
             "HouseholdMerchant",
             vec![("#n", ":name", Some(AttributeValue::S(name.to_string())))],
+        )
+        .await
+    }
+
+    async fn create_household_rule(
+        &self,
+        instance_id: &str,
+        fields: &db::HouseholdRuleFields,
+    ) -> db::Result<db::HouseholdRule> {
+        self.ensure_writable()?;
+        let id = new_id();
+        let now = crate::clock::now_sec();
+        let item = self.new_row_item(&id, instance_id, now, household_rule_attributes(fields));
+        self.put_new_row("household_rule", "create_household_rule", item)
+            .await?;
+        Ok(db::HouseholdRule {
+            id,
+            instance_id: instance_id.to_string(),
+            fields: fields.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    async fn get_household_rules<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdRule>>> {
+        self.get_records("household_rule", ids).await
+    }
+
+    async fn list_household_rules_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdRule>> {
+        self.list_by_instance(
+            "household_rule",
+            "list_household_rules_by_instance",
+            instance_id,
+        )
+        .await
+    }
+
+    async fn update_household_rule(
+        &self,
+        id: &str,
+        fields: &db::HouseholdRuleFields,
+    ) -> db::Result<()> {
+        self.replace_row_attributes(
+            "household_rule",
+            "update_household_rule",
+            id,
+            "HouseholdRule",
+            household_rule_attributes(fields),
         )
         .await
     }

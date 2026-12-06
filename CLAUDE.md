@@ -6,7 +6,7 @@ local setup, and `SCHEMA.md` for the data model.
 ## House rules (apply from the first commit)
 
 - **DynamoDB: omit optional attributes, never write `Null`.** An absent attribute means "not
-  set"; writing an explicit `Null` breaks sparse GSIs (an attribute has to be *absent*, not
+  set"; writing an explicit `Null` breaks sparse GSIs (an attribute has to be _absent_, not
   null, for a row to drop out of a GSI that projects it) and complicates hydration. Deleting or
   clearing an optional value means removing the attribute (`REMOVE` in an update expression), not
   setting it to null.
@@ -31,7 +31,7 @@ local setup, and `SCHEMA.md` for the data model.
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS
   envelopes from SES's receipt rule) and **jobs** (`queue::Job`, JSON tagged by a `job` field, which
   `Job::parse` tells apart from an envelope). It is also invoked directly by the SES events topic.
-  The API *produces* jobs (`sendBroadcast`), and so do jobs themselves (a broadcast batch queues the
+  The API _produces_ jobs (`sendBroadcast`), and so do jobs themselves (a broadcast batch queues the
   next), through `app::HasQueue` — a fourth `MyApp` type parameter: `sqsqueue::Queue`
   (`WORKER_QUEUE_URL`) in the Lambdas and `bin/poem`, `mockqueue::Queue` in tests, the CLI and
   `bin/poem-local` (which drains it every few seconds and runs each job in-process, ignoring
@@ -54,18 +54,18 @@ local setup, and `SCHEMA.md` for the data model.
     tokens" entry below.
   - `setTicketStatus` sends requesters/CCs a brief notice (`kind: SYSTEM`) **only on a close or a
     reopen** (including restoring a deleted ticket back to open) — see `outbound::status_notice_body`.
-    Transitioning *into* `DELETED`, in either direction, sends nothing: deleting a ticket is admin
+    Transitioning _into_ `DELETED`, in either direction, sends nothing: deleting a ticket is admin
     housekeeping (spam cleanup, a mistaken submission), not a resolution the customer is owed a
     notification about. An agent can also opt out per call with `quiet: true` ("Close quietly" in
     the web app, `quiet` on the MCP tool), which skips the customer notice but not staff notices.
   - `assignTicket`, `addTicketRequester`/`removeTicketRequester`, `addTicketCc`/`removeTicketCc`
     send no **customer** mail at all — which agent owns a ticket, and who else is copied on it, is
     internal bookkeeping. `addInternalNote` never sends customer mail, as the build plan says
-    explicitly. (`assignTicket` *does* send a best-effort **staff** notice — see the next entry;
+    explicitly. (`assignTicket` _does_ send a best-effort **staff** notice — see the next entry;
     the requester/CC mutations never send anything, staff included.)
   - `sendBroadcast` is a separate, owner-only kind of customer mail with its own rules — see the
     "Broadcasts" entry below.
-  - A send failure is handled differently depending on whether the mail *is* the mutation's
+  - A send failure is handled differently depending on whether the mail _is_ the mutation's
     primary effect or a secondary side effect of one: `replyToTicket` fails the mutation (the
     message row survives, but the caller is told delivery didn't happen); `submitTicket`'s
     acknowledgement and `setTicketStatus`'s notice are best-effort — logged on failure, never
@@ -80,17 +80,17 @@ local setup, and `SCHEMA.md` for the data model.
   rule; `updateNotificationSettings` writes an explicit `true`/`false` once changed; removing and
   re-adding a membership resets to defaults):
 
-  | Setting | Attribute | Default | Meaning |
-  |---|---|---|---|
-  | `newTicket` | `notify_new_ticket` | `true` | A new ticket is opened (inbound email or the public submit form) |
-  | `assignedToMe` | `notify_assigned_to_me` | `true` | Someone else assigns a ticket to this member |
-  | `assignedToMeUpdated` | `notify_assigned_to_me_updated` | `true` | A ticket assigned to this member gets an update (also covers being unassigned/reassigned away — see below) |
-  | `unassignedUpdated` | `notify_unassigned_updated` | `true` | An unassigned ticket gets an update |
+  | Setting                   | Attribute                           | Default | Meaning                                                                                                                           |
+  | ------------------------- | ----------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
+  | `newTicket`               | `notify_new_ticket`                 | `true`  | A new ticket is opened (inbound email or the public submit form)                                                                  |
+  | `assignedToMe`            | `notify_assigned_to_me`             | `true`  | Someone else assigns a ticket to this member                                                                                      |
+  | `assignedToMeUpdated`     | `notify_assigned_to_me_updated`     | `true`  | A ticket assigned to this member gets an update (also covers being unassigned/reassigned away — see below)                        |
+  | `unassignedUpdated`       | `notify_unassigned_updated`         | `true`  | An unassigned ticket gets an update                                                                                               |
   | `assignedToOthersUpdated` | `notify_assigned_to_others_updated` | `false` | A ticket assigned to someone else gets an update — off by default; opting into every other agent's traffic is a deliberate choice |
 
   "An update" is a customer message (inbound mail on an existing ticket), an agent reply
   (`replyToTicket`, only after the customer-facing send succeeds), an internal note
-  (`addInternalNote`), or a status change (`setTicketStatus`) — **except a transition *into*
+  (`addInternalNote`), or a status change (`setTicketStatus`) — **except a transition _into_
   `DELETED`**, mirroring the customer-mail carve-out above. Assignment (`assignTicket`) is its own
   event: it mails only the new assignee (`assignedToMe`) and the previous assignee
   (`assignedToMeUpdated`, told they were unassigned or the ticket went to someone else) — it never
@@ -107,13 +107,13 @@ local setup, and `SCHEMA.md` for the data model.
   `[#{slug}-{number}]` (`outbound::parse_subject_tag` must return `None` for it — pinned by a unit
   test), and never persisted as a `ticket_message` row. The reason is structural, not cosmetic: SES
   receives every address on the support domain, so a staff member hitting "reply" on a notice that
-  *did* carry a reply tag would have their reply mistaken for a customer message by the inbound
+  _did_ carry a reply tag would have their reply mistaken for a customer message by the inbound
   pipeline. Like `submitTicket`'s acknowledgement and `setTicketStatus`'s notice, sending is
   best-effort — every failure is `warn!`-logged and swallowed, never surfacing as a mutation error
   or failing inbound processing.
 
   `updateNotificationSettings` (GraphQL) is the only way to change these, and only for the caller's
-  *own* membership — resolved via `list_memberships_by_user(caller)` filtered to the given
+  _own_ membership — resolved via `list_memberships_by_user(caller)` filtered to the given
   instance, never a trusted membership id. `MembershipInfo.notificationSettings` is **self-only**:
   `FORBIDDEN` for anyone reading someone else's `memberships` (e.g. a superuser via `adminUser`),
   the same defence-in-depth posture as `User.passkeys`.
@@ -132,12 +132,12 @@ local setup, and `SCHEMA.md` for the data model.
   records' event source. A permanent bounce or a complaint (not a transient bounce, not a `not-spam`
   complaint) upserts the lowercased address into `{prefix}_email_suppression` — first reason wins,
   replays are harmless. Every **instance-mail** send then checks its recipients first and leaves a
-  suppressed address off the envelope *and* off the stored message's `to`/`cc`:
+  suppressed address off the envelope _and_ off the stored message's `to`/`cc`:
   - ticket notices (`submitTicket`/`setTicketStatus`, the inbound relay) and staff notifications
     quietly skip it, sending nothing if nobody is left;
   - `replyToTicket` skips it too, but refuses with `CONFLICT` (naming the addresses, before
     persisting anything) if that leaves nobody;
-  - `sendInvoice`/`sendCreditNote` refuse with `CONFLICT` if *any* recipient is suppressed — those
+  - `sendInvoice`/`sendCreditNote` refuse with `CONFLICT` if _any_ recipient is suppressed — those
     recipients are picked per send, so the caller picks another rather than getting a partial send.
 
   **System mail (login codes, the submit form's verification code) is deliberately not filtered** —
@@ -146,7 +146,7 @@ local setup, and `SCHEMA.md` for the data model.
   reply fails. Suppression is global, not per instance. `Ticket.undeliverableEmails` shows members
   which of a ticket's addresses are suppressed (never which tenant's mail caused it); only an
   operator can clear one, with `cli suppression remove` (which also prints the `aws sesv2
-  delete-suppressed-destination` command for SES's own list).
+delete-suppressed-destination` command for SES's own list).
 
 - **Broadcasts (`sendBroadcast`, `api/src/broadcast.rs`): one announcement to a list, every reply
   a new ticket.** An owner of a support instance emails up to 500 addresses
@@ -174,12 +174,12 @@ local setup, and `SCHEMA.md` for the data model.
     `BATCH_INTERVAL_SECS` (5 minutes) — 100 recipients take ~1h40m. Slow is the point: a steady
     trickle protects the sending domain's reputation. The web mirrors both constants only to preview
     the duration; `Broadcast.estimatedFinishAt` is the API's own answer.
-    - **At most once per recipient**, though SQS is at-least-once: each recipient is *claimed*
+    - **At most once per recipient**, though SQS is at-least-once: each recipient is _claimed_
       (`pending` → `sending`, conditionally — `claim_broadcast_recipient`) before its copy is built
       and sent, so a duplicate or retried batch skips it. A crash between claim and result leaves it
       `sending` for good and it is **never retried** (the mail may be out); the UI calls that
       "Unknown (send interrupted)" once the broadcast has finished.
-    - **One chain:** a batch queues its successor *before* recording `send_seq = seq + 1`
+    - **One chain:** a batch queues its successor _before_ recording `send_seq = seq + 1`
       (`set_broadcast_progress`, conditioned `send_seq <= seq`), so any failure leaves the job to be
       retried from where it was; a job with `seq < send_seq` is a late duplicate and is dropped.
       (A concurrent duplicate can still fork the chain — worst case double pace, never a double
@@ -248,7 +248,7 @@ local setup, and `SCHEMA.md` for the data model.
   - `ticket_delivery::apply` — the `ticket_id` tag (below).
 
   **Opens and clicks (`db::Engagement`) are not delivery statuses.** They're stored apart from
-  `delivery_status` (a message is opened *after* it's delivered), as the *first* time each happened
+  `delivery_status` (a message is opened _after_ it's delivered), as the _first_ time each happened
   (`first_opened_at`/`first_clicked_at`, conditioned on no earlier one — idempotent, no counters).
   Subscribing to `OPEN`/`CLICK` is what makes SES add its tracking pixel to every HTML send and
   rewrite `<a href>` links through `awstrack.me`, untagged system mail included. Our HTML bodies are
@@ -271,7 +271,7 @@ local setup, and `SCHEMA.md` for the data model.
   Staff notifications are not tagged (they go to members, not to a ticket's people). Each event is
   stored per recipient under `id = {ses_message_id}#{email}`: SES's message id, not the
   `ticket_message` row id, because that's all an event names — so the write needs no lookup, even
-  though some paths only create the message row *after* sending. `TicketMessage.deliveries` joins
+  though some paths only create the message row _after_ sending. `TicketMessage.deliveries` joins
   back on the SES id inside `rfc_message_id` (`db::ses_message_id_from_rfc`), reading the whole
   ticket's rows once per request (`TicketDeliveriesKey` DataLoader, `ticket_id-index`); it is
   members-only by construction (reached through `Ticket.messages`). The thread view shows a chip per
@@ -350,7 +350,7 @@ local setup, and `SCHEMA.md` for the data model.
 
 - **Finance: a second, separate function from support, living in its own instances.**
   `db::InstanceKind` (`Support`/`Finance`) is set once at `createInstance`/`instance create
-  --kind` time and is **immutable after creation** — no mutation, and no CLI command, changes it.
+--kind` time and is **immutable after creation** — no mutation, and no CLI command, changes it.
   Per the omit-optional-attributes house rule, `kind` is written to the row only for `Finance`;
   every instance created before finance existed is implicitly `Support`, no migration needed.
   Finance instances reuse the existing instance/membership machinery (same instance switcher,
@@ -392,7 +392,7 @@ local setup, and `SCHEMA.md` for the data model.
     server parses (`finance::money::parse_quantity`; the web's `lib/money.ts` mirrors it for
     live previews only). Unit price is integer cents, GST-exclusive, `0 ≤ p ≤ 1,000,000,000`. The
     line amount is never stored: `amountCents` = round-half-up(`quantity_hundredths ×
-    unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift from its
+unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift from its
     inputs. An item may carry a `unit` (≤ 20 chars, printed after the quantity — `unit` is a
     reserved word, alias `#unit`). **Discount lines** are items with `kind = discount`: a fixed
     amount off, stored as quantity 1 and a positive price, signed negative by `amount_cents`, and
@@ -403,7 +403,7 @@ local setup, and `SCHEMA.md` for the data model.
     `updateProject`. An archived project takes no new items. `invoice_id` (absent = unbilled) is
     the item↔invoice link — `delete` always refuses an item that has one, `CONFLICT`, both up front
     and in the write's condition expression; `update` narrows that to "refuses an item on a
-    *finalized* invoice" — an item on a *draft* invoice stays editable, in a transaction that also
+    _finalized_ invoice" — an item on a _draft_ invoice stays editable, in a transaction that also
     bumps the draft's `version` (see the invoices entry below). `date` (`YYYY-MM-DD`, canonical
     form only) is both listing GSIs' sort key **and a DynamoDB reserved word** — alias it (`#d`) in
     any expression.
@@ -434,7 +434,7 @@ local setup, and `SCHEMA.md` for the data model.
     or instance settings never alter it. **Strictly one-way**: no void, no un-finalize — a finalized
     invoice only takes payments, credit notes and sends (see "Due dates, payments and credit notes"
     below), none of which change what it prints. The number comes from `{prefix}_counter`'s `last_invoice_number`, the same atomic-`ADD`
-    counter pattern as tickets' `next_ticket_number` — allocated *before* the conditional finalize
+    counter pattern as tickets' `next_ticket_number` — allocated _before_ the conditional finalize
     write, so a version mismatch there leaves a **gap**, never a duplicate (see `SCHEMA.md`'s
     "Known issues"). Owner-or-superuser `setNextInvoiceNumber` can move it **forward only**
     (`CONFLICT` otherwise). For importing existing invoices, `finalizeInvoice` takes an optional
@@ -453,7 +453,7 @@ local setup, and `SCHEMA.md` for the data model.
     changing the format never relabels an issued document. `finalizeInvoice` additionally requires `businessName` to already be
     set ("Complete the finance settings first" otherwise). A draft's live preview and a finalized
     invoice's frozen content are built by the exact same `build_snapshot` function — the web
-    preview and the printed invoice can't diverge in how a value is computed, only in *when* the
+    preview and the printed invoice can't diverge in how a value is computed, only in _when_ the
     inputs were read. `status`, `number`, `version`, and `snapshot` are all DynamoDB reserved
     words — alias every one of them (`#status`/`#num`/`#v`/`#snap`) in any expression.
   - **Superusers get no access to projects, billable items, or invoices — same boundary as
@@ -475,7 +475,7 @@ local setup, and `SCHEMA.md` for the data model.
     just presigns that key instead of re-rendering. Rendering is deterministic from the snapshot —
     same content, same layout, same page count, every time — so two callers racing the first render
     just overwrite each other with an equally correct rendering of the same invoice: not a race the
-    code needs to guard against. The two renders' *bytes* aren't quite identical, though: printpdf
+    code needs to guard against. The two renders' _bytes_ aren't quite identical, though: printpdf
     0.7 has no public way to make the PDF trailer's `/ID` deterministic (a fresh random id on every
     save, unconditionally — see `api/src/finance/pdf.rs`'s doc comment), so that's the one thing
     that differs. The download URL forces
@@ -499,7 +499,7 @@ local setup, and `SCHEMA.md` for the data model.
   linked to one of the instance's projects (`project_id` omitted when unset, so the sparse
   `project_id-date-index` drops it). Same guards and kind check as billable items (`Member`,
   `db::require_instance_kind`, superusers get nothing, `NOT_FOUND` for missing and not-yours alike),
-  and an archived project takes no *new* expenses. Every expense can be edited; one can be deleted
+  and an archived project takes no _new_ expenses. Every expense can be edited; one can be deleted
   unless it has been re-billed (below).
   - **Re-billing (`rebillExpense`) passes an expense on to its project's client** as a new UNBILLED
     billable item: its cost to the business (`Expense::cost_cents` — what was paid less the GST
@@ -523,7 +523,7 @@ local setup, and `SCHEMA.md` for the data model.
     under exactly one `db::TaxLabel` (`ExpenseCategory::tax_label`, `Expense.taxLabel`), a
     schedule line that is one kind of spending (cost of sales, rent, interest…) is one category,
     and only "All other expenses" is broken down further. The schedule line is derived, never
-    stored. Adding a category is an enum value in all four places *and* its tax label in both
+    stored. Adding a category is an enum value in all four places _and_ its tax label in both
     mirrors; renaming or removing one needs `ExpenseCategory::parse` to keep reading the old
     string (as it does for the pre-split `rent_utilities`).
   - **A purchase stores its GST-inclusive `total_cents` plus an optional `gst_cents`** (the GST
@@ -537,7 +537,7 @@ local setup, and `SCHEMA.md` for the data model.
   - **The deductible amount is the business share less the GST claimed back**
     (`Expense::deductible_cents`, `Expense.deductibleCents`, the CSV's "Deductible"): for a
     GST-registered business that's ex-GST, otherwise the GST is part of the cost. Registration is
-    the instance's *current* flag applied to every date — a purchase from before registration is
+    the instance's _current_ flag applied to every date — a purchase from before registration is
     marked `gst_not_claimable`.
   - **Assets are purchases flagged `asset`** (purchases only, only ever written `true`; the form
     suggests it over $300): something durable rather than a running cost. Toolbox doesn't
@@ -552,8 +552,8 @@ local setup, and `SCHEMA.md` for the data model.
     stored on the row; the amount is derived on read. A date in a financial year the table doesn't
     cover yet is refused, never priced at a guess. **Each July, add the new year's rate** to
     `ATO_RATES` (with its test row) and to the preview mirror in `web/src/lib/expenses.ts`.
-  - **The ATO's 5,000 km cap is shown, never enforced**: `vehicleKmSummary` sums the *caller's
-    own* trips (`created_by_user_id`) in one financial year — the cap is per person and per car,
+  - **The ATO's 5,000 km cap is shown, never enforced**: `vehicleKmSummary` sums the _caller's
+    own_ trips (`created_by_user_id`) in one financial year — the cap is per person and per car,
     which Toolbox can't fully know — and the web turns amber past 4,500 km and red past 5,000.
   - `finance::expense::validate_expense_input` is the one place an `ExpenseFields` is built from
     input, so the category ↔ shape rule can't drift between create and update.
@@ -566,7 +566,7 @@ local setup, and `SCHEMA.md` for the data model.
     the row. A project's `default_unit_price_cents` fills an omitted `unitPriceCents` on
     `createBillableItem`; `updateBillableItem` keeps the item's own price when it's omitted.
   - **GST-free lines** (`billable_item.gst_free`, only ever written `true`): GST is 10% of the
-    *taxable* subtotal only (`finance::snapshot::totals`); the line prints "(GST-free)" on a tax
+    _taxable_ subtotal only (`finance::snapshot::totals`); the line prints "(GST-free)" on a tax
     invoice.
   - **Balance = total − credited − paid.** Payments are a JSON list on the invoice row
     (`payments`, absent when empty — `db::InvoicePayment`); credit totals are denormalised
@@ -590,7 +590,7 @@ local setup, and `SCHEMA.md` for the data model.
     invoice, titled "Adjustment Note" for a tax invoice (the ATO's term), else "Credit Note". Lines
     are GST-exclusive amounts (or omitted, for a full credit — only while nothing is credited); the
     total with GST can't exceed what's left uncredited. The note's `Put` and the invoice's `ADD
-    credited_cents` (plus `settled_date` when it settles it) are one transaction conditioned on the
+credited_cents` (plus `settled_date` when it settles it) are one transaction conditioned on the
     invoice's `version`. Any member may issue one; superusers can't (no `Member`).
 - **Sending invoices and credit notes (`sendInvoice`/`sendCreditNote`) — customer mail from an
   finance instance.** Explicit only (never a side effect of finalizing or crediting), to the
@@ -599,7 +599,7 @@ local setup, and `SCHEMA.md` for the data model.
   inbound address, so this is the one kind of instance mail **not** sent from one: `From` is
   `mail::system_from()` under the seller's business name, `Reply-To` the seller's business email
   (else the system reply-to), and the subject carries no `[#slug-n]` tag — a client's reply goes
-  to the business, never into the inbound pipeline (`finance::send`). Sending *is* the
+  to the business, never into the inbound pipeline (`finance::send`). Sending _is_ the
   mutation's whole effect, so a send failure fails it (like `replyToTicket`); success records
   `sent_at`/`sent_to`. The MCP tools say they send email.
 - **Reports (`gstReport`, `receivables`, `financeExport`, `Project.financials`) are pure functions
@@ -634,7 +634,7 @@ local setup, and `SCHEMA.md` for the data model.
   `InstanceOwnerOrSuperuser` like `updateFinanceSettings`, a full replace, written by
   `set_brands` conditioned on the list the caller read (`CONFLICT` otherwise, same as broadcast
   senders). There is no delete: `archived` hides a brand from pickers (it can't be chosen for a
-  *new* project or expense; a row already on it keeps it through an edit) but keeps it in filters.
+  _new_ project or expense; a row already on it keeps it through an edit) but keeps it in filters.
   - **Only the name and contact/payment details vary.** A brand's unset email/phone/address/payment
     details fall back to the settings' (`brand::resolve`); ABN, GST registration, currency, payment
     terms and the invoice/credit-note number sequences are always the instance's — it's one legal
@@ -643,7 +643,7 @@ local setup, and `SCHEMA.md` for the data model.
     when the names match).
   - **What carries a brand:** a project (`brand_id`, whose invoices go out under it) and an expense
     (`brand_id`, set directly — an expense needn't have a project; the web defaults it to its
-    project's). An invoice's brand is its project's: a draft *shows* its project's brand live and
+    project's). An invoice's brand is its project's: a draft _shows_ its project's brand live and
     stores a copy (`invoice.brand_id`) that `updateProject` re-stamps on every draft when the
     project changes brand; `finalizeInvoice` stamps it from the project in the same write as the
     snapshot, and from then on it never changes. A credit note copies its invoice's. Absent
@@ -713,7 +713,7 @@ local setup, and `SCHEMA.md` for the data model.
     call), so an overlapping file skips what's there. **Overlap is compared per day**
     (`import::classify_overlap`): on a day an earlier import of the account also covers, rows
     only the file has are inserted — unless the day also has stored rows the file lacks, which
-    is what a reworded description looks like; then the file's extra rows are *held* and the
+    is what a reworded description looks like; then the file's extra rows are _held_ and the
     day becomes one `changed` conflict (`household_conflict`). Stored rows alone missing are a
     `missing_in_export` conflict, and a reconciliation mismatch a `balance_mismatch` one.
     **Nothing is deleted or guessed**: a member resolves each (`resolveHouseholdConflict`,
@@ -752,6 +752,23 @@ local setup, and `SCHEMA.md` for the data model.
     or removing one needs a `RENAMED` entry so `category::canonical` keeps reading stored ids.
     Merchants (`household_merchant`) are per instance, names unique ignoring case, renamed but
     never deleted.
+  - **Rules (`household/rules.rs`, `{prefix}_household_rule`): "transactions like this mean
+    that", applied by code.** A rule is a matcher (`db::RuleMatch` — description contains, the
+    bank's own type or category, account, amount bounds; every condition given must hold, and
+    an account or amount alone is refused as too broad) plus the enrichment values it sets.
+    Rules run lowest `priority` first and **per field the first matching rule wins**. They are
+    applied as source `rule` (confidence 100, unconfirmed, the `rule_id` kept in the field's
+    provenance) in two places: to a transaction as it is first written (import and a conflict's
+    held rows — no history row, it was born that way) and by `applyHouseholdRules` over every
+    transaction (≤ 300 writes a call, `more` to continue; each through the same versioned write
+    and history row as a proposal). **Precedence is person > rule > AI client**
+    (`enrich::apply_sourced`): a rule replaces an unconfirmed `llm` value, an `llm` proposal
+    skips a rule's field, and neither touches anything a person set or confirmed. Applying
+    rules is idempotent. Creating or changing a rule changes no transaction, and **changing or
+    disabling one does not take back what it already set** — there is no delete, only
+    `disabled`. A rule is a person's standing decision: the MCP tools say to add one only with
+    the user's agreement, after `preview_household_rule` (`householdRuleMatches`). **No rules
+    are seeded** — a household starts with none.
   - **Balance checks (`household/balance.rs`, `{prefix}_household_balance_check`): a balance read
     off a statement, compared on every read.** `recordHouseholdBalance` (any member) stores one
     account's closing balance for one day — id `{account_id}#{date}`, so recording the day again
@@ -777,14 +794,14 @@ local setup, and `SCHEMA.md` for the data model.
   HMAC signed with a key derived from `OAUTH_CLIENT_ID_SECRET` (Toolbox has no JWT secret to reuse);
   registration is unavailable while that variable is unset.
   - **The HTTP surface** (`api/src/oauth_http.rs`) is framework-agnostic — `(app, key, host, body) →
-    HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs` ahead of GraphQL:
+HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs` ahead of GraphQL:
     `GET /.well-known/oauth-authorization-server`, `POST /oauth/register`, `POST /oauth/token`.
     The consent page is a **web-app** route (`/app/oauth/authorize`), not an API one, so CloudFront
     sends `/oauth/*` to the API but must never send `/oauth/authorize` anywhere else — keep it out of
     that path space. `oauthAuthorizationRequest`/`approveOauthAuthorization` need a real `User`
     session (`mtu_`), never a `Requester`/`ApiToken`, and an `mtoa_` token can't reach GraphQL, so an
     MCP client can't approve further grants for itself. An authorization code is single-use: it is
-    deleted from `ephemeral_state` *before* anything else is validated, so a replay fails even with
+    deleted from `ephemeral_state` _before_ anything else is validated, so a replay fails even with
     the right PKCE verifier. Presenting an already-rotated refresh token revokes the whole grant
     (OAuth 2.1 reuse detection).
   - **`API_BASE_URL` is required in every deployment behind CloudFront** (set in `lambda_api.tf`):
@@ -797,7 +814,7 @@ local setup, and `SCHEMA.md` for the data model.
     theirs to see, and a superuser who can't list another user's grants has no use for a blind
     revoke either; disabling a user already stops every credential of theirs (verification runs
     `fetch_update_user_auth_info`), and re-enabling restores access. Revoking someone else's grant
-    fails with the *same* "not found" as a nonexistent id, so ids can't be probed. Token hashes and
+    fails with the _same_ "not found" as a nonexistent id, so ids can't be probed. Token hashes and
     the client id are never exposed — the redirect host is what identifies a client to a viewer.
 
 - **MCP interface (`api/src/mcp/`): `POST /mcp`, stateless JSON-RPC, tools that only ever run GraphQL.**
@@ -843,7 +860,7 @@ local setup, and `SCHEMA.md` for the data model.
   every `.await`.** The process environment is global and tests run in parallel, so a test that
   sets a var, releases its lock, and only then awaits leaves a window for another test to change
   it underneath. That failure is invisible locally and shows up in CI. `clippy::await_holding_lock`
-  objects to holding a *std* guard across an await — the answer is a tokio mutex, not a shorter
+  objects to holding a _std_ guard across an await — the answer is a tokio mutex, not a shorter
   critical section. See `mail::OVERRIDE_TO_ENV_LOCK` and `turnstile`'s `ENV_LOCK`.
 
 ## Deployment notes

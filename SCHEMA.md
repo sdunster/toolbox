@@ -34,16 +34,16 @@ absent attribute is what drops a row out of an index.
 
 ### `{prefix}_instance`
 
-| Attribute | Type | Role                  |
-| --------- | ---- | --------------------- |
+| Attribute | Type | Role                   |
+| --------- | ---- | ---------------------- |
 | `id`      | S    | Hash key (PK) — nanoid |
 | `slug`    | S    | GSI hash key           |
 
 **GSIs:**
 
-| GSI           | Hash key | Sort key | Projection | Purpose                                                                          |
-| ------------- | -------- | -------- | ---------- | --------------------------------------------------------------------------------- |
-| `slug-index`  | `slug`   | —        | KEYS_ONLY  | Resolve a URL slug (`/app/:slug`, `/submit/:slug`) to an instance id             |
+| GSI          | Hash key | Sort key | Projection | Purpose                                                              |
+| ------------ | -------- | -------- | ---------- | -------------------------------------------------------------------- |
+| `slug-index` | `slug`   | —        | KEYS_ONLY  | Resolve a URL slug (`/app/:slug`, `/submit/:slug`) to an instance id |
 
 `KEYS_ONLY` is deliberately minimal: the resolved id drives a separate `GetItem` for the full
 instance record, so projecting more into the index would just be wasted storage.
@@ -100,19 +100,19 @@ instance record, so projecting more into the index would just be wasted storage.
   - Inbound mail addressed to it is dropped the same way mail to no known
     instance is (logged, no ticket opened, no mail sent) — see
     `inbound::pipeline::process_raw_message`'s step 4.
-  `adminInstances`/`adminInstance` (superuser-only) deliberately do **not**
-  filter it — restoring a deleted instance is what those queries are for.
-  See "Known issues and risks" below for what this does *not* close: a
-  former member with a ticket id already in hand.
+    `adminInstances`/`adminInstance` (superuser-only) deliberately do **not**
+    filter it — restoring a deleted instance is what those queries are for.
+    See "Known issues and risks" below for what this does _not_ close: a
+    former member with a ticket id already in hand.
 
 ---
 
 ### `{prefix}_inbound_address`
 
-| Attribute     | Type | Role                                              |
-| ------------- | ---- | -------------------------------------------------- |
+| Attribute     | Type | Role                                                           |
+| ------------- | ---- | -------------------------------------------------------------- |
 | `address`     | S    | Hash key (PK) — lowercased full address or `*@domain` wildcard |
-| `instance_id` | S    | GSI hash key                                        |
+| `instance_id` | S    | GSI hash key                                                   |
 
 The hash key is a natural value, not an opaque id: inbound-mail routing does a direct `GetItem`
 on the lowercased, `+tag`-stripped recipient address, then falls back to `*@domain`. Making the
@@ -120,8 +120,8 @@ address itself the key means routing is a `GetItem`, not a `Query`.
 
 **GSIs:**
 
-| GSI                 | Hash key      | Sort key | Projection | Purpose                                                        |
-| ------------------- | ------------- | -------- | ---------- | ---------------------------------------------------------------- |
+| GSI                 | Hash key      | Sort key | Projection | Purpose                                                         |
+| ------------------- | ------------- | -------- | ---------- | --------------------------------------------------------------- |
 | `instance_id-index` | `instance_id` | —        | ALL        | Instance settings page: list every address owned by an instance |
 
 `ALL`: the settings UI renders `address`/`kind`/`created_at` directly from the list, and an
@@ -137,16 +137,16 @@ everything is negligible next to avoiding an N-way `BatchGetItem`.
 
 ### `{prefix}_user`
 
-| Attribute | Type | Role                  |
-| --------- | ---- | --------------------- |
+| Attribute | Type | Role                   |
+| --------- | ---- | ---------------------- |
 | `id`      | S    | Hash key (PK) — nanoid |
 | `email`   | S    | GSI hash key           |
 
 **GSIs:**
 
-| GSI            | Hash key | Sort key | Projection | Purpose                                                                    |
-| -------------- | -------- | -------- | ---------- | ---------------------------------------------------------------------------- |
-| `email-index`  | `email`  | —        | KEYS_ONLY  | Email-code login (`requestAuthCode`/`verifyAuthCode`): resolve email → user id |
+| GSI           | Hash key | Sort key | Projection | Purpose                                                                        |
+| ------------- | -------- | -------- | ---------- | ------------------------------------------------------------------------------ |
+| `email-index` | `email`  | —        | KEYS_ONLY  | Email-code login (`requestAuthCode`/`verifyAuthCode`): resolve email → user id |
 
 `KEYS_ONLY` for the same reason as `instance.slug-index` — the login path only needs the id to
 drive the next `GetItem`.
@@ -179,17 +179,17 @@ with this: no stored email contained uppercase when it was introduced.
 
 ### `{prefix}_membership`
 
-| Attribute     | Type | Role                  |
-| ------------- | ---- | --------------------- |
+| Attribute     | Type | Role                   |
+| ------------- | ---- | ---------------------- |
 | `id`          | S    | Hash key (PK) — nanoid |
 | `instance_id` | S    | GSI hash key           |
 | `user_id`     | S    | GSI hash key           |
 
 **GSIs:**
 
-| GSI                 | Hash key      | Sort key | Projection | Purpose                                                        |
-| ------------------- | ------------- | -------- | ---------- | ---------------------------------------------------------------- |
-| `instance_id-index` | `instance_id` | —        | ALL        | Instance settings page: list every member (and role) of an instance |
+| GSI                 | Hash key      | Sort key | Projection | Purpose                                                               |
+| ------------------- | ------------- | -------- | ---------- | --------------------------------------------------------------------- |
+| `instance_id-index` | `instance_id` | —        | ALL        | Instance settings page: list every member (and role) of an instance   |
 | `user_id-index`     | `user_id`     | —        | ALL        | `me` query / instance switcher: list every instance a user belongs to |
 
 `ALL` on both: a user typically belongs to a handful of instances, and an instance to a handful
@@ -211,28 +211,28 @@ of members, so rendering either list directly from the GSI beats an N-way `Batch
 
 ### `{prefix}_ticket`
 
-| Attribute            | Type | Role                                                                                   |
-| -------------------- | ---- | --------------------------------------------------------------------------------------- |
-| `id`                 | S    | Hash key (PK) — nanoid                                                                   |
-| `instance_status`    | S    | GSI hash key — `"{instance_id}#open"` \| `"{instance_id}#closed"` \| `"{instance_id}#deleted"`, always present |
-| `instance_visible`   | S    | Sparse GSI hash key — `"{instance_id}"`, present only when status != `deleted`          |
-| `instance_assignee`  | S    | Sparse GSI hash key — `"{instance_id}#{assignee_user_id}"`, present only when assigned and visible |
-| `last_activity_at`   | N    | GSI sort key (all three listing GSIs)                                                    |
-| `instance_number`    | S    | GSI hash key — `"{instance_id}#{number}"`, always present                                |
+| Attribute           | Type | Role                                                                                                           |
+| ------------------- | ---- | -------------------------------------------------------------------------------------------------------------- |
+| `id`                | S    | Hash key (PK) — nanoid                                                                                         |
+| `instance_status`   | S    | GSI hash key — `"{instance_id}#open"` \| `"{instance_id}#closed"` \| `"{instance_id}#deleted"`, always present |
+| `instance_visible`  | S    | Sparse GSI hash key — `"{instance_id}"`, present only when status != `deleted`                                 |
+| `instance_assignee` | S    | Sparse GSI hash key — `"{instance_id}#{assignee_user_id}"`, present only when assigned and visible             |
+| `last_activity_at`  | N    | GSI sort key (all three listing GSIs)                                                                          |
+| `instance_number`   | S    | GSI hash key — `"{instance_id}#{number}"`, always present                                                      |
 
 **GSIs:**
 
-| GSI                                          | Hash key             | Sort key            | Projection | Purpose                                                     |
-| --------------------------------------------- | --------------------- | -------------------- | ---------- | -------------------------------------------------------------- |
-| `instance_status-last_activity_at-index`      | `instance_status`     | `last_activity_at`   | ALL        | Open and Closed list pages, newest activity first             |
-| `instance_visible-last_activity_at-index`     | `instance_visible`    | `last_activity_at`   | ALL        | All list page (every non-deleted ticket)                      |
-| `instance_assignee-last_activity_at-index`    | `instance_assignee`   | `last_activity_at`   | ALL        | "Assigned to me" filter                                        |
-| `instance_number-index`                       | `instance_number`     | —                    | KEYS_ONLY  | Subject-tag resolution (`[#{slug}-{number}]`) during inbound-mail threading |
+| GSI                                        | Hash key            | Sort key           | Projection | Purpose                                                                     |
+| ------------------------------------------ | ------------------- | ------------------ | ---------- | --------------------------------------------------------------------------- |
+| `instance_status-last_activity_at-index`   | `instance_status`   | `last_activity_at` | ALL        | Open and Closed list pages, newest activity first                           |
+| `instance_visible-last_activity_at-index`  | `instance_visible`  | `last_activity_at` | ALL        | All list page (every non-deleted ticket)                                    |
+| `instance_assignee-last_activity_at-index` | `instance_assignee` | `last_activity_at` | ALL        | "Assigned to me" filter                                                     |
+| `instance_number-index`                    | `instance_number`   | —                  | KEYS_ONLY  | Subject-tag resolution (`[#{slug}-{number}]`) during inbound-mail threading |
 
 **The three composite marker attributes — `instance_status`, `instance_visible`,
 `instance_assignee` — are the whole listing story**, and per the house rule (omit, never
 `Null`) are written and `REMOVE`d, never nulled. DynamoDB only indexes an item into a GSI when
-the GSI's hash-key attribute is *present* on that item; writing an explicit `Null` would leave the
+the GSI's hash-key attribute is _present_ on that item; writing an explicit `Null` would leave the
 item indexed (with a null sort position) rather than dropping it out. Deleting a ticket removes
 `instance_visible` and `instance_assignee` and flips `instance_status` to `…#deleted` — one write
 drops the ticket out of every normal list while it stays queryable by id and by an explicit
@@ -267,8 +267,8 @@ gained by projecting more.
 
 ### `{prefix}_ticket_message`
 
-| Attribute        | Type | Role                  |
-| ---------------- | ---- | --------------------- |
+| Attribute        | Type | Role                   |
+| ---------------- | ---- | ---------------------- |
 | `id`             | S    | Hash key (PK) — nanoid |
 | `ticket_id`      | S    | GSI hash key           |
 | `created_at`     | N    | GSI sort key           |
@@ -276,10 +276,10 @@ gained by projecting more.
 
 **GSIs:**
 
-| GSI                             | Hash key         | Sort key     | Projection | Purpose                                                                |
-| -------------------------------- | ----------------- | ------------- | ---------- | -------------------------------------------------------------------------- |
-| `ticket_id-created_at-index`     | `ticket_id`       | `created_at`  | ALL        | Thread view: every message for a ticket, in order                        |
-| `rfc_message_id-index`           | `rfc_message_id`  | —             | KEYS_ONLY  | Inbound-mail threading: resolve `In-Reply-To`/`References` to the message (and ticket) it answers |
+| GSI                          | Hash key         | Sort key     | Projection | Purpose                                                                                           |
+| ---------------------------- | ---------------- | ------------ | ---------- | ------------------------------------------------------------------------------------------------- |
+| `ticket_id-created_at-index` | `ticket_id`      | `created_at` | ALL        | Thread view: every message for a ticket, in order                                                 |
+| `rfc_message_id-index`       | `rfc_message_id` | —            | KEYS_ONLY  | Inbound-mail threading: resolve `In-Reply-To`/`References` to the message (and ticket) it answers |
 
 `ALL` on `ticket_id-created_at-index`: the thread view renders `body_text`/`body_html`/
 `attachments` directly from the list, and a ticket's message count is small enough that
@@ -306,8 +306,8 @@ appending anything.
 ### `{prefix}_counter`
 
 | Attribute | Type | Role                                          |
-| --------- | ---- | ---------------------------------------------- |
-| `id`      | S    | Hash key (PK) — the instance id, not a nanoid  |
+| --------- | ---- | --------------------------------------------- |
+| `id`      | S    | Hash key (PK) — the instance id, not a nanoid |
 
 No GSIs. One counter row per instance; the row's `id` is the owning instance's id directly (not a
 separately generated nanoid), since the counter's whole purpose is a 1:1 relationship with an
@@ -353,8 +353,8 @@ invoice reservation rows above.
 
 ### `{prefix}_login_code`
 
-| Attribute | Type | Role                             |
-| --------- | ---- | ----------------------------------- |
+| Attribute | Type | Role                               |
+| --------- | ---- | ---------------------------------- |
 | `email`   | S    | Hash key (PK) — the address itself |
 
 No GSIs. Ephemeral: `ttl { attribute_name = "expires_at" }`, no deletion protection, no PITR — a
@@ -381,9 +381,9 @@ on this table, so a login code requested as `Bob@Example.com` is found again by
 
 ### `{prefix}_user_token`
 
-| Attribute    | Type | Role                  |
-| ------------ | ---- | --------------------- |
-| `id`         | S    | Hash key (PK) — nanoid |
+| Attribute | Type | Role                   |
+| --------- | ---- | ---------------------- |
+| `id`      | S    | Hash key (PK) — nanoid |
 
 **No GSIs.** The token string carries its own row id (`mtu_{id}.{secret}`), so verification
 (`auth::verify_token`'s `mtu_` branch) is a strongly consistent `GetItem` on `id` followed by a
@@ -406,16 +406,16 @@ request with no GSI eventual-consistency window.
 One row per OAuth client a user has authorized for the MCP interface (`oauth.rs`). A grant is the
 unit of revocation: rotating the access or refresh token rewrites the same row.
 
-| Attribute | Type | Role                    |
-| --------- | ---- | ----------------------- |
-| `id`      | S    | Hash key (PK) — nanoid  |
-| `user_id` | S    | GSI hash key            |
+| Attribute | Type | Role                   |
+| --------- | ---- | ---------------------- |
+| `id`      | S    | Hash key (PK) — nanoid |
+| `user_id` | S    | GSI hash key           |
 
 **GSIs:**
 
-| GSI             | Hash key  | Sort key | Projection | Purpose                          |
-| --------------- | --------- | -------- | ---------- | -------------------------------- |
-| `user_id-index` | `user_id` | —        | ALL        | A user's "connected apps" list   |
+| GSI             | Hash key  | Sort key | Projection | Purpose                        |
+| --------------- | --------- | -------- | ---------- | ------------------------------ |
+| `user_id-index` | `user_id` | —        | ALL        | A user's "connected apps" list |
 
 **Non-obvious attributes:**
 
@@ -442,16 +442,16 @@ Instance-scoped integration credentials, format `mta_{id}.{secret}`, authorising
 `submitVerifiedTicket` for `instance_id` — see `auth::AuthInfo::ApiToken`'s doc comment and
 CLAUDE.md's "API tokens" house rule.
 
-| Attribute     | Type | Role                  |
-| ------------- | ---- | --------------------- |
+| Attribute     | Type | Role                   |
+| ------------- | ---- | ---------------------- |
 | `id`          | S    | Hash key (PK) — nanoid |
 | `instance_id` | S    | GSI hash key           |
 
 **GSIs:**
 
-| GSI                 | Hash key      | Sort key | Projection | Purpose                              |
-| ------------------- | ------------- | -------- | ---------- | ------------------------------------- |
-| `instance_id-index` | `instance_id` | —        | ALL        | The token management page's list      |
+| GSI                 | Hash key      | Sort key | Projection | Purpose                          |
+| ------------------- | ------------- | -------- | ---------- | -------------------------------- |
+| `instance_id-index` | `instance_id` | —        | ALL        | The token management page's list |
 
 **No `token_hash` GSI, same as `user_token` above.** The token string carries its own
 row id (`mta_{id}.{secret}`, not just an opaque secret), so verification (`auth::verify_token`'s
@@ -464,7 +464,7 @@ promise.
 **Non-obvious attributes:**
 
 - `name` (S) — an admin-chosen label ("Zendesk sync"), shown on the management page
-- `token_hash` (S) — sha256 of the *full* token string (`mta_{id}.{secret}`), never the secret
+- `token_hash` (S) — sha256 of the _full_ token string (`mta_{id}.{secret}`), never the secret
   alone and never the secret itself, which exists in full only at issuance
 - `enabled` (BOOL) — always written (unlike most bool flags in this schema, this is not an
   omit-optional-attributes presence marker); `updateApiToken` flips it, and `verify_token` checks
@@ -482,16 +482,16 @@ credential — an external service configures it once and keeps using it. Revoca
 
 ### `{prefix}_webauthn_credential`
 
-| Attribute | Type | Role                  |
-| --------- | ---- | --------------------- |
+| Attribute | Type | Role                   |
+| --------- | ---- | ---------------------- |
 | `id`      | S    | Hash key (PK) — nanoid |
 | `user_id` | S    | GSI hash key           |
 
 **GSIs:**
 
-| GSI               | Hash key  | Sort key | Projection | Purpose                                                          |
-| ----------------- | --------- | -------- | ---------- | -------------------------------------------------------------------- |
-| `user_id-index`   | `user_id` | —        | ALL        | Passkey login (discoverable-credential flow) and the settings page's passkey list |
+| GSI             | Hash key  | Sort key | Projection | Purpose                                                                           |
+| --------------- | --------- | -------- | ---------- | --------------------------------------------------------------------------------- |
+| `user_id-index` | `user_id` | —        | ALL        | Passkey login (discoverable-credential flow) and the settings page's passkey list |
 
 `ALL`: both call sites need the full serialized credential (not just its id) — the login flow to
 verify a signature, the settings page to render each passkey's metadata.
@@ -511,16 +511,16 @@ verify a signature, the settings page to render each passkey's metadata.
 A client/job a finance instance bills against — the first finance-only table. See CLAUDE.md's
 "Finance" house rule. Billable items (below) and invoices (a later PR) each reference a project by id.
 
-| Attribute     | Type | Role                  |
-| ------------- | ---- | --------------------- |
+| Attribute     | Type | Role                   |
+| ------------- | ---- | ---------------------- |
 | `id`          | S    | Hash key (PK) — nanoid |
 | `instance_id` | S    | GSI hash key           |
 
 **GSIs:**
 
 | GSI                 | Hash key      | Sort key | Projection | Purpose                              |
-| ------------------- | ------------- | -------- | ---------- | ------------------------------------- |
-| `instance_id-index` | `instance_id` | —        | ALL        | The projects list page's data source  |
+| ------------------- | ------------- | -------- | ---------- | ------------------------------------ |
+| `instance_id-index` | `instance_id` | —        | ALL        | The projects list page's data source |
 
 `ALL`, unpaginated read (`list_projects_by_instance`) — same reasoning as `inbound_address`/
 `api_token`'s `instance_id-index`: an instance's clients/jobs are low-cardinality, not a
@@ -557,15 +557,15 @@ no access (they don't pass `Member`) — the same superuser boundary tickets hav
 
 Who a finance instance bills: one row per client, shared by all of that client's projects.
 
-| Attribute     | Type | Role                     |
-| ------------- | ---- | ------------------------ |
-| `id`          | S    | Hash key (PK) — nanoid   |
-| `instance_id` | S    | GSI hash key             |
+| Attribute     | Type | Role                   |
+| ------------- | ---- | ---------------------- |
+| `id`          | S    | Hash key (PK) — nanoid |
+| `instance_id` | S    | GSI hash key           |
 
 **GSIs:**
 
-| GSI                 | Hash key      | Sort key | Projection | Purpose                              |
-| ------------------- | ------------- | -------- | ---------- | ------------------------------------- |
+| GSI                 | Hash key      | Sort key | Projection | Purpose                                |
+| ------------------- | ------------- | -------- | ---------- | -------------------------------------- |
 | `instance_id-index` | `instance_id` | —        | ALL        | The clients list and the client picker |
 
 `ALL`, unpaginated (`list_clients_by_instance`) — same reasoning as `project`'s.
@@ -652,10 +652,10 @@ write; `NOT_FOUND` for a missing row and one in another instance alike; superuse
 One day's exchange rate for one currency pair of a household instance, loaded from the Reserve
 Bank of Australia's table F11.1 (see CLAUDE.md's "Household" entry). Household-only.
 
-| Attribute | Type | Role                                                       |
-| --------- | ---- | ---------------------------------------------------------- |
-| `id`      | S    | Hash key (PK) — `{instance_id}#{pair}#{date}`              |
-| `series`  | S    | GSI hash key — `{instance_id}#{pair}`                      |
+| Attribute | Type | Role                                                         |
+| --------- | ---- | ------------------------------------------------------------ |
+| `id`      | S    | Hash key (PK) — `{instance_id}#{pair}#{date}`                |
+| `series`  | S    | GSI hash key — `{instance_id}#{pair}`                        |
 | `date`    | S    | GSI sort key — `YYYY-MM-DD` (a DynamoDB reserved word: `#d`) |
 
 **GSIs:** `series-date-index` (hash `series`, range `date`, ALL) — the on-or-before lookup (`date <=
@@ -680,11 +680,11 @@ One bank export imported into one household account (see CLAUDE.md's "Household"
 Household-only. Written `importing` when the import starts; finishing adds the result and sets
 `complete`. Never deleted.
 
-| Attribute     | Type | Role                                     |
-| ------------- | ---- | ---------------------------------------- |
-| `id`          | S    | Hash key (PK)                            |
-| `instance_id` | S    | GSI hash key                             |
-| `created_at`  | N    | GSI sort key — Unix seconds              |
+| Attribute     | Type | Role                        |
+| ------------- | ---- | --------------------------- |
+| `id`          | S    | Hash key (PK)               |
+| `instance_id` | S    | GSI hash key                |
+| `created_at`  | N    | GSI sort key — Unix seconds |
 
 **GSIs:** `instance_id-created_at-index` (ALL) — an instance's imports, newest first.
 
@@ -709,11 +709,11 @@ Household-only. Written `importing` when the import starts; finishing adds the r
 
 Every data row of an imported file, verbatim — the evidence behind each transaction. Never edited.
 
-| Attribute  | Type | Role                                   |
-| ---------- | ---- | -------------------------------------- |
+| Attribute  | Type | Role                                      |
+| ---------- | ---- | ----------------------------------------- |
 | `id`       | S    | Hash key (PK) — `{batch_id}#{line_no:06}` |
-| `batch_id` | S    | GSI hash key                           |
-| `line_no`  | N    | GSI sort key — the header is line 1    |
+| `batch_id` | S    | GSI hash key                              |
+| `line_no`  | N    | GSI sort key — the header is line 1       |
 
 **GSIs:** `batch_id-line_no-index` (ALL) — a batch's rows in file order.
 
@@ -727,12 +727,12 @@ key is deterministic, so a resumed import rewrites the same rows.
 One canonical, deduplicated transaction: what the bank's export says. Never edited (enrichment
 will live beside these fields).
 
-| Attribute     | Type | Role                                          |
-| ------------- | ---- | --------------------------------------------- |
-| `id`          | S    | Hash key (PK)                                 |
-| `account_id`  | S    | GSI hash key                                  |
-| `instance_id` | S    | GSI hash key                                  |
-| `posted_key`  | S    | GSI sort key — `{posted_date}#{seq:04}`       |
+| Attribute     | Type | Role                                    |
+| ------------- | ---- | --------------------------------------- |
+| `id`          | S    | Hash key (PK)                           |
+| `account_id`  | S    | GSI hash key                            |
+| `instance_id` | S    | GSI hash key                            |
+| `posted_key`  | S    | GSI sort key — `{posted_date}#{seq:04}` |
 
 **GSIs:** `account_id-posted_key-index` and `instance_id-posted_key-index` (both ALL) — listings by
 date, and an account's nearest transaction before/after a date (reconciliation).
@@ -750,7 +750,8 @@ date, and an account's nearest transaction before/after a date (reconciliation).
 - `batch_id` (S), `line_no` (N) — the import that first wrote it, and where.
 - `enrichment` (S, JSON, absent while empty) — what the transaction means: `kind`, `category`,
   `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `event`, and `prov`
-  (per field: `source` `rule`|`llm`|`human`, `confidence` 0–100, `confirmed`). The only part of
+  (per field: `source` `rule`|`llm`|`human`, `confidence` 0–100, `confirmed`, and `rule_id` when a
+  rule set it). The only part of
   the row that changes after import. `enrichment_version` (N, absent until the first write) —
   bumped by every enrichment write, which is conditioned on it.
 - `superseded_at` (N), `superseded_by` (S, a conflict id) — set when a conflict's resolution
@@ -778,11 +779,11 @@ Uniqueness reservations, each written in one transaction with what it reserves
 What a statement import couldn't settle on its own, until a member resolves it (see CLAUDE.md's
 "Household" entry). Never deleted; resolving is one-way.
 
-| Attribute     | Type | Role                                                       |
-| ------------- | ---- | ---------------------------------------------------------- |
+| Attribute     | Type | Role                                                               |
+| ------------- | ---- | ------------------------------------------------------------------ |
 | `id`          | S    | Hash key (PK) — `{batch_id}#{posted_date}` or `{batch_id}#balance` |
-| `instance_id` | S    | GSI hash key                                               |
-| `created_at`  | N    | GSI sort key — Unix seconds                                |
+| `instance_id` | S    | GSI hash key                                                       |
+| `created_at`  | N    | GSI sort key — Unix seconds                                        |
 
 **GSIs:** `instance_id-created_at-index` (ALL) — an instance's conflicts, newest first.
 
@@ -817,6 +818,29 @@ ignoring case, checked by the resolver, not by a condition. `created_at`, `updat
 
 ---
 
+### `{prefix}_household_rule`
+
+"Transactions like this mean that": applied by code to new imports and on demand
+(`household/rules.rs`). Disabled, never deleted.
+
+| Attribute     | Type | Role          |
+| ------------- | ---- | ------------- |
+| `id`          | S    | Hash key (PK) |
+| `instance_id` | S    | GSI hash key  |
+
+**GSIs:** `instance_id-index` (ALL) — every rule of one instance (at most 500).
+
+**Non-obvious attributes:**
+
+- `name` (S, a reserved word: alias it); `priority` (N) — lower runs first, and per field the
+  first matching rule wins; `disabled` (BOOL, only ever written `true`).
+- `matcher` (S, JSON `db::RuleMatch`) — `description_contains`, `bank_txn_type`, `bank_category`
+  (all normalised like `household_txn.description_norm`), `account_id`, `amount_min_cents`,
+  `amount_max_cents`; absent keys aren't conditions.
+- `set_values` (S, JSON `db::EnrichmentPatch`) — the enrichment values it sets.
+
+---
+
 ### `{prefix}_household_enrichment_event`
 
 Append-only history of every change to a transaction's enrichment, written in the same
@@ -845,10 +869,10 @@ A closing balance someone read off a statement for one household account on one 
 CLAUDE.md's "Household" entry). Whether it agrees with the transactions is derived on read, never
 stored. The one household table with a delete.
 
-| Attribute     | Type | Role                                         |
-| ------------- | ---- | -------------------------------------------- |
-| `id`          | S    | Hash key (PK) — `{account_id}#{date}`        |
-| `instance_id` | S    | GSI hash key                                 |
+| Attribute     | Type | Role                                          |
+| ------------- | ---- | --------------------------------------------- |
+| `id`          | S    | Hash key (PK) — `{account_id}#{date}`         |
+| `instance_id` | S    | GSI hash key                                  |
 | `date`        | S    | GSI sort key — `YYYY-MM-DD` (a reserved word) |
 
 **GSIs:** `instance_id-date-index` (ALL) — an instance's balance checks, oldest date first.
@@ -867,18 +891,18 @@ stored. The one household table with a delete.
 One line of work recorded against a project, later collected onto an invoice. See CLAUDE.md's
 "Finance" house rule for the money rules.
 
-| Attribute     | Type | Role                                   |
-| ------------- | ---- | -------------------------------------- |
-| `id`          | S    | Hash key (PK) — nanoid                 |
+| Attribute     | Type | Role                                         |
+| ------------- | ---- | -------------------------------------------- |
+| `id`          | S    | Hash key (PK) — nanoid                       |
 | `instance_id` | S    | GSI hash key (denormalised from the project) |
-| `project_id`  | S    | GSI hash key                           |
-| `date`        | S    | GSI sort key — `YYYY-MM-DD`            |
+| `project_id`  | S    | GSI hash key                                 |
+| `date`        | S    | GSI sort key — `YYYY-MM-DD`                  |
 
 **GSIs:**
 
-| GSI                      | Hash key      | Sort key | Projection | Purpose                             |
-| ------------------------ | ------------- | -------- | ---------- | ----------------------------------- |
-| `instance_id-date-index` | `instance_id` | `date`   | ALL        | The instance-wide billable items list |
+| GSI                      | Hash key      | Sort key | Projection | Purpose                                                            |
+| ------------------------ | ------------- | -------- | ---------- | ------------------------------------------------------------------ |
+| `instance_id-date-index` | `instance_id` | `date`   | ALL        | The instance-wide billable items list                              |
 | `project_id-date-index`  | `project_id`  | `date`   | ALL        | One project's items (project page; the pool an invoice draws from) |
 
 Both are read newest `date` first (`ScanIndexForward = false`), keyset-paginated with a
@@ -918,7 +942,7 @@ page is full or the index is exhausted, and `billable_items_dynamodb_local.rs` p
   with the owning `{prefix}_invoice` row's `item_ids` — see that table's entry below. `delete`
   stays conditional on `attribute_not_exists(invoice_id)` regardless of the invoice's own status
   (an item on any invoice, draft or finalized, can't be deleted); `update` is conditional on either
-  that (unbilled) or, when the item is on a *draft* invoice, on the invoice still being a draft
+  that (unbilled) or, when the item is on a _draft_ invoice, on the invoice still being a draft
   (checked atomically in the same transaction that bumps the invoice's `version` — see
   `db::Handler::update_billable_item`'s doc comment).
 - `gst_free` (Bool) — only ever written `true`; no GST on this line even when the instance is
@@ -942,19 +966,19 @@ no access.
 A project's billable items collected for billing — see CLAUDE.md's "Finance" house rule for the
 domain rules (snapshot-on-finalize, strict finality, the transactional attach/detach machinery).
 
-| Attribute     | Type | Role                                          |
-| ------------- | ---- | ---------------------------------------------- |
-| `id`          | S    | Hash key (PK) — nanoid                          |
-| `instance_id` | S    | GSI hash key                                    |
-| `project_id`  | S    | GSI hash key                                    |
-| `list_key`    | S    | GSI sort key (both GSIs)                        |
+| Attribute     | Type | Role                     |
+| ------------- | ---- | ------------------------ |
+| `id`          | S    | Hash key (PK) — nanoid   |
+| `instance_id` | S    | GSI hash key             |
+| `project_id`  | S    | GSI hash key             |
+| `list_key`    | S    | GSI sort key (both GSIs) |
 
 **GSIs:**
 
-| GSI                          | Hash key      | Sort key   | Projection | Purpose                                   |
-| ---------------------------- | ------------- | ---------- | ---------- | ------------------------------------------ |
-| `instance_id-list_key-index` | `instance_id` | `list_key` | ALL        | The instance-wide invoices list            |
-| `project_id-list_key-index`  | `project_id`  | `list_key` | ALL        | One project's invoices (project page)      |
+| GSI                          | Hash key      | Sort key   | Projection | Purpose                               |
+| ---------------------------- | ------------- | ---------- | ---------- | ------------------------------------- |
+| `instance_id-list_key-index` | `instance_id` | `list_key` | ALL        | The instance-wide invoices list       |
+| `project_id-list_key-index`  | `project_id`  | `list_key` | ALL        | One project's invoices (project page) |
 
 `list_key` orders invoices by **issue date**, so an imported invoice dated last year lands where it
 belongs rather than at the top: `{issue_date}#{number:010}` once finalized
@@ -981,7 +1005,7 @@ attribute names in an `Item`/`Key`/`ExclusiveStartKey` map need no alias, same e
   (`update_billable_item`'s transactional path) — so a `finalizeInvoice` that read a `version`
   before either kind of change fails its own conditional write cleanly instead of freezing a
   snapshot that's already stale. See "Known issues and risks" for the gap this (deliberately)
-  still leaves in the *numbering*, not in `version` itself.
+  still leaves in the _numbering_, not in `version` itself.
 - `item_ids` (SS) — the authoritative set of items on this invoice; absent (empty) is the only way
   a String Set represents "no items". `createInvoice` requires at least one item to start with (existing or new), but
   `removeInvoiceItems` may empty a draft afterward (finalizing one is refused instead). Every
@@ -1014,7 +1038,7 @@ attribute names in an `Item`/`Key`/`ExclusiveStartKey` map need no alias, same e
   never printed on the invoice itself.
 - `pdf_s3_key` (S) — optional; absent until `downloadInvoicePdf` has rendered this invoice's PDF at
   least once. Set exactly once, by `db::Handler::set_invoice_pdf_key` (condition `status =
-  finalized`), to `invoices/{instance_id}/{id}/Invoice-{displayNumber}.pdf` — see `storage.rs`'s
+finalized`), to `invoices/{instance_id}/{id}/Invoice-{displayNumber}.pdf` — see `storage.rs`'s
   key-layout doc comment. Rendering is deterministic from `snapshot` (content, layout and page
   count — not quite the file's raw bytes; see `api/src/finance/pdf.rs`'s doc comment for why),
   so this is an unconditional `SET`, not an `attribute_not_exists` guard: a concurrent
@@ -1075,19 +1099,19 @@ An adjustment/credit note against one finalized invoice — see CLAUDE.md's "Due
 credit notes" house rule. Never updated after it's issued, except to cache its PDF key and record a
 send; never deleted.
 
-| Attribute     | Type | Role                                   |
-| ------------- | ---- | -------------------------------------- |
-| `id`          | S    | Hash key (PK) — nanoid                 |
-| `instance_id` | S    | GSI hash key                           |
-| `invoice_id`  | S    | GSI hash key                           |
-| `list_key`    | S    | GSI sort key (both GSIs)               |
+| Attribute     | Type | Role                     |
+| ------------- | ---- | ------------------------ |
+| `id`          | S    | Hash key (PK) — nanoid   |
+| `instance_id` | S    | GSI hash key             |
+| `invoice_id`  | S    | GSI hash key             |
+| `list_key`    | S    | GSI sort key (both GSIs) |
 
 **GSIs:**
 
 | GSI                          | Hash key      | Sort key   | Projection | Purpose                                        |
 | ---------------------------- | ------------- | ---------- | ---------- | ---------------------------------------------- |
 | `instance_id-list_key-index` | `instance_id` | `list_key` | ALL        | The instance-wide list; reports and CSV export |
-| `invoice_id-list_key-index`  | `invoice_id`  | `list_key` | ALL        | One invoice's credit notes (the invoice page)   |
+| `invoice_id-list_key-index`  | `invoice_id`  | `list_key` | ALL        | One invoice's credit notes (the invoice page)  |
 
 `list_key` is `{issue_date}#{number:010}`, as for a finalized invoice.
 
@@ -1123,10 +1147,10 @@ What SES reported for one recipient of one customer-facing ticket message — se
 mail delivery tracking". Written only by the worker Lambda (`ticket_delivery::apply`), as an
 upsert conditioned on `delivery_rank`, so status only moves forward. Never deleted.
 
-| Attribute   | Type | Role                                             |
-| ----------- | ---- | ------------------------------------------------ |
-| `id`        | S    | Hash key (PK) — `{ses_message_id}#{email}`       |
-| `ticket_id` | S    | GSI hash key                                     |
+| Attribute   | Type | Role                                       |
+| ----------- | ---- | ------------------------------------------ |
+| `id`        | S    | Hash key (PK) — `{ses_message_id}#{email}` |
+| `ticket_id` | S    | GSI hash key                               |
 
 **GSIs:**
 
@@ -1170,9 +1194,9 @@ replaced whole by each save (`Put` conditioned on `#status = :draft`), deletable
 
 **GSIs:**
 
-| GSI                            | Hash key      | Sort key     | Projection | Purpose                                     |
-| ------------------------------ | ------------- | ------------ | ---------- | ------------------------------------------- |
-| `instance_id-created_at-index` | `instance_id` | `created_at` | ALL        | The Broadcast page's history, newest first  |
+| GSI                            | Hash key      | Sort key     | Projection | Purpose                                    |
+| ------------------------------ | ------------- | ------------ | ---------- | ------------------------------------------ |
+| `instance_id-created_at-index` | `instance_id` | `created_at` | ALL        | The Broadcast page's history, newest first |
 
 **Non-obvious attributes:**
 
@@ -1223,18 +1247,18 @@ Money a finance instance spent — a purchase, or a cents-per-km vehicle trip �
 one of its projects. See CLAUDE.md's "Expenses" house rule. Linked to an invoice only indirectly,
 through the billable item `rebillExpense` makes from it.
 
-| Attribute     | Type | Role                                   |
-| ------------- | ---- | -------------------------------------- |
-| `id`          | S    | Hash key (PK) — nanoid                 |
-| `instance_id` | S    | GSI hash key                           |
-| `project_id`  | S    | GSI hash key — **optional**            |
-| `date`        | S    | GSI sort key — `YYYY-MM-DD`            |
+| Attribute     | Type | Role                        |
+| ------------- | ---- | --------------------------- |
+| `id`          | S    | Hash key (PK) — nanoid      |
+| `instance_id` | S    | GSI hash key                |
+| `project_id`  | S    | GSI hash key — **optional** |
+| `date`        | S    | GSI sort key — `YYYY-MM-DD` |
 
 **GSIs:**
 
-| GSI                      | Hash key      | Sort key | Projection | Purpose                             |
-| ------------------------ | ------------- | -------- | ---------- | ----------------------------------- |
-| `instance_id-date-index` | `instance_id` | `date`   | ALL        | The expenses page; the per-person financial-year km total (`date BETWEEN`) |
+| GSI                      | Hash key      | Sort key | Projection | Purpose                                                                                                   |
+| ------------------------ | ------------- | -------- | ---------- | --------------------------------------------------------------------------------------------------------- |
+| `instance_id-date-index` | `instance_id` | `date`   | ALL        | The expenses page; the per-person financial-year km total (`date BETWEEN`)                                |
 | `project_id-date-index`  | `project_id`  | `date`   | ALL        | One project's expenses. **Sparse**: an expense with no project has no `project_id` and never appears here |
 
 Read and paginated exactly like `billable_item`'s (newest first, `{date}:{id}` cursor). The
@@ -1269,7 +1293,7 @@ created_by_user_id = :me`) — bounded by one person's trips in one year.
 - `rate_cents_per_km` (N) — trips only; the ATO rate for the trip date's financial year
   (`finance::vehicle::ATO_RATES`), looked up on every write and stored, so a later table change
   never alters a saved trip. A trip's amount is **not stored** — derived as round-half-up(`distance
-  × rate / 10`) on read.
+× rate / 10`) on read.
 - `description` (S) — optional for a purchase; required for a trip (its business purpose). ≤ 2000.
 - `project_id` (S) — optional; absent (never `Null`) when the expense isn't for a project.
 - `brand_id` (S) — optional (absent = the default brand); set directly, independent of the
@@ -1293,7 +1317,7 @@ get no access. An archived project takes no new expenses, but one already on it 
 ### `{prefix}_email_suppression`
 
 | Attribute | Type | Role                                                              |
-| --------- | ---- | ------------------------------------------------------------------- |
+| --------- | ---- | ----------------------------------------------------------------- |
 | `id`      | S    | Hash key (PK) — the lowercased email address itself, not a nanoid |
 
 No GSIs. Durable (deletion protection, 35-day PITR). Addresses Toolbox has stopped mailing because
@@ -1309,7 +1333,7 @@ remove`).
 
 **Non-obvious attributes:**
 
-- `reason` (S) — `hard_bounce` | `complaint`. Written with `if_not_exists`: the *first* event
+- `reason` (S) — `hard_bounce` | `complaint`. Written with `if_not_exists`: the _first_ event
   wins, so a complaint stays a complaint after SES starts bouncing the address as
   `OnAccountSuppressionList`.
 - `detail` (S) — absent when SES gave none; the first event's bounce sub-type, SMTP status and
@@ -1323,12 +1347,12 @@ remove`).
 
 ### `{prefix}_ephemeral_state`
 
-| Attribute | Type | Role                                                                   |
-| --------- | ---- | ------------------------------------------------------------------------ |
+| Attribute | Type | Role                                                                                                                    |
+| --------- | ---- | ----------------------------------------------------------------------------------------------------------------------- |
 | `id`      | S    | Hash key (PK) — a random nanoid for WebAuthn challenges; a deterministic, hash-derived string for the two `kind`s below |
 
 No GSIs. Ephemeral: `ttl { attribute_name = "expires_at" }`, no deletion protection, no PITR.
-Generic key/value store, namespaced by a `kind` discriminator that is deliberately *not* a GSI
+Generic key/value store, namespaced by a `kind` discriminator that is deliberately _not_ a GSI
 key — every access pattern here is a `GetItem` by `id` (the opaque token/challenge handed to the
 client, or a value the caller can recompute), never a scan or query by kind. Backs:
 
@@ -1344,7 +1368,7 @@ client, or a value the caller can recompute), never a scan or query by kind. Bac
   second request for the same pair reuses this same slot, which is what makes the 30s resend rate
   limit a single-row read, mirroring `login_code`.
 - The requester submit-token flow's short-lived, single-purpose capability token (`kind:
-  "submit_token"`), scoped to `{email, instance_id}` and only usable for `submitTicket`. `id` is
+"submit_token"`), scoped to `{email, instance_id}` and only usable for `submitTicket`. `id` is
   likewise deterministic, derived from the token's own sha256 hash (folded into the row id rather
   than embedding a separate id in the token, since there is no listing access pattern to
   support).
@@ -1359,13 +1383,13 @@ client, or a value the caller can recompute), never a scan or query by kind. Bac
 
 ### `{prefix}_processed_message`
 
-| Attribute        | Type | Role                                         |
-| ----------------- | ---- | ----------------------------------------------- |
-| `ses_message_id`  | S    | Hash key (PK) — SES's own message id, not a nanoid |
+| Attribute        | Type | Role                                               |
+| ---------------- | ---- | -------------------------------------------------- |
+| `ses_message_id` | S    | Hash key (PK) — SES's own message id, not a nanoid |
 
 No GSIs. Ephemeral: `ttl { attribute_name = "expires_at" }`, no deletion protection, no PITR.
 Inbound-mail idempotency: one row per SES message id, written with a conditional `PutItem`
-(`attribute_not_exists(ses_message_id)`) *before* any other processing — a duplicate SQS
+(`attribute_not_exists(ses_message_id)`) _before_ any other processing — a duplicate SQS
 delivery of the same message finds the condition already failed and exits cleanly instead of
 creating a second ticket or reply. See "Known issues and risks" below for the window this does
 and does not close.
@@ -1402,7 +1426,7 @@ The obvious-looking implementation — `GetItem` the counter row, add 1 in appli
 processing two new messages for the same instance at (nearly) the same time can both read
 `next_ticket_number = 41`, both compute 42, and both write 42. The result is two tickets sharing
 one `[#{slug}-42]` subject tag and one `instance_number` GSI value — which breaks
-`instance_number-index` lookups (an exact-match query is supposed to resolve to *one* ticket) and
+`instance_number-index` lookups (an exact-match query is supposed to resolve to _one_ ticket) and
 produces a confusing subject collision for the two requesters involved.
 
 The fix is what this table exists for: `UpdateItem` with `ADD next_ticket_number :one` and
@@ -1414,7 +1438,7 @@ if one ever does, that is the bug to look for first.
 #### `counter` — finalizing an invoice can leave a gap in the numbering, never a duplicate
 
 `finalizeInvoice`'s algorithm allocates `last_invoice_number` (the same atomic `ADD`, same
-gap-not-duplicate guarantee as `next_ticket_number` above) *before* it knows whether the
+gap-not-duplicate guarantee as `next_ticket_number` above) _before_ it knows whether the
 conditional `UpdateItem` that actually finalizes the invoice will succeed. If that write's
 condition fails — the draft's `version` no longer matches, because another edit or another
 finalize attempt raced this one and won — the number that was just allocated is never written onto
@@ -1422,7 +1446,7 @@ any invoice: it is permanently skipped, and the caller sees `CONFLICT` ("invoice
 An explicit `finalizeInvoice(number:)` has no such gap: its number isn't taken from the counter,
 and the reservation row is written in the same transaction as the invoice, so a failed finalize
 leaves that number free for a retry.
-This is a deliberate trade, not a bug to fix: allocating the number only *after* confirming the
+This is a deliberate trade, not a bug to fix: allocating the number only _after_ confirming the
 write would succeed would need either a second round trip inside the same logical operation (its
 own new race) or folding the counter `ADD` into the same transaction as the invoice write, and
 `ADD`ing a shared per-instance counter inside a transaction would serialize every concurrent
@@ -1441,13 +1465,13 @@ at-least-once queue redelivering before the first invocation finishes, or two in
 raised `batch_size`) will have exactly one `PutItem` succeed, and the loser exits without touching
 `ticket`/`ticket_message`. That is a real, load-bearing guarantee, not a false one.
 
-What it does *not* guard against: the row is written before step 6 ("Store") completes, so a
-Lambda that crashes (times out, OOMs, is killed) *after* the `PutItem` succeeds but *before* the
+What it does _not_ guard against: the row is written before step 6 ("Store") completes, so a
+Lambda that crashes (times out, OOMs, is killed) _after_ the `PutItem` succeeds but _before_ the
 `ticket_message` is stored will leave `processed_message` marked as processed for a message that
 was, from the requester's point of view, silently dropped. SQS's retry will not help — the
 idempotency check itself will reject the retry. This is the inverse failure mode from the one the
 table is designed to prevent, and is an inherent tension in "mark done first, then do the work":
-marking done *after* the work closes this gap but reopens the original race (a second delivery
+marking done _after_ the work closes this gap but reopens the original race (a second delivery
 arriving mid-processing would not yet see the row). A durable fix needs a two-phase state (e.g. a
 `processing` marker with its own short TTL, promoted to permanent only after the ticket write
 commits, with a periodic sweep re-driving anything stuck in `processing` past its TTL) — not
@@ -1458,9 +1482,9 @@ about it rather than inheriting the simple version by default.
 
 `User.memberships` filtering out deleted instances (see the `deleted`
 attribute's entry above) keeps a former member's instance switcher clean, but
-it is a *listing* filter, not an access-control check baked into every
+it is a _listing_ filter, not an access-control check baked into every
 resolver. `Query.ticket(id)`/`Ticket.messages` authorize by checking
-`is_member(memberships, ticket.instance_id)` against the caller's *current*
+`is_member(memberships, ticket.instance_id)` against the caller's _current_
 membership list — and that list is computed fresh, from `membership`, on
 every request (`auth::fetch_update_user_auth_info`), independent of whether
 the instance itself is deleted. So a member of a deleted instance who already
@@ -1490,7 +1514,7 @@ succeeding with the same `slug`. Two options were on the table:
    `PutItem` (`attribute_not_exists(id)`) on the primary key itself enforces uniqueness for real.
    Rejected: `id` is the stable foreign key every other table references (`inbound_address`,
    `membership`, and eventually `ticket`), and slugs are expected to be editable (`instance
-   update`/a future settings-page rename). A scheme that ties `id` to the *current* slug breaks the
+update`/a future settings-page rename). A scheme that ties `id` to the _current_ slug breaks the
    moment a slug is renamed — either the id would have to change too (impossible; everything else
    already points at the old one) or the id/slug relationship silently stops being enforced after
    the first rename, which is worse than not enforcing it at all.
@@ -1523,7 +1547,7 @@ instance_assignee`) needs to happen in a single `UpdateItem` call so it is atomi
 reader's point of view — DynamoDB does not offer a multi-attribute "all or nothing across two
 calls" primitive short of a transaction. As long as every write path that touches more than one
 of these three attributes does so in one `UpdateItem`, this is not a real gap (DynamoDB guarantees
-atomicity within a single item's `UpdateItem`). It is called out here as a *discipline* risk
+atomicity within a single item's `UpdateItem`). It is called out here as a _discipline_ risk
 rather than a DynamoDB limitation: a future write path that updates `instance_status` in one call
 and `instance_visible` in a second, for expedience, would reintroduce exactly this race under a
 crash between the two calls. Code review on any new ticket-mutating resolver should check this.
@@ -1544,7 +1568,7 @@ are unaffected; a reply and its automatic notification could display in either o
 
 **Fix**, when it matters: give `ticket_message` a millisecond-granular sort key (a new attribute,
 since `created_at` is second-granular across every other table and is exposed as `createdAt: Int!`
-in seconds), or make message ids time-sortable (ULID/KSUID) so the `id` tiebreak *is* insertion
+in seconds), or make message ids time-sortable (ULID/KSUID) so the `id` tiebreak _is_ insertion
 order. Both are schema changes and neither is worth doing before there is a reason.
 
 ### GSI eventual consistency
@@ -1566,7 +1590,7 @@ not available on GSIs. This is expected to affect, once the relevant steps land:
 - **`invoice.project_id-list_key-index`** — `updateProject` finds the drafts to re-stamp with a
   new brand through this index, so a draft created in the same instant as the brand change (or by a
   `createInvoice` that read the project just before it) can keep the old `brand_id`. Only the
-  `invoices(brandId:)` filter is affected — the draft still *shows* its project's brand, and
+  `invoices(brandId:)` filter is affected — the draft still _shows_ its project's brand, and
   finalization stamps the right one — and the next brand change, or finalizing, corrects it.
 
 Primary-table reads (`GetItem`, `BatchGetItem`) use strongly consistent reads by default, so

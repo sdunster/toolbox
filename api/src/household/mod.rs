@@ -10,6 +10,7 @@ pub mod enrich;
 pub mod fx;
 pub mod import;
 pub mod nab;
+pub mod rules;
 pub mod statement;
 
 use crate::db::{

@@ -42,7 +42,7 @@ use anyhow::{Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
 use crate::db;
-use crate::household::{nab, statement};
+use crate::household::{nab, rules, statement};
 use crate::storage;
 
 /// The largest file accepted (the biggest real NAB export is ~200 KB).
@@ -506,6 +506,13 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
         .collect();
     db.put_household_raw_rows(&raw).await?;
 
+    // Rules enrich a transaction as it is first written (no history row:
+    // nothing changed, it was born that way).
+    let mut rules = db
+        .list_household_rules_by_instance(&account.instance_id)
+        .await?;
+    rules::sort(&mut rules);
+
     let mut inserted = 0u32;
     let mut existing = 0u32;
     let now = crate::clock::now_sec();
@@ -519,7 +526,7 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
             .map(|p| format!("{}#fp#{}#{}", account.id, p.fingerprint, p.occurrence_idx))
             .collect();
         let found = db.get_household_import_keys(&key_ids).await?;
-        let fresh: Vec<db::HouseholdTxn> = chunk
+        let mut fresh: Vec<db::HouseholdTxn> = chunk
             .iter()
             .zip(found)
             .filter_map(|(p, key)| match key {
@@ -557,6 +564,7 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
                 }
             })
             .collect();
+        rules::enrich_new(&rules, &mut fresh);
         for txns in fresh.chunks(INSERT_CHUNK) {
             if !db.insert_household_txns(txns).await? {
                 bail!(

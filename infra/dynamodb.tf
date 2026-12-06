@@ -1494,3 +1494,38 @@ resource "aws_dynamodb_table" "household_enrichment_event" {
     projection_type = "ALL"
   }
 }
+
+# ── household_rule ───────────────────────────────────────────────────────────
+# "Transactions like this mean that": a matcher and the enrichment values it
+# sets, applied by code at import and on demand.
+
+resource "aws_dynamodb_table" "household_rule" {
+  name                        = "${var.db_prefix}_household_rule"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+
+  # Every rule of one instance. ALL, unpaginated (at most 500).
+  global_secondary_index {
+    name = "instance_id-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    projection_type = "ALL"
+  }
+}

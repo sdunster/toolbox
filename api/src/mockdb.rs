@@ -518,6 +518,36 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn create_household_rule(
+        &self,
+        _instance_id: &str,
+        _fields: &db::HouseholdRuleFields,
+    ) -> db::Result<db::HouseholdRule> {
+        Self::unsupported()
+    }
+
+    async fn get_household_rules<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdRule>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_rules_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdRule>> {
+        Self::unsupported()
+    }
+
+    async fn update_household_rule(
+        &self,
+        _id: &str,
+        _fields: &db::HouseholdRuleFields,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
     async fn put_household_balance_check(&self, _c: &db::HouseholdBalanceCheck) -> db::Result<()> {
         Self::unsupported()
     }

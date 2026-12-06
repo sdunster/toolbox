@@ -38,7 +38,8 @@ use super::household::{
     self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
     HouseholdConflict, HouseholdConflictResolution, HouseholdEnrichmentConfirmation,
     HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdImportResult,
-    HouseholdMerchant, HouseholdPerson, HouseholdPersonInput,
+    HouseholdMerchant, HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
+    HouseholdRulesApplied,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4695,10 +4696,49 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         hh::update_merchant(ctx, &*self.app, id.as_str(), &name).await
     }
 
+    /// Add a rule: transactions matching `match` get the values in `set`,
+    /// as source `RULE`. New imports are enriched by the rules as they
+    /// arrive; creating a rule changes no existing transaction —
+    /// `applyHouseholdRules` does. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_rule(
+        &self,
+        instance_id: ID,
+        input: HouseholdRuleInput,
+    ) -> Result<HouseholdRule> {
+        hh::create_rule(&*self.app, instance_id.as_str(), &input).await
+    }
+
+    /// Replace a rule, whole (`disabled: true` switches it off; there is no
+    /// delete). Values it already set on transactions stay. Any member;
+    /// `NOT_FOUND` for one that's missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_rule(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        input: HouseholdRuleInput,
+    ) -> Result<HouseholdRule> {
+        hh::update_rule(ctx, &*self.app, id.as_str(), &input).await
+    }
+
+    /// Run the enabled rules over every transaction of the instance. A rule
+    /// replaces an AI client's unconfirmed value, never one a person set or
+    /// confirmed. Safe to repeat; changes at most 300 transactions a call
+    /// (`more` says to call again). Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn apply_household_rules(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<HouseholdRulesApplied> {
+        hh::apply_rules(ctx, &*self.app, instance_id.as_str()).await
+    }
+
     /// Propose enrichment for up to 50 transactions (source `LLM`, each with
     /// a 0–100 confidence). The whole batch is validated before anything is
-    /// written. A field a person set or confirmed is never overwritten — it
-    /// comes back in `skipped`. Applied fields are unconfirmed. The bank's
+    /// written. A field a person set or confirmed, or that a rule set, is
+    /// never overwritten — it comes back in `skipped`. Applied fields are unconfirmed. The bank's
     /// own facts never change. Member; refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn propose_household_enrichment(

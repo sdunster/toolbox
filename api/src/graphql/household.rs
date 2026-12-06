@@ -1087,7 +1087,12 @@ pub async fn resolve_conflict<A: App + HasDb>(
         .next()
         .flatten()
         .ok_or_else(|| ApiError::not_found("HouseholdAccount", &conflict.account_id))?;
-    let insert = household::import::held_to_txns(&conflict, resolution, &account.fields.currency);
+    let mut insert =
+        household::import::held_to_txns(&conflict, resolution, &account.fields.currency);
+    if !insert.is_empty() {
+        let rules = sorted_rules(app, &conflict.instance_id).await?;
+        household::rules::enrich_new(&rules, &mut insert);
+    }
     let supersede: Vec<String> = if resolution == db::ConflictResolution::Supersede {
         conflict.existing_txn_ids.clone()
     } else {
@@ -1477,6 +1482,8 @@ pub struct HouseholdFieldProvenance {
     pub confidence: i32,
     /// A person confirmed it; a proposal never overwrites it.
     pub confirmed: bool,
+    /// The rule that set it, when `source` is `RULE`.
+    pub rule_id: Option<ID>,
 }
 
 fn provenance_of(e: &db::TxnEnrichment) -> Vec<HouseholdFieldProvenance> {
@@ -1488,6 +1495,7 @@ fn provenance_of(e: &db::TxnEnrichment) -> Vec<HouseholdFieldProvenance> {
                 source: p.source.into(),
                 confidence: p.confidence.into(),
                 confirmed: p.confirmed,
+                rule_id: p.rule_id.clone().map(ID),
             })
         })
         .collect()
@@ -1696,6 +1704,43 @@ fn raw_patch(v: &HouseholdEnrichmentInput) -> household::enrich::RawPatch<'_> {
     }
 }
 
+/// Every merchant and person the patches refer to must be this household's.
+async fn check_patch_refs<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    patches: &[&household::enrich::Patch],
+) -> Result<()> {
+    let wanted = |pick: fn(&household::enrich::Patch) -> Option<&String>| -> Vec<String> {
+        let mut v: Vec<String> = patches.iter().filter_map(|p| pick(p).cloned()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let merchant_ids = wanted(|p| p.merchant_id.as_ref());
+    if !merchant_ids.is_empty() {
+        let found = app.db().get_household_merchants(&merchant_ids).await?;
+        for (id, m) in merchant_ids.iter().zip(found) {
+            if m.is_none_or(|m| m.instance_id != instance.id) {
+                return Err(anyhow!(
+                    "merchantId {id:?} is not a merchant of this household"
+                ));
+            }
+        }
+    }
+    let person_ids = wanted(|p| p.beneficiary_person_id.as_ref());
+    if !person_ids.is_empty() {
+        let found = app.db().get_household_people(&person_ids).await?;
+        for (id, p) in person_ids.iter().zip(found) {
+            if p.is_none_or(|p| p.instance_id != instance.id) {
+                return Err(anyhow!(
+                    "beneficiaryPersonId {id:?} is not a person of this household"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate a batch before anything is written: its size, every patch's own
 /// values, every transaction (in this instance, not superseded, named once)
 /// and every merchant and person it refers to. Returns the patches and the
@@ -1737,34 +1782,8 @@ async fn check_enrichment_batch<A: App + HasDb>(
         }
         out.push((patch, txn));
     }
-    let wanted = |pick: fn(&enrich::Patch) -> Option<&String>| -> Vec<String> {
-        let mut v: Vec<String> = out.iter().filter_map(|(p, _)| pick(p).cloned()).collect();
-        v.sort();
-        v.dedup();
-        v
-    };
-    let merchant_ids = wanted(|p| p.merchant_id.as_ref());
-    if !merchant_ids.is_empty() {
-        let found = app.db().get_household_merchants(&merchant_ids).await?;
-        for (id, m) in merchant_ids.iter().zip(found) {
-            if m.is_none_or(|m| m.instance_id != instance.id) {
-                return Err(anyhow!(
-                    "merchantId {id:?} is not a merchant of this household"
-                ));
-            }
-        }
-    }
-    let person_ids = wanted(|p| p.beneficiary_person_id.as_ref());
-    if !person_ids.is_empty() {
-        let found = app.db().get_household_people(&person_ids).await?;
-        for (id, p) in person_ids.iter().zip(found) {
-            if p.is_none_or(|p| p.instance_id != instance.id) {
-                return Err(anyhow!(
-                    "beneficiaryPersonId {id:?} is not a person of this household"
-                ));
-            }
-        }
-    }
+    let patches: Vec<&enrich::Patch> = out.iter().map(|(p, _)| p).collect();
+    check_patch_refs(app, instance, &patches).await?;
     Ok(out)
 }
 
@@ -1882,8 +1901,7 @@ pub async fn propose_enrichment<A: App + HasDb>(
         };
         out.push(
             write_enrichment(app, txn, &write, |current| {
-                let p =
-                    enrich::apply_proposal(current, &patch, db::EnrichmentSource::Llm, confidence);
+                let p = enrich::apply_proposal(current, &patch, confidence);
                 Ok((p.enrichment, p.applied, p.skipped))
             })
             .await?,
@@ -2087,4 +2105,305 @@ pub async fn enrichment_history<A: App + HasDb>(
             after: (&e.after).into(),
         })
         .collect())
+}
+
+// ── Rules ───────────────────────────────────────────────────────────────────
+
+/// Which transactions a rule applies to: every condition given must hold.
+#[derive(InputObject, Clone, Debug, Default)]
+pub struct HouseholdRuleMatchInput {
+    /// Text the bank's description contains, ignoring case and spacing; at
+    /// least 3 characters.
+    pub description_contains: Option<String>,
+    /// The bank's own transaction type, exactly (ignoring case).
+    pub bank_txn_type: Option<String>,
+    /// The bank's own category, exactly (ignoring case).
+    pub bank_category: Option<String>,
+    /// Only this account.
+    pub account_id: Option<ID>,
+    /// Inclusive bounds on the signed amount (a purchase is negative).
+    pub amount_min_cents: Option<i64>,
+    pub amount_max_cents: Option<i64>,
+}
+
+/// A rule, whole: `updateHouseholdRule` replaces every part.
+#[derive(InputObject, Clone, Debug)]
+pub struct HouseholdRuleInput {
+    pub name: String,
+    /// 0–10,000, default 100. Lower runs first, and for each field the
+    /// first matching rule wins.
+    pub priority: Option<i32>,
+    /// A disabled rule is kept but never applied.
+    #[graphql(default)]
+    pub disabled: bool,
+    #[graphql(name = "match")]
+    pub matcher: HouseholdRuleMatchInput,
+    /// The enrichment values it sets; at least one.
+    pub set: HouseholdEnrichmentInput,
+}
+
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdRuleMatch {
+    pub description_contains: Option<String>,
+    pub bank_txn_type: Option<String>,
+    pub bank_category: Option<String>,
+    pub account_id: Option<ID>,
+    pub amount_min_cents: Option<i64>,
+    pub amount_max_cents: Option<i64>,
+}
+
+/// "Transactions like this mean that": applied by code to new imports and
+/// on demand, as source `RULE`.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdRule {
+    pub id: ID,
+    pub name: String,
+    pub priority: i32,
+    pub disabled: bool,
+    #[graphql(name = "match")]
+    pub matcher: HouseholdRuleMatch,
+    pub set: HouseholdEnrichmentValues,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<db::HouseholdRule> for HouseholdRule {
+    fn from(r: db::HouseholdRule) -> Self {
+        let f = r.fields;
+        Self {
+            id: ID(r.id),
+            name: f.name,
+            priority: f.priority,
+            disabled: f.disabled,
+            matcher: HouseholdRuleMatch {
+                description_contains: f.matcher.description_contains,
+                bank_txn_type: f.matcher.bank_txn_type,
+                bank_category: f.matcher.bank_category,
+                account_id: f.matcher.account_id.map(ID),
+                amount_min_cents: f.matcher.amount_min_cents,
+                amount_max_cents: f.matcher.amount_max_cents,
+            },
+            set: HouseholdEnrichmentValues {
+                kind: f.set.kind.map(Into::into),
+                category: f.set.category,
+                merchant_id: f.set.merchant_id.map(ID),
+                tags: f.set.tags.unwrap_or_default(),
+                beneficiary_person_id: f.set.beneficiary_person_id.map(ID),
+                essential: f.set.essential,
+                business: f.set.business,
+                event: f.set.event,
+            },
+            created_at: r.created_at as i64,
+            updated_at: r.updated_at as i64,
+        }
+    }
+}
+
+/// What a matcher catches among the transactions already imported.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdRuleMatches {
+    /// How many transactions match.
+    pub total: i32,
+    /// The newest of them, newest first.
+    pub transactions: Vec<HouseholdTransaction>,
+}
+
+/// What `applyHouseholdRules` did.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdRulesApplied {
+    /// Transactions looked at.
+    pub checked: i32,
+    /// Transactions whose enrichment changed.
+    pub changed: i32,
+    /// The call stopped at its write limit: call it again to carry on.
+    pub more: bool,
+}
+
+/// The most transactions one `applyHouseholdRules` call changes.
+const MAX_RULE_WRITES: usize = 300;
+const MAX_RULE_MATCH_SAMPLES: i32 = 50;
+
+async fn checked_match<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    m: &HouseholdRuleMatchInput,
+) -> Result<db::RuleMatch> {
+    let matcher = household::rules::validate_match(&household::rules::RawMatch {
+        description_contains: m.description_contains.as_deref(),
+        bank_txn_type: m.bank_txn_type.as_deref(),
+        bank_category: m.bank_category.as_deref(),
+        account_id: m.account_id.as_ref().map(|i| i.as_str()),
+        amount_min_cents: m.amount_min_cents,
+        amount_max_cents: m.amount_max_cents,
+    })
+    .map_err(|e| anyhow!(e))?;
+    if let Some(account_id) = &matcher.account_id {
+        instance_account(app, &instance.id, account_id).await?;
+    }
+    Ok(matcher)
+}
+
+async fn checked_rule<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    input: &HouseholdRuleInput,
+) -> Result<db::HouseholdRuleFields> {
+    let matcher = checked_match(app, instance, &input.matcher).await?;
+    let set = household::enrich::validate_patch(&raw_patch(&input.set)).map_err(|e| anyhow!(e))?;
+    check_patch_refs(app, instance, &[&set]).await?;
+    household::rules::validate_rule(&input.name, input.priority, input.disabled, matcher, set)
+        .map_err(|e| anyhow!(e))
+}
+
+async fn sorted_rules<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<Vec<db::HouseholdRule>> {
+    let mut rules = app
+        .db()
+        .list_household_rules_by_instance(instance_id)
+        .await?;
+    household::rules::sort(&mut rules);
+    Ok(rules)
+}
+
+/// `householdRules`: in the order they run.
+pub async fn list_rules<A: App + HasDb>(app: &A, instance_id: &str) -> Result<Vec<HouseholdRule>> {
+    let instance = household_instance(app, instance_id).await?;
+    Ok(sorted_rules(app, &instance.id)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+/// `householdRuleMatches`: try a matcher before making it a rule.
+pub async fn rule_matches<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    matcher: &HouseholdRuleMatchInput,
+    limit: i32,
+) -> Result<HouseholdRuleMatches> {
+    let instance = household_instance(app, instance_id).await?;
+    let matcher = checked_match(app, &instance, matcher).await?;
+    let limit = limit.clamp(1, MAX_RULE_MATCH_SAMPLES) as usize;
+    let hits: Vec<db::HouseholdTxn> = app
+        .db()
+        .list_household_txns_by_instance(&instance.id, None, None)
+        .await?
+        .into_iter()
+        .filter(|t| t.superseded_at.is_none() && household::rules::matches(&matcher, t))
+        .collect();
+    Ok(HouseholdRuleMatches {
+        total: hits.len() as i32,
+        transactions: hits.into_iter().rev().take(limit).map(Into::into).collect(),
+    })
+}
+
+/// `createHouseholdRule`. Creating a rule changes no transaction:
+/// `applyHouseholdRules` does.
+pub async fn create_rule<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    input: &HouseholdRuleInput,
+) -> Result<HouseholdRule> {
+    let instance = household_instance(app, instance_id).await?;
+    let fields = checked_rule(app, &instance, input).await?;
+    let existing = app
+        .db()
+        .list_household_rules_by_instance(&instance.id)
+        .await?;
+    if existing.len() >= household::rules::MAX_RULES {
+        return Err(anyhow!(
+            "A household has at most {} rules",
+            household::rules::MAX_RULES
+        ));
+    }
+    Ok(app
+        .db()
+        .create_household_rule(&instance.id, &fields)
+        .await?
+        .into())
+}
+
+/// `updateHouseholdRule`: a full replace. Values the rule already set stay.
+pub async fn update_rule<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+    input: &HouseholdRuleInput,
+) -> Result<HouseholdRule> {
+    let memberships = caller_memberships(ctx)?;
+    let current = app
+        .db()
+        .get_household_rules(&[id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|r| is_member(memberships, &r.instance_id))
+        .ok_or_else(|| ApiError::not_found("HouseholdRule", id))?;
+    let instance = household_instance(app, &current.instance_id).await?;
+    let fields = checked_rule(app, &instance, input).await?;
+    app.db().update_household_rule(&current.id, &fields).await?;
+    Ok(db::HouseholdRule {
+        fields,
+        updated_at: crate::clock::now_sec(),
+        ..current
+    }
+    .into())
+}
+
+/// `applyHouseholdRules`: run the enabled rules over every transaction of
+/// the instance. Safe to repeat — a transaction the rules already agree
+/// with is not written.
+pub async fn apply_rules<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+) -> Result<HouseholdRulesApplied> {
+    let instance = household_instance(app, instance_id).await?;
+    let rules = sorted_rules(app, &instance.id).await?;
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Propose,
+        source: db::EnrichmentSource::Rule,
+        confidence: Some(100),
+        user_id: caller_user_id(ctx),
+    };
+    let mut out = HouseholdRulesApplied {
+        checked: 0,
+        changed: 0,
+        more: false,
+    };
+    if rules.iter().all(|r| r.fields.disabled) {
+        return Ok(out);
+    }
+    let txns = app
+        .db()
+        .list_household_txns_by_instance(&instance.id, None, None)
+        .await?;
+    for txn in txns.into_iter().filter(|t| t.superseded_at.is_none()) {
+        if household::rules::apply(&rules, &txn, &txn.enrichment)
+            .applied
+            .is_empty()
+        {
+            out.checked += 1;
+            continue;
+        }
+        if out.changed as usize >= MAX_RULE_WRITES {
+            out.more = true;
+            break;
+        }
+        out.checked += 1;
+        let facts = txn.clone();
+        let result = write_enrichment(app, txn, &write, |current| {
+            let p = household::rules::apply(&rules, &facts, current);
+            Ok((p.enrichment, p.applied, p.skipped))
+        })
+        .await?;
+        if !result.applied.is_empty() {
+            out.changed += 1;
+        }
+    }
+    Ok(out)
 }

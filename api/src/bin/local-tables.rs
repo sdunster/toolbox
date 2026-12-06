@@ -371,6 +371,13 @@ const TABLES: &[Table] = &[
         ttl: None,
     },
     Table {
+        name: "household_rule",
+        hash: "id",
+        attrs: &[Attr("id", S), Attr("instance_id", S)],
+        gsis: &[all("instance_id-index", "instance_id", None)],
+        ttl: None,
+    },
+    Table {
         name: "household_enrichment_event",
         hash: "id",
         attrs: &[Attr("id", S), Attr("txn_id", S), Attr("created_at", N)],
