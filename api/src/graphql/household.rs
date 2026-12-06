@@ -734,6 +734,9 @@ pub struct HouseholdTransaction {
     /// `null`/empty until something sets it.
     #[graphql(flatten)]
     pub enrichment: HouseholdEnrichmentValues,
+    /// Its links to other transactions and its split, if any.
+    #[graphql(flatten)]
+    pub links: HouseholdTxnLinks,
     /// Where each set enrichment field came from.
     pub provenance: Vec<HouseholdFieldProvenance>,
 }
@@ -754,6 +757,7 @@ impl From<db::HouseholdTxn> for HouseholdTransaction {
             batch_id: ID(t.batch_id),
             line_no: t.line_no as i32,
             provenance: provenance_of(&t.enrichment),
+            links: (&t.enrichment).into(),
             enrichment: (&t.enrichment).into(),
         }
     }
@@ -840,6 +844,22 @@ pub async fn list_transactions<A: App + HasDb>(
     to: &str,
 ) -> Result<Vec<HouseholdTransaction>> {
     let instance = household_instance(app, instance_id).await?;
+    Ok(live_txns_in_range(app, &instance, account_id, from, to)
+        .await?
+        .into_iter()
+        .map(HouseholdTransaction::from)
+        .collect())
+}
+
+/// An instance's transactions dated `from..=to` (at most two years), oldest
+/// first, without the superseded ones — every account's or one's.
+async fn live_txns_in_range<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    account_id: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Result<Vec<db::HouseholdTxn>> {
     let from = finance::validate_item_date(from).map_err(|e| anyhow!(e))?;
     let to = finance::validate_item_date(to).map_err(|e| anyhow!(e))?;
     let days = finance::report::days_between(&from, &to);
@@ -865,7 +885,6 @@ pub async fn list_transactions<A: App + HasDb>(
     Ok(txns
         .into_iter()
         .filter(|t| t.superseded_at.is_none())
-        .map(HouseholdTransaction::from)
         .collect())
 }
 
@@ -1418,6 +1437,12 @@ pub enum HouseholdEnrichmentField {
     Essential,
     Business,
     Event,
+    /// The link to the other side of a transfer (`transferTxnId`).
+    Transfer,
+    /// A refund's link to its purchase (`refundOfTxnId`).
+    Refund,
+    /// The parts it is split into (`splits`).
+    Splits,
 }
 
 impl From<household::enrich::Field> for HouseholdEnrichmentField {
@@ -1432,6 +1457,9 @@ impl From<household::enrich::Field> for HouseholdEnrichmentField {
             F::Essential => Self::Essential,
             F::Business => Self::Business,
             F::Event => Self::Event,
+            F::Transfer => Self::Transfer,
+            F::Refund => Self::Refund,
+            F::Splits => Self::Splits,
         }
     }
 }
@@ -1448,6 +1476,9 @@ impl From<HouseholdEnrichmentField> for household::enrich::Field {
             F::Essential => Self::Essential,
             F::Business => Self::Business,
             F::Event => Self::Event,
+            F::Transfer => Self::Transfer,
+            F::Refund => Self::Refund,
+            F::Splits => Self::Splits,
         }
     }
 }
@@ -1518,6 +1549,57 @@ pub struct HouseholdEnrichmentValues {
     pub event: Option<String>,
 }
 
+/// What ties a transaction to others, and how it is divided up.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdTxnLinks {
+    /// The other side of a transfer between two of the household's
+    /// accounts (`linkHouseholdTransfer`); that transaction names this one.
+    pub transfer_txn_id: Option<ID>,
+    /// On a refund: the purchase it gives money back for
+    /// (`linkHouseholdRefund`).
+    pub refund_of_txn_id: Option<ID>,
+    /// On a purchase: the refunds linked to it.
+    pub refunded_by_txn_ids: Vec<ID>,
+    /// The parts it is split into (`splitHouseholdTransaction`); they sum
+    /// to `amountCents`. Empty when it isn't split.
+    pub splits: Vec<HouseholdTxnSplit>,
+}
+
+/// One part of a split transaction. A value left `null` is the
+/// transaction's own.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdTxnSplit {
+    /// Signed like the transaction's amount.
+    pub amount_cents: i64,
+    pub note: Option<String>,
+    pub kind: Option<HouseholdTxnKind>,
+    pub category: Option<String>,
+    pub merchant_id: Option<ID>,
+    pub tags: Option<Vec<String>>,
+    pub beneficiary_person_id: Option<ID>,
+    pub essential: Option<bool>,
+    pub business: Option<bool>,
+    pub event: Option<String>,
+}
+
+impl From<&db::TxnSplit> for HouseholdTxnSplit {
+    fn from(s: &db::TxnSplit) -> Self {
+        let v = &s.values;
+        Self {
+            amount_cents: s.amount_cents,
+            note: s.note.clone(),
+            kind: v.kind.map(Into::into),
+            category: v.category.clone(),
+            merchant_id: v.merchant_id.clone().map(ID),
+            tags: v.tags.clone(),
+            beneficiary_person_id: v.beneficiary_person_id.clone().map(ID),
+            essential: v.essential,
+            business: v.business,
+            event: v.event.clone(),
+        }
+    }
+}
+
 impl From<&db::TxnEnrichment> for HouseholdEnrichmentValues {
     fn from(e: &db::TxnEnrichment) -> Self {
         Self {
@@ -1529,6 +1611,17 @@ impl From<&db::TxnEnrichment> for HouseholdEnrichmentValues {
             essential: e.essential,
             business: e.business,
             event: e.event.clone(),
+        }
+    }
+}
+
+impl From<&db::TxnEnrichment> for HouseholdTxnLinks {
+    fn from(e: &db::TxnEnrichment) -> Self {
+        Self {
+            transfer_txn_id: e.transfer_txn_id.clone().map(ID),
+            refund_of_txn_id: e.refund_of_txn_id.clone().map(ID),
+            refunded_by_txn_ids: e.refunded_by_txn_ids.iter().cloned().map(ID).collect(),
+            splits: e.splits.iter().map(Into::into).collect(),
         }
     }
 }
@@ -2063,6 +2156,8 @@ pub struct HouseholdEnrichmentEvent {
     pub fields: Vec<HouseholdEnrichmentField>,
     /// The enrichment after the change.
     pub after: HouseholdEnrichmentValues,
+    /// The links and split after the change.
+    pub links_after: HouseholdTxnLinks,
 }
 
 /// `householdEnrichmentHistory`: a transaction's changes, newest first.
@@ -2103,8 +2198,391 @@ pub async fn enrichment_history<A: App + HasDb>(
                 .map(Into::into)
                 .collect(),
             after: (&e.after).into(),
+            links_after: (&e.after).into(),
         })
         .collect())
+}
+
+// ── Links: transfers, refunds, splits ───────────────────────────────────────
+
+/// Which link `unlinkHouseholdTransaction` removes.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdLinkKind {
+    /// The link to the other side of a transfer; removed from both sides.
+    Transfer,
+    /// A refund's link to its purchase; name the refund.
+    Refund,
+}
+
+/// What a link or unlink did.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdLinkResult {
+    /// The transactions involved, as they are now — the one named first,
+    /// then the other.
+    pub transactions: Vec<HouseholdTransaction>,
+    /// `false` when they were already linked (or unlinked) like that and
+    /// nothing was written.
+    pub changed: bool,
+}
+
+/// One part of a split.
+#[derive(InputObject, Clone, Debug)]
+pub struct HouseholdSplitInput {
+    /// Signed like the transaction's amount (a purchase's parts are
+    /// negative); the parts must add up to it exactly.
+    pub amount_cents: i64,
+    /// What the part is, in a few words (at most 100 characters).
+    pub note: Option<String>,
+    /// What differs from the transaction's own values.
+    #[graphql(flatten)]
+    pub values: HouseholdEnrichmentInput,
+}
+
+/// A pair that looks like one transfer between two accounts.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdTransferSuggestion {
+    /// The money-out side.
+    pub from_transaction: HouseholdTransaction,
+    /// The money-in side.
+    pub to_transaction: HouseholdTransaction,
+    pub days_apart: i32,
+    /// A reference both descriptions carry — strong evidence when present.
+    pub shared_reference: Option<String>,
+    /// How many other transactions either side could equally pair with;
+    /// `0` means each is the other's only candidate.
+    pub alternatives: i32,
+}
+
+/// `householdTransferSuggestions`'s result.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdTransferSuggestions {
+    /// How many pairs there are in all; `suggestions` holds the first `limit`.
+    pub total: i32,
+    pub suggestions: Vec<HouseholdTransferSuggestion>,
+}
+
+/// The most `householdTransferSuggestions` returns in one call.
+const MAX_SUGGESTION_LIMIT: i32 = 200;
+
+/// A live (not superseded-checked) transaction of `instance`, `NOT_FOUND`
+/// when it's missing or another instance's.
+async fn instance_txn<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    id: &str,
+) -> Result<db::HouseholdTxn> {
+    app.db()
+        .get_household_txns(&[id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|t| t.instance_id == instance.id)
+        .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id).into())
+}
+
+fn checked_confidence(confidence: i32) -> Result<u8> {
+    if !(0..=100).contains(&confidence) {
+        return Err(anyhow!("confidence must be 0 to 100"));
+    }
+    Ok(confidence as u8)
+}
+
+/// Write every changed side of a link in one transaction, each with its
+/// history row. `None` when one of them moved on since it was read (the
+/// caller re-reads and tries again); otherwise the transactions as they
+/// are now, and whether anything was written.
+async fn commit_link<A: App + HasDb>(
+    app: &A,
+    write: &EnrichmentWrite<'_>,
+    sides: Vec<(db::HouseholdTxn, Option<household::links::Change>)>,
+) -> Result<Option<HouseholdLinkResult>> {
+    let now = crate::clock::now_sec();
+    let writes: Vec<db::TxnEnrichmentWrite> = sides
+        .iter()
+        .filter_map(|(txn, change)| {
+            let change = change.as_ref().filter(|c| !c.applied.is_empty())?;
+            Some(db::TxnEnrichmentWrite {
+                txn_id: txn.id.clone(),
+                expected_version: txn.enrichment_version,
+                enrichment: change.enrichment.clone(),
+                event: db::HouseholdEnrichmentEvent {
+                    id: crate::dynamodb::new_id(),
+                    instance_id: txn.instance_id.clone(),
+                    txn_id: txn.id.clone(),
+                    created_at: now,
+                    actor_user_id: write.user_id.map(str::to_string),
+                    action: write.action,
+                    source: write.source,
+                    confidence: write.confidence,
+                    fields: change
+                        .applied
+                        .iter()
+                        .map(|f| f.as_str().to_string())
+                        .collect(),
+                    after: change.enrichment.clone(),
+                },
+            })
+        })
+        .collect();
+    let changed = !writes.is_empty();
+    if changed && !app.db().update_household_txn_enrichments(&writes).await? {
+        return Ok(None);
+    }
+    Ok(Some(HouseholdLinkResult {
+        transactions: sides
+            .into_iter()
+            .map(|(mut txn, change)| {
+                if let Some(c) = change.filter(|c| !c.applied.is_empty()) {
+                    txn.enrichment = c.enrichment;
+                    txn.enrichment_version += 1;
+                }
+                txn.into()
+            })
+            .collect(),
+        changed,
+    }))
+}
+
+fn link_kept_changing() -> anyhow::Error {
+    ApiError::conflict("The transactions kept changing while linking them — try again").into()
+}
+
+/// `linkHouseholdTransfer`: the two sides of one transfer.
+pub async fn link_transfer<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    txn_id: &str,
+    other_txn_id: &str,
+    confidence: i32,
+) -> Result<HouseholdLinkResult> {
+    let instance = household_instance(app, instance_id).await?;
+    let confidence = checked_confidence(confidence)?;
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Propose,
+        source: db::EnrichmentSource::Llm,
+        confidence: Some(confidence),
+        user_id: caller_user_id(ctx),
+    };
+    for _ in 0..3 {
+        let a = instance_txn(app, &instance, txn_id).await?;
+        let b = instance_txn(app, &instance, other_txn_id).await?;
+        let sides =
+            match household::links::link_transfer(&a, &b, confidence).map_err(|e| anyhow!(e))? {
+                Some((ca, cb)) => vec![(a, Some(ca)), (b, Some(cb))],
+                None => vec![(a, None), (b, None)],
+            };
+        if let Some(done) = commit_link(app, &write, sides).await? {
+            return Ok(done);
+        }
+    }
+    Err(link_kept_changing())
+}
+
+/// `linkHouseholdRefund`: a refund and the purchase it is for.
+pub async fn link_refund<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    refund_txn_id: &str,
+    purchase_txn_id: &str,
+    confidence: i32,
+) -> Result<HouseholdLinkResult> {
+    let instance = household_instance(app, instance_id).await?;
+    let confidence = checked_confidence(confidence)?;
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Propose,
+        source: db::EnrichmentSource::Llm,
+        confidence: Some(confidence),
+        user_id: caller_user_id(ctx),
+    };
+    for _ in 0..3 {
+        let refund = instance_txn(app, &instance, refund_txn_id).await?;
+        let purchase = instance_txn(app, &instance, purchase_txn_id).await?;
+        // What the purchase's other refunds already add up to.
+        let others: Vec<&str> = purchase
+            .enrichment
+            .refunded_by_txn_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != refund.id)
+            .collect();
+        let already: i64 = if others.is_empty() {
+            0
+        } else {
+            app.db()
+                .get_household_txns(&others)
+                .await?
+                .into_iter()
+                .flatten()
+                .map(|t| t.amount_cents)
+                .sum()
+        };
+        let sides = match household::links::link_refund(&refund, &purchase, already, confidence)
+            .map_err(|e| anyhow!(e))?
+        {
+            Some((cr, cp)) => vec![(refund, Some(cr)), (purchase, Some(cp))],
+            None => vec![(refund, None), (purchase, None)],
+        };
+        if let Some(done) = commit_link(app, &write, sides).await? {
+            return Ok(done);
+        }
+    }
+    Err(link_kept_changing())
+}
+
+/// `unlinkHouseholdTransaction`: a person's decision that a link is wrong.
+/// Both sides are cleared together; kinds and categories stay as they are.
+pub async fn unlink<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    txn_id: &str,
+    link: HouseholdLinkKind,
+) -> Result<HouseholdLinkResult> {
+    use household::links;
+    let instance = household_instance(app, instance_id).await?;
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Confirm,
+        source: db::EnrichmentSource::Human,
+        confidence: None,
+        user_id: caller_user_id(ctx),
+    };
+    for _ in 0..3 {
+        let txn = instance_txn(app, &instance, txn_id).await?;
+        let other_id = match link {
+            HouseholdLinkKind::Transfer => txn.enrichment.transfer_txn_id.clone(),
+            HouseholdLinkKind::Refund => {
+                if txn.enrichment.refund_of_txn_id.is_none()
+                    && !txn.enrichment.refunded_by_txn_ids.is_empty()
+                {
+                    return Err(anyhow!(
+                        "{txn_id} is a purchase with refunds linked to it; name the refund to unlink"
+                    ));
+                }
+                txn.enrichment.refund_of_txn_id.clone()
+            }
+        };
+        let other = match &other_id {
+            Some(id) => app
+                .db()
+                .get_household_txns(&[id.as_str()])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .filter(|t| t.instance_id == instance.id),
+            None => None,
+        };
+        let unlinked = match link {
+            HouseholdLinkKind::Transfer => links::unlink_transfer(&txn, other.as_ref()),
+            HouseholdLinkKind::Refund => links::unlink_refund(&txn, other.as_ref()),
+        };
+        let sides = match unlinked {
+            Some((change, other_change)) => {
+                let mut sides = vec![(txn, Some(change))];
+                if let Some(other) = other {
+                    sides.push((other, other_change));
+                }
+                sides
+            }
+            None => vec![(txn, None)],
+        };
+        if let Some(done) = commit_link(app, &write, sides).await? {
+            return Ok(done);
+        }
+    }
+    Err(link_kept_changing())
+}
+
+/// `splitHouseholdTransaction`: divide one transaction into parts.
+pub async fn split_transaction<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    txn_id: &str,
+    parts: &[HouseholdSplitInput],
+    confidence: i32,
+) -> Result<HouseholdEnrichmentResult> {
+    use household::{enrich, links};
+    let instance = household_instance(app, instance_id).await?;
+    let confidence = checked_confidence(confidence)?;
+    let txn = instance_txn(app, &instance, txn_id).await?;
+    if txn.superseded_at.is_some() {
+        return Err(anyhow!(
+            "transaction {txn_id} was superseded and can't be enriched"
+        ));
+    }
+    let raw: Vec<links::RawSplit<'_>> = parts
+        .iter()
+        .map(|p| links::RawSplit {
+            amount_cents: p.amount_cents,
+            note: p.note.as_deref(),
+            values: raw_patch(&p.values),
+        })
+        .collect();
+    let parts = links::validate_splits(&txn, &raw).map_err(|e| anyhow!(e))?;
+    let patches: Vec<&enrich::Patch> = parts.iter().map(|p| &p.values).collect();
+    check_patch_refs(app, &instance, &patches).await?;
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Propose,
+        source: db::EnrichmentSource::Llm,
+        confidence: Some(confidence),
+        user_id: caller_user_id(ctx),
+    };
+    write_enrichment(app, txn, &write, |current| {
+        Ok(
+            match links::split(current, parts.clone(), confidence).map_err(|e| anyhow!(e))? {
+                links::SplitOutcome::Applied(e) => (*e, vec![enrich::Field::Splits], Vec::new()),
+                links::SplitOutcome::Unchanged => (current.clone(), Vec::new(), Vec::new()),
+                links::SplitOutcome::Skipped => {
+                    (current.clone(), Vec::new(), vec![enrich::Field::Splits])
+                }
+            },
+        )
+    })
+    .await
+}
+
+/// `householdTransferSuggestions`: candidate pairs in a date range, for
+/// someone to accept with `linkHouseholdTransfer`. Links nothing.
+pub async fn transfer_suggestions<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    from: &str,
+    to: &str,
+    max_days_apart: i32,
+    limit: i32,
+) -> Result<HouseholdTransferSuggestions> {
+    use household::links;
+    let instance = household_instance(app, instance_id).await?;
+    if !(0..=links::MAX_TRANSFER_DAYS).contains(&i64::from(max_days_apart)) {
+        return Err(anyhow!(
+            "maxDaysApart must be 0 to {}",
+            links::MAX_TRANSFER_DAYS
+        ));
+    }
+    if !(1..=MAX_SUGGESTION_LIMIT).contains(&limit) {
+        return Err(anyhow!("limit must be 1 to {MAX_SUGGESTION_LIMIT}"));
+    }
+    let txns = live_txns_in_range(app, &instance, None, from, to).await?;
+    let found = links::suggest_transfers(&txns, i64::from(max_days_apart));
+    let total = found.len() as i32;
+    let by_id: std::collections::HashMap<&str, &db::HouseholdTxn> =
+        txns.iter().map(|t| (t.id.as_str(), t)).collect();
+    let suggestions = found
+        .into_iter()
+        .take(limit as usize)
+        .map(|s| HouseholdTransferSuggestion {
+            from_transaction: by_id[s.from_txn_id.as_str()].clone().into(),
+            to_transaction: by_id[s.to_txn_id.as_str()].clone().into(),
+            days_apart: s.days_apart as i32,
+            shared_reference: s.shared_reference,
+            alternatives: s.alternatives as i32,
+        })
+        .collect();
+    Ok(HouseholdTransferSuggestions { total, suggestions })
 }
 
 // ── Rules ───────────────────────────────────────────────────────────────────

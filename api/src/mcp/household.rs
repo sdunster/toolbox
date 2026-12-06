@@ -192,6 +192,9 @@ fn balance_check_schema() -> Value {
 const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
     balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo \
     kind category merchantId tags beneficiaryPersonId essential business event \
+    transferTxnId refundOfTxnId refundedByTxnIds \
+    splits { amountCents note kind category merchantId tags beneficiaryPersonId essential \
+    business event } \
     provenance { field source confidence confirmed ruleId }";
 
 const MERCHANT_FIELDS: &str = "id name createdAt updatedAt";
@@ -285,7 +288,7 @@ const TXN_KINDS: [&str; 9] = [
     "NOTICE",
 ];
 
-const ENRICHMENT_FIELDS: [&str; 8] = [
+const ENRICHMENT_FIELDS: [&str; 11] = [
     "KIND",
     "CATEGORY",
     "MERCHANT",
@@ -294,7 +297,20 @@ const ENRICHMENT_FIELDS: [&str; 8] = [
     "ESSENTIAL",
     "BUSINESS",
     "EVENT",
+    "TRANSFER",
+    "REFUND",
+    "SPLITS",
 ];
+
+/// What a link tool returns.
+fn link_result_schema() -> Value {
+    json!({ "type": "object", "properties": {
+        "transactions": { "type": "array", "items": txn_schema(), "description": "The \
+            transactions involved, as they are now." },
+        "changed": { "type": "boolean", "description": "false when they were already like \
+            that and nothing was written." },
+    } })
+}
 
 /// The enrichment values a proposal or a confirmation may set.
 fn enrichment_props() -> serde_json::Map<String, Value> {
@@ -408,6 +424,15 @@ fn txn_schema() -> Value {
             "essential": { "type": ["boolean", "null"] },
             "business": { "type": ["boolean", "null"] },
             "event": opt_str,
+            "transferTxnId": { "type": ["string", "null"], "description": "The other side of \
+                a linked transfer between two household accounts." },
+            "refundOfTxnId": { "type": ["string", "null"], "description": "On a refund: the \
+                purchase it is linked to." },
+            "refundedByTxnIds": { "type": "array", "items": { "type": "string" },
+                "description": "On a purchase: the refunds linked to it." },
+            "splits": { "type": "array", "description": "The parts it is split into (empty \
+                when it isn't); they add up to amountCents. A null value in a part means the \
+                transaction's own.", "items": { "type": "object" } },
             "provenance": { "type": "array", "description": "Where each set enrichment field \
                 came from.", "items": { "type": "object", "properties": {
                     "field": { "type": "string", "enum": ENRICHMENT_FIELDS },
@@ -441,7 +466,19 @@ pub fn catalogue() -> Vec<Value> {
     confirmation_props.insert(
         "clear".into(),
         json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS },
-            "description": "Fields to remove the value of." }),
+            "description": "Fields to remove the value of. SPLITS removes a split; TRANSFER \
+                and REFUND are refused (use unlink_household_transaction)." }),
+    );
+    let mut split_props = enrichment_props();
+    split_props.remove("txnId");
+    split_props.insert(
+        "amountCents".into(),
+        json!({ "type": "integer", "description": "This part's share, signed like the \
+            transaction's amount (negative for a purchase). The parts must add up to it." }),
+    );
+    split_props.insert(
+        "note".into(),
+        json!({ "type": "string", "description": "What the part is, in a few words." }),
     );
 
     vec![
@@ -856,8 +893,11 @@ pub fn catalogue() -> Vec<Value> {
                 propose_household_enrichment for that). For each transaction: the values given \
                 are set as the user's own; `clear` removes fields; and every other field \
                 already set is marked confirmed - so an entry with only `txnId` means \"what is \
-                there is right\". Confirmed fields are locked against later proposals. Any \
-                member. Sends no email.",
+                there is right\", links and a split included. Confirmed fields are locked \
+                against later proposals. `clear: [\"SPLITS\"]` removes a split; a TRANSFER or \
+                REFUND link is removed with unlink_household_transaction, not cleared here, \
+                and while linked a transaction's kind can't be changed. Any member. Sends no \
+                email.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -894,8 +934,148 @@ pub fn catalogue() -> Vec<Value> {
                     "confidence": { "type": ["integer", "null"] },
                     "fields": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
                     "after": { "type": "object" },
+                    "linksAfter": { "type": "object" },
                 } } })),
             "annotations": { "title": "Get a transaction's enrichment history", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "suggest_household_transfers",
+            "title": "Suggest transfer pairs",
+            "description": "Pairs of transactions in a HOUSEHOLD instance that look like one \
+                transfer between two of its accounts, among those dated `from` to `to` (at \
+                most two years): equal and opposite amounts in the same currency, in different \
+                accounts, at most `maxDaysApart` days apart, neither side already linked, \
+                split or given another kind. Each transaction appears in at most one pair. \
+                `sharedReference` (a reference both descriptions carry) is strong evidence; \
+                `alternatives` above 0 means other transactions could equally pair with one \
+                side, so check with the user. Links nothing - accept a pair with \
+                link_household_transfer. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "from": { "type": "string", "description": "YYYY-MM-DD." },
+                    "to": { "type": "string", "description": "YYYY-MM-DD." },
+                    "maxDaysApart": { "type": "integer", "default": 3, "minimum": 0, "maximum": 14 },
+                    "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 },
+                },
+                "required": ["instanceId", "from", "to"],
+            },
+            "outputSchema": wrap("suggestions", json!({ "type": "object", "properties": {
+                "total": { "type": "integer", "description": "How many pairs there are in all." },
+                "suggestions": { "type": "array", "items": { "type": "object", "properties": {
+                    "fromTransaction": txn_schema(),
+                    "toTransaction": txn_schema(),
+                    "daysApart": { "type": "integer" },
+                    "sharedReference": { "type": ["string", "null"] },
+                    "alternatives": { "type": "integer" },
+                } } },
+            } })),
+            "annotations": { "title": "Suggest transfer pairs", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "link_household_transfer",
+            "title": "Link a transfer",
+            "description": "Link the two sides of one transfer between two accounts of a \
+                HOUSEHOLD instance: money out of one, the same amount into the other (in \
+                another currency, any two opposite amounts), at most 14 days apart. Each then \
+                names the other and both become kind TRANSFER, category transfer.internal, so \
+                neither counts as spending or income. This is a proposal like \
+                propose_household_enrichment: give an honest `confidence` (0-100; below 80 it \
+                stays in the review queue), and the user confirms it with \
+                confirm_household_enrichment. Refused if either side is already linked to \
+                something else, is split, has a refund link, or has a kind a person or rule \
+                set to anything but TRANSFER. Linking the same pair again changes nothing. A \
+                transfer to an account the household hasn't imported has only one side: give \
+                it kind TRANSFER with propose_household_enrichment instead. Any member. Sends \
+                no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "txnId": { "type": "string" },
+                    "otherTxnId": { "type": "string" },
+                    "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                },
+                "required": ["instanceId", "txnId", "otherTxnId", "confidence"],
+            },
+            "outputSchema": wrap("link", link_result_schema()),
+            "annotations": { "title": "Link a transfer", "idempotentHint": true },
+        }),
+        json!({
+            "name": "link_household_refund",
+            "title": "Link a refund to its purchase",
+            "description": "Link a refund (money in) to the purchase it gives money back for \
+                (money out, the same currency, dated on or before the refund) in a HOUSEHOLD \
+                instance, so a report can net one against the other. The refund becomes kind \
+                REFUND and the purchase lists it in refundedByTxnIds; a purchase's refunds \
+                can't add up to more than it. A proposal: give an honest `confidence` \
+                (0-100), and the user confirms it with confirm_household_enrichment. Any \
+                member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "refundTxnId": { "type": "string" },
+                    "purchaseTxnId": { "type": "string" },
+                    "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                },
+                "required": ["instanceId", "refundTxnId", "purchaseTxnId", "confidence"],
+            },
+            "outputSchema": wrap("link", link_result_schema()),
+            "annotations": { "title": "Link a refund to its purchase", "idempotentHint": true },
+        }),
+        json!({
+            "name": "unlink_household_transaction",
+            "title": "Remove a link",
+            "description": "Remove a transfer or refund link in a HOUSEHOLD instance - the \
+                USER'S decision that it was wrong, so call it only when the user says so. \
+                TRANSFER clears both sides; REFUND (give the refund's id, not the purchase's) \
+                clears the refund and its entry on the purchase. Kinds and categories stay as \
+                they are and can be changed once unlinked. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "txnId": { "type": "string" },
+                    "link": { "type": "string", "enum": ["TRANSFER", "REFUND"] },
+                },
+                "required": ["instanceId", "txnId", "link"],
+            },
+            "outputSchema": wrap("link", link_result_schema()),
+            "annotations": { "title": "Remove a link", "idempotentHint": true },
+        }),
+        json!({
+            "name": "split_household_transaction",
+            "title": "Split a transaction",
+            "description": "Divide one transaction of a HOUSEHOLD instance into 2-20 parts \
+                that add up to its amount exactly, each signed like it (a purchase's parts are \
+                negative) and carrying only the enrichment values that differ from the \
+                transaction's own - e.g. a supermarket shop that was part groceries, part a \
+                gift. Replaces an unconfirmed split; a split the user confirmed is left alone \
+                and comes back in `skipped`. A proposal: give an honest `confidence` (0-100). \
+                To remove a split, confirm_household_enrichment with clear [\"SPLITS\"]. A \
+                linked transfer can't be split. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "txnId": { "type": "string" },
+                    "parts": { "type": "array", "minItems": 2, "maxItems": 20, "items": {
+                        "type": "object",
+                        "properties": split_props,
+                        "required": ["amountCents"],
+                    } },
+                    "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                },
+                "required": ["instanceId", "txnId", "parts", "confidence"],
+            },
+            "outputSchema": wrap("result", json!({ "type": "object", "properties": {
+                "transaction": txn_schema(),
+                "applied": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+                "skipped": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+            } })),
+            "annotations": { "title": "Split a transaction", "idempotentHint": true },
         }),
         json!({
             "name": "list_household_rules",
@@ -1457,11 +1637,128 @@ where
             let doc = "query McpEnrichmentHistory($txnId: ID!) { \
                 householdEnrichmentHistory(txnId: $txnId) { id createdAt action source \
                 confidence fields after { kind category merchantId tags beneficiaryPersonId \
-                essential business event } } }";
+                essential business event } linksAfter { transferTxnId refundOfTxnId \
+                refundedByTxnIds splits { amountCents note category } } } }";
             rename(
                 ctx.run(doc, json!({ "txnId": txn_id })).await,
                 "householdEnrichmentHistory",
                 "history",
+            )
+        }
+        "suggest_household_transfers" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let Some(from) = string_arg(arguments, "from") else {
+                return Some(missing_argument("from"));
+            };
+            let Some(to) = string_arg(arguments, "to") else {
+                return Some(missing_argument("to"));
+            };
+            let doc = format!(
+                "query McpTransferSuggestions($instanceId: ID!, $from: String!, $to: String!, \
+                 $maxDaysApart: Int!, $limit: Int!) {{ householdTransferSuggestions(instanceId: \
+                 $instanceId, from: $from, to: $to, maxDaysApart: $maxDaysApart, limit: $limit) \
+                 {{ total suggestions {{ daysApart sharedReference alternatives \
+                 fromTransaction {{ {TXN_FIELDS} }} toTransaction {{ {TXN_FIELDS} }} }} }} }}"
+            );
+            let int = |name: &str, default: i64| {
+                arguments
+                    .get(name)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(default)
+            };
+            let vars = json!({
+                "instanceId": instance_id,
+                "from": from,
+                "to": to,
+                "maxDaysApart": int("maxDaysApart", 3),
+                "limit": int("limit", 50),
+            });
+            rename(
+                ctx.run(&doc, vars).await,
+                "householdTransferSuggestions",
+                "suggestions",
+            )
+        }
+        "link_household_transfer" | "link_household_refund" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let (first, second, field) = if name == "link_household_transfer" {
+                ("txnId", "otherTxnId", "linkHouseholdTransfer")
+            } else {
+                ("refundTxnId", "purchaseTxnId", "linkHouseholdRefund")
+            };
+            let Some(a) = string_arg(arguments, first) else {
+                return Some(missing_argument(first));
+            };
+            let Some(b) = string_arg(arguments, second) else {
+                return Some(missing_argument(second));
+            };
+            let Some(confidence) = arguments.get("confidence").and_then(Value::as_i64) else {
+                return Some(missing_argument("confidence"));
+            };
+            let doc = format!(
+                "mutation McpLink($instanceId: ID!, $a: ID!, $b: ID!, $confidence: Int!) {{ \
+                 {field}(instanceId: $instanceId, {first}: $a, {second}: $b, confidence: \
+                 $confidence) {{ changed transactions {{ {TXN_FIELDS} }} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id, "a": a, "b": b, "confidence": confidence,
+            });
+            rename(ctx.run(&doc, vars).await, field, "link")
+        }
+        "unlink_household_transaction" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let Some(txn_id) = string_arg(arguments, "txnId") else {
+                return Some(missing_argument("txnId"));
+            };
+            let Some(link) = string_arg(arguments, "link") else {
+                return Some(missing_argument("link"));
+            };
+            let doc = format!(
+                "mutation McpUnlink($instanceId: ID!, $txnId: ID!, $link: HouseholdLinkKind!) \
+                 {{ unlinkHouseholdTransaction(instanceId: $instanceId, txnId: $txnId, link: \
+                 $link) {{ changed transactions {{ {TXN_FIELDS} }} }} }}"
+            );
+            let vars = json!({ "instanceId": instance_id, "txnId": txn_id, "link": link });
+            rename(
+                ctx.run(&doc, vars).await,
+                "unlinkHouseholdTransaction",
+                "link",
+            )
+        }
+        "split_household_transaction" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let Some(txn_id) = string_arg(arguments, "txnId") else {
+                return Some(missing_argument("txnId"));
+            };
+            let Some(parts) = arguments.get("parts").filter(|v| v.is_array()) else {
+                return Some(missing_argument("parts"));
+            };
+            let Some(confidence) = arguments.get("confidence").and_then(Value::as_i64) else {
+                return Some(missing_argument("confidence"));
+            };
+            let doc = format!(
+                "mutation McpSplit($instanceId: ID!, $txnId: ID!, $parts: \
+                 [HouseholdSplitInput!]!, $confidence: Int!) {{ \
+                 splitHouseholdTransaction(instanceId: $instanceId, txnId: $txnId, parts: \
+                 $parts, confidence: $confidence) {{ applied skipped transaction \
+                 {{ {TXN_FIELDS} }} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id, "txnId": txn_id, "parts": parts,
+                "confidence": confidence,
+            });
+            rename(
+                ctx.run(&doc, vars).await,
+                "splitHouseholdTransaction",
+                "result",
             )
         }
         "list_household_rules" => {

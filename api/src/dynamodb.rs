@@ -4891,74 +4891,87 @@ impl db::Handler for Handler {
         enrichment: &db::TxnEnrichment,
         event: &db::HouseholdEnrichmentEvent,
     ) -> db::Result<bool> {
+        self.update_household_txn_enrichments(&[db::TxnEnrichmentWrite {
+            txn_id: txn_id.to_string(),
+            expected_version,
+            enrichment: enrichment.clone(),
+            event: event.clone(),
+        }])
+        .await
+    }
+
+    async fn update_household_txn_enrichments(
+        &self,
+        writes: &[db::TxnEnrichmentWrite],
+    ) -> db::Result<bool> {
         let json = |e: &db::TxnEnrichment| {
             serde_json::to_string(e).map_err(|e| db::Error::Infrastructure(e.to_string()))
         };
         let str_ = |v: &str| AttributeValue::S(v.to_string());
-        let mut update = Update::builder()
-            .table_name(self.table_name("household_txn"))
-            .key("id", str_(txn_id))
-            .expression_attribute_values(
-                ":next",
-                AttributeValue::N((expected_version + 1).to_string()),
-            );
-        // Omit-optional-attributes house rule: an empty enrichment is absent.
-        update = if enrichment.is_empty() {
-            update.update_expression("SET enrichment_version = :next REMOVE enrichment")
-        } else {
-            update
-                .update_expression("SET enrichment = :e, enrichment_version = :next")
-                .expression_attribute_values(":e", str_(&json(enrichment)?))
-        };
-        update = if expected_version == 0 {
-            update.condition_expression(
-                "attribute_exists(id) AND attribute_not_exists(enrichment_version)",
-            )
-        } else {
-            update
-                .condition_expression("enrichment_version = :cur")
+        let mut items = Vec::with_capacity(writes.len() * 2);
+        for w in writes {
+            let mut update = Update::builder()
+                .table_name(self.table_name("household_txn"))
+                .key("id", str_(&w.txn_id))
                 .expression_attribute_values(
-                    ":cur",
-                    AttributeValue::N(expected_version.to_string()),
+                    ":next",
+                    AttributeValue::N((w.expected_version + 1).to_string()),
+                );
+            // Omit-optional-attributes house rule: an empty enrichment is absent.
+            update = if w.enrichment.is_empty() {
+                update.update_expression("SET enrichment_version = :next REMOVE enrichment")
+            } else {
+                update
+                    .update_expression("SET enrichment = :e, enrichment_version = :next")
+                    .expression_attribute_values(":e", str_(&json(&w.enrichment)?))
+            };
+            update = if w.expected_version == 0 {
+                update.condition_expression(
+                    "attribute_exists(id) AND attribute_not_exists(enrichment_version)",
                 )
-        };
-        let update = update
-            .build()
-            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            } else {
+                update
+                    .condition_expression("enrichment_version = :cur")
+                    .expression_attribute_values(
+                        ":cur",
+                        AttributeValue::N(w.expected_version.to_string()),
+                    )
+            };
+            let update = update
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
 
-        let mut put = Put::builder()
-            .table_name(self.table_name("household_enrichment_event"))
-            .item("id", str_(&event.id))
-            .item("instance_id", str_(&event.instance_id))
-            .item("txn_id", str_(&event.txn_id))
-            .item(
-                "created_at",
-                AttributeValue::N(event.created_at.to_string()),
-            )
-            .item("action", str_(event.action.as_str()))
-            .item("source", str_(event.source.as_str()))
-            .item("after", str_(&json(&event.after)?))
-            .condition_expression("attribute_not_exists(id)");
-        if let Some(u) = &event.actor_user_id {
-            put = put.item("actor_user_id", str_(u));
+            let event = &w.event;
+            let mut put = Put::builder()
+                .table_name(self.table_name("household_enrichment_event"))
+                .item("id", str_(&event.id))
+                .item("instance_id", str_(&event.instance_id))
+                .item("txn_id", str_(&event.txn_id))
+                .item(
+                    "created_at",
+                    AttributeValue::N(event.created_at.to_string()),
+                )
+                .item("action", str_(event.action.as_str()))
+                .item("source", str_(event.source.as_str()))
+                .item("after", str_(&json(&event.after)?))
+                .condition_expression("attribute_not_exists(id)");
+            if let Some(u) = &event.actor_user_id {
+                put = put.item("actor_user_id", str_(u));
+            }
+            if let Some(c) = event.confidence {
+                put = put.item("confidence", AttributeValue::N(c.to_string()));
+            }
+            if !event.fields.is_empty() {
+                put = put.item("fields", AttributeValue::Ss(event.fields.clone()));
+            }
+            let put = put
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            items.push(TransactWriteItem::builder().update(update).build());
+            items.push(TransactWriteItem::builder().put(put).build());
         }
-        if let Some(c) = event.confidence {
-            put = put.item("confidence", AttributeValue::N(c.to_string()));
-        }
-        if !event.fields.is_empty() {
-            put = put.item("fields", AttributeValue::Ss(event.fields.clone()));
-        }
-        let put = put
-            .build()
-            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
-        self.transact_write(
-            "update_household_txn_enrichment",
-            vec![
-                TransactWriteItem::builder().update(update).build(),
-                TransactWriteItem::builder().put(put).build(),
-            ],
-        )
-        .await
+        self.transact_write("update_household_txn_enrichments", items)
+            .await
     }
 
     async fn list_household_enrichment_events(

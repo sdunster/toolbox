@@ -38,8 +38,9 @@ use super::household::{
     self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
     HouseholdConflict, HouseholdConflictResolution, HouseholdEnrichmentConfirmation,
     HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdImportResult,
-    HouseholdMerchant, HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
-    HouseholdRulesApplied,
+    HouseholdLinkKind, HouseholdLinkResult, HouseholdMerchant, HouseholdPerson,
+    HouseholdPersonInput, HouseholdRule, HouseholdRuleInput, HouseholdRulesApplied,
+    HouseholdSplitInput,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4763,6 +4764,107 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         confirmations: Vec<HouseholdEnrichmentConfirmation>,
     ) -> Result<Vec<HouseholdEnrichmentResult>> {
         hh::confirm_enrichment(ctx, &*self.app, instance_id.as_str(), &confirmations).await
+    }
+
+    /// Link the two sides of one transfer between two of the household's
+    /// accounts: money out of one, the same amount into the other (in
+    /// another currency, any two opposite amounts), at most 14 days apart.
+    /// Each then names the other, and both become kind `TRANSFER` (category
+    /// `transfer.internal`), so no report counts either as spending or
+    /// income. A proposal like `proposeHouseholdEnrichment` (source `LLM`,
+    /// unconfirmed, with a 0–100 confidence): confirm it with
+    /// `confirmHouseholdEnrichment`. Refused when either side is already
+    /// linked to something else, is split, has a refund link, or has a kind
+    /// a person or rule set to anything but `TRANSFER`. Linking the same
+    /// pair again changes nothing. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn link_household_transfer(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        other_txn_id: ID,
+        confidence: i32,
+    ) -> Result<HouseholdLinkResult> {
+        hh::link_transfer(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            other_txn_id.as_str(),
+            confidence,
+        )
+        .await
+    }
+
+    /// Link a refund (money in) to the purchase it gives money back for
+    /// (money out, the same currency, dated on or before it), so a report
+    /// can net one against the other. The refund becomes kind `REFUND`;
+    /// the purchase lists it in `refundedByTxnIds`. A purchase's refunds
+    /// can't add up to more than it. A proposal (source `LLM`, unconfirmed,
+    /// with a 0–100 confidence), like `linkHouseholdTransfer`. Member;
+    /// refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn link_household_refund(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        refund_txn_id: ID,
+        purchase_txn_id: ID,
+        confidence: i32,
+    ) -> Result<HouseholdLinkResult> {
+        hh::link_refund(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            refund_txn_id.as_str(),
+            purchase_txn_id.as_str(),
+            confidence,
+        )
+        .await
+    }
+
+    /// Remove a link — a person's decision that it was wrong. `TRANSFER`
+    /// clears both sides; `REFUND` (name the refund) clears it and its
+    /// entry on the purchase. Kinds and categories stay as they are, and
+    /// can be changed again once unlinked. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn unlink_household_transaction(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        link: HouseholdLinkKind,
+    ) -> Result<HouseholdLinkResult> {
+        hh::unlink(ctx, &*self.app, instance_id.as_str(), txn_id.as_str(), link).await
+    }
+
+    /// Split one transaction into 2–20 parts that add up to its amount
+    /// exactly, each signed like it and carrying the enrichment values that
+    /// differ from the transaction's own (a supermarket shop that was part
+    /// gift). Replaces an unconfirmed split; a confirmed one is left alone
+    /// (`skipped`). A proposal (source `LLM`, unconfirmed, with a 0–100
+    /// confidence). To remove a split, `confirmHouseholdEnrichment` with
+    /// `clear: [SPLITS]`. A linked transfer can't be split. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn split_household_transaction(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        parts: Vec<HouseholdSplitInput>,
+        confidence: i32,
+    ) -> Result<HouseholdEnrichmentResult> {
+        hh::split_transaction(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            &parts,
+            confidence,
+        )
+        .await
     }
 
     /// Record an account's closing balance on a day, as a statement shows

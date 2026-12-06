@@ -142,12 +142,38 @@ const householdPageQuery = graphql`
       bankCategory
       kind
       category
+      transferTxnId
+      refundOfTxnId
+      refundedByTxnIds
+      splits {
+        amountCents
+        category
+      }
       provenance {
         confirmed
       }
     }
   }
 `;
+
+/** What ties a transaction to others, in a few words (empty when nothing does). */
+function linkSummary(t: {
+  readonly transferTxnId: string | null | undefined;
+  readonly refundOfTxnId: string | null | undefined;
+  readonly refundedByTxnIds: readonly string[];
+  readonly splits: readonly unknown[];
+}): string {
+  return [
+    t.transferTxnId ? "Transfer pair" : null,
+    t.refundOfTxnId ? "Refund of a purchase" : null,
+    t.refundedByTxnIds.length > 0
+      ? `Refunded ×${t.refundedByTxnIds.length}`
+      : null,
+    t.splits.length > 0 ? `Split ×${t.splits.length}` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
 
 /** How many days of exchange rates the page lists. */
 const FX_DAYS = 30;
@@ -519,6 +545,7 @@ function Content({ instanceId }: { instanceId: string }) {
                 "Bank category",
                 "Kind",
                 "Category",
+                "Links",
                 "Amount",
                 "Balance",
               ]}
@@ -543,6 +570,21 @@ function Content({ instanceId }: { instanceId: string }) {
                     {t.kind}
                   </td>
                   <td className={td}>{t.category}</td>
+                  <td
+                    className={td}
+                    title={
+                      t.splits.length === 0
+                        ? undefined
+                        : t.splits
+                            .map(
+                              (p) =>
+                                `${formatCents(p.amountCents)} ${p.category ?? ""}`,
+                            )
+                            .join("; ")
+                    }
+                  >
+                    {linkSummary(t)}
+                  </td>
                   <td className={`${td} text-right font-mono`}>
                     {formatCents(t.amountCents)}
                     {t.currency === "AUD" ? "" : ` ${t.currency}`}

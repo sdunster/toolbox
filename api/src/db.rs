@@ -1274,9 +1274,47 @@ pub struct TxnEnrichment {
     /// baseline spending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
+    /// The other side of a transfer between two of the household's accounts
+    /// (`household::links`): each side names the other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_txn_id: Option<String>,
+    /// On a refund: the purchase it gives money back for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund_of_txn_id: Option<String>,
+    /// On a purchase: the refunds linked to it. Bookkeeping kept in step
+    /// with each refund's `refund_of_txn_id`; it has no provenance of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refunded_by_txn_ids: Vec<String>,
+    /// The parts a transaction is split into; they sum to its amount.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<TxnSplit>,
     /// Provenance by field name (`household::enrich::Field::as_str`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub prov: std::collections::BTreeMap<String, FieldProvenance>,
+}
+
+/// One part of a split transaction: some of its amount, with the
+/// enrichment values that differ from the transaction's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TxnSplit {
+    /// Signed like the transaction's amount.
+    pub amount_cents: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// A value left out is the transaction's own.
+    #[serde(flatten)]
+    pub values: EnrichmentPatch,
+}
+
+/// One transaction's part of [`Handler::update_household_txn_enrichments`].
+#[derive(Clone, Debug)]
+pub struct TxnEnrichmentWrite {
+    pub txn_id: String,
+    /// The `enrichment_version` the caller read.
+    pub expected_version: u32,
+    pub enrichment: TxnEnrichment,
+    pub event: HouseholdEnrichmentEvent,
 }
 
 impl TxnEnrichment {
@@ -3840,6 +3878,12 @@ pub trait Handler: Sync {
         event: &HouseholdEnrichmentEvent,
     ) -> impl Future<Output = Result<bool>> + Send;
     /// A transaction's enrichment history, newest first.
+    /// The same for several transactions at once, all or nothing — what a
+    /// link between two transactions needs. `false` when any has moved on.
+    fn update_household_txn_enrichments(
+        &self,
+        writes: &[TxnEnrichmentWrite],
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn list_household_enrichment_events(
         &self,
         txn_id: &str,

@@ -751,9 +751,15 @@ date, and an account's nearest transaction before/after a date (reconciliation).
 - `enrichment` (S, JSON, absent while empty) — what the transaction means: `kind`, `category`,
   `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `event`, and `prov`
   (per field: `source` `rule`|`llm`|`human`, `confidence` 0–100, `confirmed`, and `rule_id` when a
-  rule set it). The only part of
+  rule set it). It also holds the row's links (`household::links`), each absent when unset:
+  `transfer_txn_id` (the other side of a transfer; that row names this one), `refund_of_txn_id`
+  (on a refund: its purchase), `refunded_by_txn_ids` (on a purchase: its refunds, kept in step
+  with them and without provenance of its own) and `splits` (a list of `{amount_cents, note}`
+  plus the values that differ from the row's own, summing to `amount_cents`). `prov` keys
+  `transfer`, `refund` and `splits` say who proposed each. The only part of
   the row that changes after import. `enrichment_version` (N, absent until the first write) —
-  bumped by every enrichment write, which is conditioned on it.
+  bumped by every enrichment write, which is conditioned on it. A link's two rows are written in
+  one `TransactWriteItems`, each conditioned on its own version.
 - `superseded_at` (N), `superseded_by` (S, a conflict id) — set when a conflict's resolution
   replaced or removed it. Kept forever, but filtered out of every listing, overlap comparison and
   reconciliation neighbour.
@@ -858,8 +864,10 @@ Append-only history of every change to a transaction's enrichment, written in th
 
 - `instance_id` (S); `action` (S, a reserved word: alias it) — `propose` | `confirm`; `source`
   (S) — `rule` | `llm` | `human`; `confidence` (N, absent for a confirmation).
-- `fields` (SS, absent when empty) — the enrichment fields that changed.
-- `after` (S, JSON) — the whole enrichment after the change. `actor_user_id` (S).
+- `fields` (SS, absent when empty) — the enrichment fields that changed (`transfer`, `refund` and
+  `splits` among them).
+- `after` (S, JSON) — the whole enrichment after the change, links included. `actor_user_id` (S).
+- A link or unlink writes one row per transaction it changed, in the same transaction as both.
 
 ---
 

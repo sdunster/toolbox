@@ -769,6 +769,34 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     `disabled`. A rule is a person's standing decision: the MCP tools say to add one only with
     the user's agreement, after `preview_household_rule` (`householdRuleMatches`). **No rules
     are seeded** — a household starts with none.
+  - **Links (`household/links.rs`): transfers, refunds and splits, stored in the enrichment.**
+    A transfer between two of the household's accounts is two transactions; linking them
+    (`linkHouseholdTransfer`) has each name the other (`transfer_txn_id`) and makes both
+    `transfer`. A refund is linked to its purchase (`linkHouseholdRefund`: `refund_of_txn_id` on
+    the refund, `refunded_by_txn_ids` on the purchase, never adding up to more than it). A split
+    (`splitHouseholdTransaction`) is 2–20 parts on the row that sum to its amount exactly, each
+    carrying only the values that differ from the transaction's own. No new table: all three are
+    fields of the `enrichment` JSON (`enrich::Field::{Transfer, Refund, Splits}`), so they have
+    provenance like any other — **a link or split is a proposal** (source `llm`, a confidence,
+    in the review queue while that is low), confirmed by `confirmHouseholdEnrichment` with the
+    rest of the transaction. **Both sides of a link are written in one `TransactWriteItems`**
+    (`update_household_txn_enrichments`, each row conditioned on its own `enrichment_version`,
+    each with its history row), so a pair never half-links; linking the same pair again writes
+    nothing. **A link pins the kind** (`enrich::pinned_kind`): a proposal or rule that would
+    change it is skipped and a confirmation that would is refused, in the two pure functions
+    every write goes through — so "linked transfer" and "kind = transfer" can't drift apart.
+    Linking is refused, not forced, when a person or rule already set another kind. **Removing
+    a link is `unlinkHouseholdTransaction`, a person's decision that clears both sides**; a
+    confirmation's `clear` refuses `TRANSFER`/`REFUND` (it only has one row) but does remove
+    `SPLITS`. A transfer can't be split or carry a refund link. **The server never guesses a
+    link**: `householdTransferSuggestions` (`links::suggest_transfers`) only lists candidate
+    pairs — equal and opposite amounts in one currency, different accounts, a few days apart,
+    each transaction in at most one pair, a reference both descriptions share ranked first —
+    for the client and the user to accept. A transfer to an account nobody imported has one
+    side: it is just `kind = transfer`, unlinked. A different-currency transfer keeps both
+    amounts and is only ever linked by hand. Known gap: a conflict resolved with `supersede`
+    doesn't move a link off the superseded row — its counterpart still names it until someone
+    unlinks and links the replacement.
   - **Balance checks (`household/balance.rs`, `{prefix}_household_balance_check`): a balance read
     off a statement, compared on every read.** `recordHouseholdBalance` (any member) stores one
     account's closing balance for one day — id `{account_id}#{date}`, so recording the day again
@@ -842,7 +870,9 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   `setNumberFormat` are deliberately not tools — `finalize_invoice`'s and `issue_credit_note`'s
   optional owner-only `number` (plus a past date) is what importing an existing document under its
   original number and date needs, in the one irreversible call.
-  The household tools (`mcp/household.rs`) never send email.
+  The household tools (`mcp/household.rs`) never send email. `unlink_household_transaction`,
+  like `confirm_household_enrichment`, records the user's decision and says to call it only on
+  the user's word; the link and split tools are proposals with a confidence.
   Every tool's description must say plainly if it sends customer email. `whoami` (memberships with
   role and instance kind) is the first tool; call it first to learn which instances apply.
 

@@ -29,6 +29,7 @@ use super::household::{
     HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdFxRate,
     HouseholdImportBatch, HouseholdMerchant, HouseholdPerson, HouseholdReviewQueue, HouseholdRule,
     HouseholdRuleMatchInput, HouseholdRuleMatches, HouseholdTransaction,
+    HouseholdTransferSuggestions,
 };
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3889,6 +3890,36 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<HouseholdRuleMatches> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::rule_matches(&**app, instance_id.as_str(), &matcher, limit).await
+    }
+
+    /// Pairs that look like one transfer between two of the household's
+    /// accounts, among the transactions dated `from` to `to` (at most two
+    /// years): equal and opposite amounts in the same currency, in
+    /// different accounts, at most `maxDaysApart` (≤ 14) days apart, neither
+    /// side linked, split or already given another kind. Each transaction
+    /// appears in at most one pair — those sharing a reference first, then
+    /// the closest in time. Links nothing: accept one with
+    /// `linkHouseholdTransfer`. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_transfer_suggestions(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        from: String,
+        to: String,
+        #[graphql(default = 3)] max_days_apart: i32,
+        #[graphql(default = 50)] limit: i32,
+    ) -> Result<HouseholdTransferSuggestions> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::transfer_suggestions(
+            &**app,
+            instance_id.as_str(),
+            &from,
+            &to,
+            max_days_apart,
+            limit,
+        )
+        .await
     }
 
     /// The review queue: transactions with no kind yet, or with a field

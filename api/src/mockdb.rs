@@ -485,6 +485,13 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn update_household_txn_enrichments(
+        &self,
+        _writes: &[db::TxnEnrichmentWrite],
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
     async fn list_household_enrichment_events(
         &self,
         _txn_id: &str,

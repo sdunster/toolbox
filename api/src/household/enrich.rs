@@ -41,10 +41,16 @@ pub enum Field {
     Essential,
     Business,
     Event,
+    /// The link to the other side of a transfer (`household::links`).
+    Transfer,
+    /// A refund's link to its purchase.
+    Refund,
+    /// The parts a transaction is split into.
+    Splits,
 }
 
 impl Field {
-    pub const ALL: [Field; 8] = [
+    pub const ALL: [Field; 11] = [
         Field::Kind,
         Field::Category,
         Field::Merchant,
@@ -53,6 +59,9 @@ impl Field {
         Field::Essential,
         Field::Business,
         Field::Event,
+        Field::Transfer,
+        Field::Refund,
+        Field::Splits,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -65,6 +74,9 @@ impl Field {
             Field::Essential => "essential",
             Field::Business => "business",
             Field::Event => "event",
+            Field::Transfer => "transfer",
+            Field::Refund => "refund",
+            Field::Splits => "splits",
         }
     }
 
@@ -90,6 +102,8 @@ impl Patch {
                 Field::Essential => self.essential.is_some(),
                 Field::Business => self.business.is_some(),
                 Field::Event => self.event.is_some(),
+                // Links and splits are never part of a patch.
+                Field::Transfer | Field::Refund | Field::Splits => false,
             })
             .collect()
     }
@@ -105,6 +119,7 @@ impl Patch {
             Field::Essential => self.essential = from.essential,
             Field::Business => self.business = from.business,
             Field::Event => self.event = from.event.clone(),
+            Field::Transfer | Field::Refund | Field::Splits => {}
         }
     }
 }
@@ -213,6 +228,21 @@ pub fn is_set(e: &TxnEnrichment, field: Field) -> bool {
         Field::Essential => e.essential.is_some(),
         Field::Business => e.business.is_some(),
         Field::Event => e.event.is_some(),
+        Field::Transfer => e.transfer_txn_id.is_some(),
+        Field::Refund => e.refund_of_txn_id.is_some(),
+        Field::Splits => !e.splits.is_empty(),
+    }
+}
+
+/// The kind a link pins: a transaction linked as one side of a transfer is
+/// a transfer, and one linked to its purchase is a refund, until unlinked.
+pub fn pinned_kind(e: &TxnEnrichment) -> Option<TxnKind> {
+    if e.transfer_txn_id.is_some() {
+        Some(TxnKind::Transfer)
+    } else if e.refund_of_txn_id.is_some() {
+        Some(TxnKind::Refund)
+    } else {
+        None
     }
 }
 
@@ -226,11 +256,16 @@ fn set(e: &mut TxnEnrichment, field: Field, p: &Patch) {
         Field::Essential => e.essential = p.essential,
         Field::Business => e.business = p.business,
         Field::Event => e.event = p.event.clone(),
+        // Set by `household::links` only; a patch never carries them.
+        Field::Transfer | Field::Refund | Field::Splits => {}
     }
 }
 
 fn unset(e: &mut TxnEnrichment, field: Field) {
     set(e, field, &Patch::default());
+    if field == Field::Splits {
+        e.splits.clear();
+    }
     e.prov.remove(field.as_str());
 }
 
@@ -257,8 +292,8 @@ fn rank(source: EnrichmentSource) -> u8 {
 
 /// Apply values that didn't come from a person. Each field of `patch` is
 /// set with the provenance `prov_for` gives it (unconfirmed), unless the
-/// field is locked: confirmed, or set by a source that outranks the new
-/// one. A field already holding the same value and provenance is neither
+/// field is locked: confirmed, set by a source that outranks the new one,
+/// or a kind that a link pins ([`pinned_kind`]). A field already holding the same value and provenance is neither
 /// applied nor skipped, so applying the same thing twice changes nothing.
 pub fn apply_sourced(
     current: &TxnEnrichment,
@@ -274,7 +309,10 @@ pub fn apply_sourced(
             .prov
             .get(field.as_str())
             .is_some_and(|p| p.confirmed || rank(p.source) > rank(prov.source));
-        if locked {
+        // A link pins the kind: nothing but unlinking changes it.
+        let pinned =
+            field == Field::Kind && pinned_kind(current).is_some_and(|k| patch.kind != Some(k));
+        if locked || pinned {
             skipped.push(field);
             continue;
         }
@@ -306,7 +344,8 @@ pub fn apply_proposal(current: &TxnEnrichment, patch: &Patch, confidence: u8) ->
 /// Apply a person's decision: `clear` removes fields, `patch` sets fields
 /// as theirs, and every other field already set becomes confirmed (its
 /// source kept). Returns the result and the fields that changed in any way.
-/// A field in both `patch` and `clear` is an error.
+/// A field in both `patch` and `clear` is an error, and so is clearing a
+/// link (that takes both transactions) or changing a kind a link pins.
 pub fn apply_confirmation(
     current: &TxnEnrichment,
     patch: &Patch,
@@ -315,6 +354,25 @@ pub fn apply_confirmation(
     let setting = patch.fields();
     if let Some(f) = clear.iter().find(|f| setting.contains(f)) {
         return Err(format!("{} is both set and cleared", f.as_str()));
+    }
+    if clear
+        .iter()
+        .any(|f| matches!(f, Field::Transfer | Field::Refund))
+    {
+        return Err("a link is removed by unlinking the transaction, not by clearing it".into());
+    }
+    if let Some(pinned) = pinned_kind(current) {
+        let changes = patch.kind.is_some_and(|k| k != pinned) || clear.contains(&Field::Kind);
+        if changes {
+            return Err(format!(
+                "its kind is fixed by its {} link; unlink it first",
+                if pinned == TxnKind::Transfer {
+                    "transfer"
+                } else {
+                    "refund"
+                }
+            ));
+        }
     }
     let human = FieldProvenance {
         source: EnrichmentSource::Human,
@@ -630,6 +688,80 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_link_pins_the_kind() {
+        let linked = TxnEnrichment {
+            kind: Some(TxnKind::Transfer),
+            transfer_txn_id: Some("other".into()),
+            ..Default::default()
+        };
+        assert_eq!(pinned_kind(&linked), Some(TxnKind::Transfer));
+        // A proposal or a rule can't make it anything else…
+        let out = apply_proposal(&linked, &patch(TxnKind::Spend, "food.groceries"), 99);
+        assert_eq!(out.skipped, [Field::Kind]);
+        assert_eq!(out.applied, [Field::Category]);
+        let out = apply_sourced(&linked, &patch(TxnKind::Fee, "other.misc"), by_rule("r1"));
+        assert_eq!(out.skipped, [Field::Kind]);
+        // …and neither can a person, short of unlinking.
+        let kind = |k| Patch {
+            kind: Some(k),
+            ..Default::default()
+        };
+        assert!(apply_confirmation(&linked, &kind(TxnKind::Spend), &[]).is_err());
+        assert!(apply_confirmation(&linked, &Patch::default(), &[Field::Kind]).is_err());
+        assert!(apply_confirmation(&linked, &Patch::default(), &[Field::Transfer]).is_err());
+        assert!(apply_confirmation(&linked, &Patch::default(), &[Field::Refund]).is_err());
+        // Confirming it as it stands is fine, and confirms the link too.
+        let mut proposed = linked.clone();
+        for f in ["kind", "transfer"] {
+            proposed.prov.insert(
+                f.into(),
+                FieldProvenance {
+                    source: S::Llm,
+                    confidence: 60,
+                    confirmed: false,
+                    rule_id: None,
+                },
+            );
+        }
+        assert_eq!(
+            needs_review(&proposed, 80),
+            Some(ReviewReason::LowConfidence)
+        );
+        let (e, changed) = apply_confirmation(&proposed, &kind(TxnKind::Transfer), &[]).unwrap();
+        assert_eq!(changed, [Field::Kind, Field::Transfer]);
+        assert!(e.prov["transfer"].confirmed);
+        assert_eq!(needs_review(&e, 80), None);
+
+        let refund = TxnEnrichment {
+            refund_of_txn_id: Some("purchase".into()),
+            ..Default::default()
+        };
+        assert_eq!(pinned_kind(&refund), Some(TxnKind::Refund));
+    }
+
+    #[test]
+    fn clearing_splits_removes_them() {
+        let split = TxnEnrichment {
+            kind: Some(TxnKind::Spend),
+            splits: vec![
+                crate::db::TxnSplit {
+                    amount_cents: -700,
+                    ..Default::default()
+                },
+                crate::db::TxnSplit {
+                    amount_cents: -300,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(is_set(&split, Field::Splits));
+        let (e, changed) = apply_confirmation(&split, &Patch::default(), &[Field::Splits]).unwrap();
+        assert!(e.splits.is_empty());
+        assert!(changed.contains(&Field::Splits));
     }
 
     #[test]

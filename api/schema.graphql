@@ -1211,6 +1211,10 @@ type HouseholdEnrichmentEvent {
 	The enrichment after the change.
 	"""
 	after: HouseholdEnrichmentValues!
+	"""
+	The links and split after the change.
+	"""
+	linksAfter: HouseholdTxnLinks!
 }
 
 """
@@ -1225,6 +1229,18 @@ enum HouseholdEnrichmentField {
 	ESSENTIAL
 	BUSINESS
 	EVENT
+	"""
+	The link to the other side of a transfer (`transferTxnId`).
+	"""
+	TRANSFER
+	"""
+	A refund's link to its purchase (`refundOfTxnId`).
+	"""
+	REFUND
+	"""
+	The parts it is split into (`splits`).
+	"""
+	SPLITS
 }
 
 """
@@ -1474,6 +1490,36 @@ type HouseholdImportResult {
 }
 
 """
+Which link `unlinkHouseholdTransaction` removes.
+"""
+enum HouseholdLinkKind {
+	"""
+	The link to the other side of a transfer; removed from both sides.
+	"""
+	TRANSFER
+	"""
+	A refund's link to its purchase; name the refund.
+	"""
+	REFUND
+}
+
+"""
+What a link or unlink did.
+"""
+type HouseholdLinkResult {
+	"""
+	The transactions involved, as they are now — the one named first,
+	then the other.
+	"""
+	transactions: [HouseholdTransaction!]!
+	"""
+	`false` when they were already linked (or unlinked) like that and
+	nothing was written.
+	"""
+	changed: Boolean!
+}
+
+"""
 Who a transaction was with (`household_merchant`).
 """
 type HouseholdMerchant {
@@ -1650,6 +1696,41 @@ type HouseholdRulesApplied {
 }
 
 """
+One part of a split.
+"""
+input HouseholdSplitInput {
+	"""
+	Signed like the transaction's amount (a purchase's parts are
+	negative); the parts must add up to it exactly.
+	"""
+	amountCents: Int!
+	"""
+	What the part is, in a few words (at most 100 characters).
+	"""
+	note: String
+	kind: HouseholdTxnKind
+	"""
+	A category id from `householdCategories`.
+	"""
+	category: String
+	"""
+	A merchant of this household (`householdMerchants`).
+	"""
+	merchantId: ID
+	"""
+	Lowercased and de-duplicated; at most 10.
+	"""
+	tags: [String!]
+	"""
+	A person of this household.
+	"""
+	beneficiaryPersonId: ID
+	essential: Boolean
+	business: Boolean
+	event: String
+}
+
+"""
 One transaction (`household_txn`) — what the bank's export says, never
 edited.
 """
@@ -1703,9 +1784,63 @@ type HouseholdTransaction {
 	"""
 	event: String
 	"""
+	The other side of a transfer between two of the household's
+	accounts (`linkHouseholdTransfer`); that transaction names this one.
+	"""
+	transferTxnId: ID
+	"""
+	On a refund: the purchase it gives money back for
+	(`linkHouseholdRefund`).
+	"""
+	refundOfTxnId: ID
+	"""
+	On a purchase: the refunds linked to it.
+	"""
+	refundedByTxnIds: [ID!]!
+	"""
+	The parts it is split into (`splitHouseholdTransaction`); they sum
+	to `amountCents`. Empty when it isn't split.
+	"""
+	splits: [HouseholdTxnSplit!]!
+	"""
 	Where each set enrichment field came from.
 	"""
 	provenance: [HouseholdFieldProvenance!]!
+}
+
+"""
+A pair that looks like one transfer between two accounts.
+"""
+type HouseholdTransferSuggestion {
+	"""
+	The money-out side.
+	"""
+	fromTransaction: HouseholdTransaction!
+	"""
+	The money-in side.
+	"""
+	toTransaction: HouseholdTransaction!
+	daysApart: Int!
+	"""
+	A reference both descriptions carry — strong evidence when present.
+	"""
+	sharedReference: String
+	"""
+	How many other transactions either side could equally pair with;
+	`0` means each is the other's only candidate.
+	"""
+	alternatives: Int!
+}
+
+"""
+`householdTransferSuggestions`'s result.
+"""
+type HouseholdTransferSuggestions {
+	"""
+	How many pairs there are in all; `suggestions` holds the first `limit`.
+	"""
+	total: Int!
+	suggestions: [HouseholdTransferSuggestion!]!
 }
 
 """
@@ -1731,6 +1866,51 @@ enum HouseholdTxnKind {
 	A zero-amount line the bank uses for a message; counted nowhere.
 	"""
 	NOTICE
+}
+
+"""
+What ties a transaction to others, and how it is divided up.
+"""
+type HouseholdTxnLinks {
+	"""
+	The other side of a transfer between two of the household's
+	accounts (`linkHouseholdTransfer`); that transaction names this one.
+	"""
+	transferTxnId: ID
+	"""
+	On a refund: the purchase it gives money back for
+	(`linkHouseholdRefund`).
+	"""
+	refundOfTxnId: ID
+	"""
+	On a purchase: the refunds linked to it.
+	"""
+	refundedByTxnIds: [ID!]!
+	"""
+	The parts it is split into (`splitHouseholdTransaction`); they sum
+	to `amountCents`. Empty when it isn't split.
+	"""
+	splits: [HouseholdTxnSplit!]!
+}
+
+"""
+One part of a split transaction. A value left `null` is the
+transaction's own.
+"""
+type HouseholdTxnSplit {
+	"""
+	Signed like the transaction's amount.
+	"""
+	amountCents: Int!
+	note: String
+	kind: HouseholdTxnKind
+	category: String
+	merchantId: ID
+	tags: [String!]
+	beneficiaryPersonId: ID
+	essential: Boolean
+	business: Boolean
+	event: String
 }
 
 """
@@ -2840,6 +3020,48 @@ type MutationRoot {
 	"""
 	confirmHouseholdEnrichment(instanceId: ID!, confirmations: [HouseholdEnrichmentConfirmation!]!): [HouseholdEnrichmentResult!]!
 	"""
+	Link the two sides of one transfer between two of the household's
+	accounts: money out of one, the same amount into the other (in
+	another currency, any two opposite amounts), at most 14 days apart.
+	Each then names the other, and both become kind `TRANSFER` (category
+	`transfer.internal`), so no report counts either as spending or
+	income. A proposal like `proposeHouseholdEnrichment` (source `LLM`,
+	unconfirmed, with a 0–100 confidence): confirm it with
+	`confirmHouseholdEnrichment`. Refused when either side is already
+	linked to something else, is split, has a refund link, or has a kind
+	a person or rule set to anything but `TRANSFER`. Linking the same
+	pair again changes nothing. Member; refuses another kind.
+	"""
+	linkHouseholdTransfer(instanceId: ID!, txnId: ID!, otherTxnId: ID!, confidence: Int!): HouseholdLinkResult!
+	"""
+	Link a refund (money in) to the purchase it gives money back for
+	(money out, the same currency, dated on or before it), so a report
+	can net one against the other. The refund becomes kind `REFUND`;
+	the purchase lists it in `refundedByTxnIds`. A purchase's refunds
+	can't add up to more than it. A proposal (source `LLM`, unconfirmed,
+	with a 0–100 confidence), like `linkHouseholdTransfer`. Member;
+	refuses another kind.
+	"""
+	linkHouseholdRefund(instanceId: ID!, refundTxnId: ID!, purchaseTxnId: ID!, confidence: Int!): HouseholdLinkResult!
+	"""
+	Remove a link — a person's decision that it was wrong. `TRANSFER`
+	clears both sides; `REFUND` (name the refund) clears it and its
+	entry on the purchase. Kinds and categories stay as they are, and
+	can be changed again once unlinked. Member; refuses another kind.
+	"""
+	unlinkHouseholdTransaction(instanceId: ID!, txnId: ID!, link: HouseholdLinkKind!): HouseholdLinkResult!
+	"""
+	Split one transaction into 2–20 parts that add up to its amount
+	exactly, each signed like it and carrying the enrichment values that
+	differ from the transaction's own (a supermarket shop that was part
+	gift). Replaces an unconfirmed split; a confirmed one is left alone
+	(`skipped`). A proposal (source `LLM`, unconfirmed, with a 0–100
+	confidence). To remove a split, `confirmHouseholdEnrichment` with
+	`clear: [SPLITS]`. A linked transfer can't be split. Member; refuses
+	another kind.
+	"""
+	splitHouseholdTransaction(instanceId: ID!, txnId: ID!, parts: [HouseholdSplitInput!]!, confidence: Int!): HouseholdEnrichmentResult!
+	"""
 	Record an account's closing balance on a day, as a statement shows
 	it (`balanceCents` signed from the account's perspective: money owed
 	is negative), and report whether the imported transactions agree.
@@ -3491,6 +3713,17 @@ type QueryRoot {
 	another kind.
 	"""
 	householdRuleMatches(instanceId: ID!, match: HouseholdRuleMatchInput!, limit: Int! = 20): HouseholdRuleMatches!
+	"""
+	Pairs that look like one transfer between two of the household's
+	accounts, among the transactions dated `from` to `to` (at most two
+	years): equal and opposite amounts in the same currency, in
+	different accounts, at most `maxDaysApart` (≤ 14) days apart, neither
+	side linked, split or already given another kind. Each transaction
+	appears in at most one pair — those sharing a reference first, then
+	the closest in time. Links nothing: accept one with
+	`linkHouseholdTransfer`. Member; refuses another kind.
+	"""
+	householdTransferSuggestions(instanceId: ID!, from: String!, to: String!, maxDaysApart: Int! = 3, limit: Int! = 50): HouseholdTransferSuggestions!
 	"""
 	The review queue: transactions with no kind yet, or with a field
 	proposed below `belowConfidence` that nobody has confirmed — oldest
