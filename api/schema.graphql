@@ -1074,6 +1074,18 @@ type HouseholdBalanceCheck {
 	createdAt: Int!
 }
 
+"""
+An assignable category (the list is fixed in code).
+"""
+type HouseholdCategory {
+	"""
+	`group.leaf` — what a transaction stores.
+	"""
+	id: String!
+	group: String!
+	label: String!
+}
+
 type HouseholdConflict {
 	id: ID!
 	accountId: ID!
@@ -1143,6 +1155,169 @@ type HouseholdDateRange {
 }
 
 """
+How an enrichment change was made.
+"""
+enum HouseholdEnrichmentAction {
+	PROPOSE
+	CONFIRM
+}
+
+"""
+One transaction's confirmation: `values` are set as the person's own,
+`clear` removes fields, and every other field already set is confirmed.
+"""
+input HouseholdEnrichmentConfirmation {
+	txnId: ID!
+	kind: HouseholdTxnKind
+	"""
+	A category id from `householdCategories`.
+	"""
+	category: String
+	"""
+	A merchant of this household (`householdMerchants`).
+	"""
+	merchantId: ID
+	"""
+	Lowercased and de-duplicated; at most 10.
+	"""
+	tags: [String!]
+	"""
+	A person of this household.
+	"""
+	beneficiaryPersonId: ID
+	essential: Boolean
+	business: Boolean
+	event: String
+	clear: [HouseholdEnrichmentField!]! = []
+}
+
+"""
+One change to a transaction's enrichment (`household_enrichment_event`).
+"""
+type HouseholdEnrichmentEvent {
+	id: ID!
+	createdAt: Int!
+	action: HouseholdEnrichmentAction!
+	source: HouseholdEnrichmentSource!
+	"""
+	The proposal's confidence (none for a confirmation).
+	"""
+	confidence: Int
+	"""
+	The fields that changed.
+	"""
+	fields: [HouseholdEnrichmentField!]!
+	"""
+	The enrichment after the change.
+	"""
+	after: HouseholdEnrichmentValues!
+}
+
+"""
+An enrichment field.
+"""
+enum HouseholdEnrichmentField {
+	KIND
+	CATEGORY
+	MERCHANT
+	TAGS
+	BENEFICIARY
+	ESSENTIAL
+	BUSINESS
+	EVENT
+}
+
+"""
+One transaction's proposed enrichment.
+"""
+input HouseholdEnrichmentProposal {
+	txnId: ID!
+	kind: HouseholdTxnKind
+	"""
+	A category id from `householdCategories`.
+	"""
+	category: String
+	"""
+	A merchant of this household (`householdMerchants`).
+	"""
+	merchantId: ID
+	"""
+	Lowercased and de-duplicated; at most 10.
+	"""
+	tags: [String!]
+	"""
+	A person of this household.
+	"""
+	beneficiaryPersonId: ID
+	essential: Boolean
+	business: Boolean
+	event: String
+	"""
+	0–100: how sure the proposer is, across the fields given.
+	"""
+	confidence: Int!
+}
+
+"""
+What a propose/confirm did to one transaction.
+"""
+type HouseholdEnrichmentResult {
+	transaction: HouseholdTransaction!
+	"""
+	Fields that changed (set, cleared or confirmed).
+	"""
+	applied: [HouseholdEnrichmentField!]!
+	"""
+	Proposed fields left alone because a person set or confirmed them.
+	"""
+	skipped: [HouseholdEnrichmentField!]!
+}
+
+"""
+Who set an enrichment field.
+"""
+enum HouseholdEnrichmentSource {
+	"""
+	A deterministic rule.
+	"""
+	RULE
+	"""
+	Proposed by an AI client.
+	"""
+	LLM
+	"""
+	A person.
+	"""
+	HUMAN
+}
+
+"""
+A transaction's enrichment values.
+"""
+type HouseholdEnrichmentValues {
+	kind: HouseholdTxnKind
+	"""
+	A category id from `householdCategories` (`food.groceries`).
+	"""
+	category: String
+	merchantId: ID
+	tags: [String!]!
+	"""
+	Who it was for; `null` means the household.
+	"""
+	beneficiaryPersonId: ID
+	essential: Boolean
+	"""
+	For the sole-trader business, not the household.
+	"""
+	business: Boolean
+	"""
+	A one-off it belongs to (a trip, a build).
+	"""
+	event: String
+}
+
+"""
 A row of an export the parser left out.
 """
 type HouseholdExcludedRow {
@@ -1151,6 +1326,22 @@ type HouseholdExcludedRow {
 	"""
 	lineNo: Int!
 	reason: String!
+}
+
+"""
+Where one enrichment field's value came from.
+"""
+type HouseholdFieldProvenance {
+	field: HouseholdEnrichmentField!
+	source: HouseholdEnrichmentSource!
+	"""
+	0–100.
+	"""
+	confidence: Int!
+	"""
+	A person confirmed it; a proposal never overwrites it.
+	"""
+	confirmed: Boolean!
 }
 
 """
@@ -1251,6 +1442,16 @@ type HouseholdImportResult {
 	alreadyImported: Boolean!
 }
 
+"""
+Who a transaction was with (`household_merchant`).
+"""
+type HouseholdMerchant {
+	id: ID!
+	name: String!
+	createdAt: Int!
+	updatedAt: Int!
+}
+
 type HouseholdPerson {
 	id: ID!
 	name: String!
@@ -1275,6 +1476,41 @@ input HouseholdPersonInput {
 enum HouseholdPersonKindType {
 	ADULT
 	CHILD
+}
+
+type HouseholdReviewItem {
+	transaction: HouseholdTransaction!
+	reason: HouseholdReviewReason!
+}
+
+"""
+`householdNeedsReview`'s result.
+"""
+type HouseholdReviewQueue {
+	"""
+	How many transactions need review in all; `items` holds the oldest
+	`limit` of them.
+	"""
+	total: Int!
+	items: [HouseholdReviewItem!]!
+	"""
+	Open import conflicts (`householdConflicts`), which also need a person.
+	"""
+	openConflicts: Int!
+}
+
+"""
+Why a transaction needs review.
+"""
+enum HouseholdReviewReason {
+	"""
+	It has no kind yet, so no report can count it correctly.
+	"""
+	NO_KIND
+	"""
+	A field was proposed with low confidence and nobody has confirmed it.
+	"""
+	LOW_CONFIDENCE
 }
 
 """
@@ -1310,6 +1546,55 @@ type HouseholdTransaction {
 	"""
 	batchId: ID!
 	lineNo: Int!
+	kind: HouseholdTxnKind
+	"""
+	A category id from `householdCategories` (`food.groceries`).
+	"""
+	category: String
+	merchantId: ID
+	tags: [String!]!
+	"""
+	Who it was for; `null` means the household.
+	"""
+	beneficiaryPersonId: ID
+	essential: Boolean
+	"""
+	For the sole-trader business, not the household.
+	"""
+	business: Boolean
+	"""
+	A one-off it belongs to (a trip, a build).
+	"""
+	event: String
+	"""
+	Where each set enrichment field came from.
+	"""
+	provenance: [HouseholdFieldProvenance!]!
+}
+
+"""
+What a transaction is, for reporting. Only `SPEND` (net of `REFUND`) is
+spending.
+"""
+enum HouseholdTxnKind {
+	SPEND
+	INCOME
+	"""
+	Money moving between accounts — never spending or income by itself.
+	"""
+	TRANSFER
+	REFUND
+	FEE
+	INTEREST
+	"""
+	Buying or selling investments.
+	"""
+	INVESTMENT
+	TAX
+	"""
+	A zero-amount line the bank uses for a message; counted nowhere.
+	"""
+	NOTICE
 }
 
 """
@@ -2373,6 +2658,32 @@ type MutationRoot {
 	"""
 	resolveHouseholdConflict(id: ID!, resolution: HouseholdConflictResolution!): HouseholdConflict!
 	"""
+	Add a merchant to a household instance. Names are unique in the
+	household, ignoring case. Member; refuses another kind.
+	"""
+	createHouseholdMerchant(instanceId: ID!, name: String!): HouseholdMerchant!
+	"""
+	Rename a merchant. Any member; `NOT_FOUND` for one that's missing or
+	not yours.
+	"""
+	updateHouseholdMerchant(id: ID!, name: String!): HouseholdMerchant!
+	"""
+	Propose enrichment for up to 50 transactions (source `LLM`, each with
+	a 0–100 confidence). The whole batch is validated before anything is
+	written. A field a person set or confirmed is never overwritten — it
+	comes back in `skipped`. Applied fields are unconfirmed. The bank's
+	own facts never change. Member; refuses another kind.
+	"""
+	proposeHouseholdEnrichment(instanceId: ID!, proposals: [HouseholdEnrichmentProposal!]!): [HouseholdEnrichmentResult!]!
+	"""
+	Record a person's decision on up to 50 transactions: the values
+	given are set as theirs, `clear` removes fields, and every other
+	field already set is confirmed — so a confirmation with only a
+	`txnId` means "what's there is right". Confirmed fields are never
+	overwritten by a proposal. Member; refuses another kind.
+	"""
+	confirmHouseholdEnrichment(instanceId: ID!, confirmations: [HouseholdEnrichmentConfirmation!]!): [HouseholdEnrichmentResult!]!
+	"""
 	Record an account's closing balance on a day, as a statement shows
 	it (`balanceCents` signed from the account's perspective: money owed
 	is negative), and report whether the imported transactions agree.
@@ -3003,6 +3314,28 @@ type QueryRoot {
 	open conflicts. Member; refuses another kind.
 	"""
 	householdCoverage(instanceId: ID!): [HouseholdAccountCoverage!]!
+	"""
+	The household category list — fixed in code, the same for every
+	household. A transaction's `category` is one of these ids.
+	"""
+	householdCategories: [HouseholdCategory!]!
+	"""
+	A household instance's merchants, by name. Member; refuses another
+	kind.
+	"""
+	householdMerchants(instanceId: ID!): [HouseholdMerchant!]!
+	"""
+	The review queue: transactions with no kind yet, or with a field
+	proposed below `belowConfidence` that nobody has confirmed — oldest
+	first, at most `limit` (≤ 200), with the total and the number of open
+	import conflicts. Member; refuses another kind.
+	"""
+	householdNeedsReview(instanceId: ID!, accountId: ID, belowConfidence: Int! = 80, limit: Int! = 50): HouseholdReviewQueue!
+	"""
+	Every change to one transaction's enrichment, newest first. Any
+	member; `NOT_FOUND` for a transaction that's missing or not yours.
+	"""
+	householdEnrichmentHistory(txnId: ID!): [HouseholdEnrichmentEvent!]!
 	"""
 	Balances read off statements, each with what the imported
 	transactions say about it (`status`, worked out on every read) —

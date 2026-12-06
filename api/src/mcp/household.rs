@@ -1,8 +1,8 @@
 //! MCP tools for household instances (a family's personal finances — see
 //! CLAUDE.md's "Household" entry): the people in the family and their
 //! accounts, the AUD/USD exchange rates used to report USD accounts in AUD,
-//! statement imports with their conflicts and coverage, and balance checks.
-//! Enrichment arrives in later tools.
+//! statement imports with their conflicts and coverage, balance checks, and
+//! enrichment (categories, merchants, the review queue, propose and confirm).
 //!
 //! Every tool runs one fixed GraphQL document as the caller (see
 //! [`super::tool`]), so authorization is the site's: only a real member of a
@@ -189,7 +189,85 @@ fn balance_check_schema() -> Value {
 
 /// The fields every transaction tool returns.
 const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
-    balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo";
+    balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo \
+    kind category merchantId tags beneficiaryPersonId essential business event \
+    provenance { field source confidence confirmed }";
+
+const MERCHANT_FIELDS: &str = "id name createdAt updatedAt";
+
+const TXN_KINDS: [&str; 9] = [
+    "SPEND",
+    "INCOME",
+    "TRANSFER",
+    "REFUND",
+    "FEE",
+    "INTEREST",
+    "INVESTMENT",
+    "TAX",
+    "NOTICE",
+];
+
+const ENRICHMENT_FIELDS: [&str; 8] = [
+    "KIND",
+    "CATEGORY",
+    "MERCHANT",
+    "TAGS",
+    "BENEFICIARY",
+    "ESSENTIAL",
+    "BUSINESS",
+    "EVENT",
+];
+
+/// The enrichment values a proposal or a confirmation may set.
+fn enrichment_props() -> serde_json::Map<String, Value> {
+    let props = json!({
+        "txnId": { "type": "string" },
+        "kind": { "type": "string", "enum": TXN_KINDS, "description": "What it is for \
+            reporting. SPEND: a purchase or bill. INCOME: salary, dividends, business income. \
+            TRANSFER: money moving between accounts (a loan repayment from the offset, a \
+            transfer to a partner's account) - never spending by itself. REFUND: money back \
+            for an earlier purchase. FEE: a bank fee. INTEREST: interest charged or earned. \
+            INVESTMENT: buying or selling shares/ETFs. TAX: a tax payment or refund. NOTICE: a \
+            zero-amount line the bank uses for a message." },
+        "category": { "type": "string", "description": "An id from \
+            list_household_categories, e.g. food.groceries." },
+        "merchantId": { "type": "string", "description": "An id from \
+            list_household_merchants (create_household_merchant adds one)." },
+        "tags": { "type": "array", "items": { "type": "string" },
+            "description": "Free-form, lowercased; at most 10. Replaces the whole list." },
+        "beneficiaryPersonId": { "type": "string", "description": "Who it was for, from \
+            list_household_people; leave out when it was for the household." },
+        "essential": { "type": "boolean", "description": "Essential (true) or discretionary \
+            (false) spending." },
+        "business": { "type": "boolean", "description": "For the sole-trader business \
+            rather than the household." },
+        "event": { "type": "string", "description": "A one-off it belongs to (a trip, a \
+            build), so it can be left out of baseline spending." },
+    });
+    match props {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+fn enrichment_result_schema() -> Value {
+    let fields =
+        json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } });
+    json!({ "type": "array", "items": { "type": "object", "properties": {
+        "transaction": txn_schema(),
+        "applied": fields.clone(),
+        "skipped": fields,
+    } } })
+}
+
+fn merchant_schema() -> Value {
+    json!({ "type": "object", "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "createdAt": { "type": "integer" },
+        "updatedAt": { "type": "integer" },
+    } })
+}
 
 fn batch_schema() -> Value {
     let opt_int = json!({ "type": ["integer", "null"] });
@@ -243,6 +321,22 @@ fn txn_schema() -> Value {
             "bankMerchant": opt_str,
             "batchId": { "type": "string" },
             "lineNo": { "type": "integer" },
+            "kind": { "type": ["string", "null"], "description": "Enrichment (null until \
+                set): SPEND, INCOME, TRANSFER, REFUND, FEE, INTEREST, INVESTMENT, TAX or NOTICE." },
+            "category": opt_str,
+            "merchantId": opt_str,
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "beneficiaryPersonId": opt_str,
+            "essential": { "type": ["boolean", "null"] },
+            "business": { "type": ["boolean", "null"] },
+            "event": opt_str,
+            "provenance": { "type": "array", "description": "Where each set enrichment field \
+                came from.", "items": { "type": "object", "properties": {
+                    "field": { "type": "string", "enum": ENRICHMENT_FIELDS },
+                    "source": { "type": "string", "enum": ["RULE", "LLM", "HUMAN"] },
+                    "confidence": { "type": "integer" },
+                    "confirmed": { "type": "boolean" },
+                } } },
         },
     })
 }
@@ -254,6 +348,17 @@ pub fn catalogue() -> Vec<Value> {
     update_props.insert("id".into(), json!({ "type": "string" }));
     update_props["offsetsAccountId"]["description"] =
         json!("The MORTGAGE or LOAN account this deposit account offsets; empty string clears it.");
+    let mut proposal_props = enrichment_props();
+    proposal_props.insert(
+        "confidence".into(),
+        json!({ "type": "integer", "minimum": 0, "maximum": 100 }),
+    );
+    let mut confirmation_props = enrichment_props();
+    confirmation_props.insert(
+        "clear".into(),
+        json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS },
+            "description": "Fields to remove the value of." }),
+    );
 
     vec![
         json!({
@@ -543,6 +648,169 @@ pub fn catalogue() -> Vec<Value> {
             },
             "outputSchema": wrap("conflict", conflict_schema()),
             "annotations": { "title": "Resolve an import conflict", "destructiveHint": true },
+        }),
+        json!({
+            "name": "list_household_categories",
+            "title": "List categories",
+            "description": "The household category list (id, group, label): fixed, the same \
+                for every household. A transaction's `category` is one of these ids. A \
+                category says what money was for; whether it counts as spending is its `kind`.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "outputSchema": wrap("categories", json!({ "type": "array", "items": {
+                "type": "object", "properties": {
+                    "id": { "type": "string" },
+                    "group": { "type": "string" },
+                    "label": { "type": "string" },
+                } } })),
+            "annotations": { "title": "List categories", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_merchants",
+            "title": "List merchants",
+            "description": "The merchants of a HOUSEHOLD instance, by name: who transactions \
+                were with, under one name however the bank words it. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "instanceId": { "type": "string" } },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("merchants", json!({ "type": "array", "items": merchant_schema() })),
+            "annotations": { "title": "List merchants", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "create_household_merchant",
+            "title": "Add a merchant",
+            "description": "Add a merchant to a HOUSEHOLD instance. Names are unique in the \
+                household, ignoring case - call list_household_merchants first and reuse one \
+                that exists (\"Woolworths\", not one per store). Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "name": { "type": "string" },
+                },
+                "required": ["instanceId", "name"],
+            },
+            "outputSchema": wrap("merchant", merchant_schema()),
+            "annotations": { "title": "Add a merchant" },
+        }),
+        json!({
+            "name": "update_household_merchant",
+            "title": "Rename a merchant",
+            "description": "Rename a household merchant. Every transaction linked to it shows \
+                the new name. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
+                "required": ["id", "name"],
+            },
+            "outputSchema": wrap("merchant", merchant_schema()),
+            "annotations": { "title": "Rename a merchant", "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_needs_review",
+            "title": "List transactions needing review",
+            "description": "The review queue of a HOUSEHOLD instance: transactions with no \
+                `kind` yet (reason NO_KIND), or with an enrichment field proposed below \
+                `belowConfidence` that nobody has confirmed (LOW_CONFIDENCE). Oldest first, at \
+                most `limit`; `total` is how many there are in all, and `openConflicts` how \
+                many import conflicts are open (list_household_conflicts). Work through it \
+                with propose_household_enrichment, then show the user anything you were unsure \
+                of. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "accountId": { "type": "string" },
+                    "belowConfidence": { "type": "integer", "default": 80, "minimum": 0, "maximum": 100 },
+                    "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("review", json!({ "type": "object", "properties": {
+                "total": { "type": "integer" },
+                "openConflicts": { "type": "integer" },
+                "items": { "type": "array", "items": { "type": "object", "properties": {
+                    "reason": { "type": "string", "enum": ["NO_KIND", "LOW_CONFIDENCE"] },
+                    "transaction": txn_schema(),
+                } } },
+            } })),
+            "annotations": { "title": "List transactions needing review", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "propose_household_enrichment",
+            "title": "Propose enrichment",
+            "description": "Propose what up to 50 transactions of a HOUSEHOLD instance mean: \
+                kind, category, merchant, tags, who it was for, essential, business, event. \
+                Give only the fields you can judge, and an honest `confidence` (0-100) per \
+                transaction: below 80 it stays in the review queue for the user. Proposals are \
+                recorded as coming from an AI and are unconfirmed. A field the user set or \
+                confirmed is NEVER overwritten - it comes back in `skipped`. The bank's own \
+                data (amount, date, description) never changes. The whole batch is checked \
+                before anything is written. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "proposals": { "type": "array", "minItems": 1, "maxItems": 50, "items": {
+                        "type": "object",
+                        "properties": proposal_props,
+                        "required": ["txnId", "confidence"],
+                    } },
+                },
+                "required": ["instanceId", "proposals"],
+            },
+            "outputSchema": wrap("results", enrichment_result_schema()),
+            "annotations": { "title": "Propose enrichment", "idempotentHint": true },
+        }),
+        json!({
+            "name": "confirm_household_enrichment",
+            "title": "Confirm enrichment",
+            "description": "Record the USER'S decision on up to 50 transactions - call it only \
+                with what the user told you, never on your own judgement (use \
+                propose_household_enrichment for that). For each transaction: the values given \
+                are set as the user's own; `clear` removes fields; and every other field \
+                already set is marked confirmed - so an entry with only `txnId` means \"what is \
+                there is right\". Confirmed fields are locked against later proposals. Any \
+                member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "confirmations": { "type": "array", "minItems": 1, "maxItems": 50, "items": {
+                        "type": "object",
+                        "properties": confirmation_props,
+                        "required": ["txnId"],
+                    } },
+                },
+                "required": ["instanceId", "confirmations"],
+            },
+            "outputSchema": wrap("results", enrichment_result_schema()),
+            "annotations": { "title": "Confirm enrichment", "idempotentHint": true },
+        }),
+        json!({
+            "name": "get_household_enrichment_history",
+            "title": "Get a transaction's enrichment history",
+            "description": "Every change to one household transaction's enrichment, newest \
+                first: who made it (RULE, LLM or HUMAN), whether it was a proposal or a \
+                confirmation, which fields changed and the values afterwards. Any member can \
+                read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "txnId": { "type": "string" } },
+                "required": ["txnId"],
+            },
+            "outputSchema": wrap("history", json!({ "type": "array", "items": {
+                "type": "object", "properties": {
+                    "id": { "type": "string" },
+                    "createdAt": { "type": "integer" },
+                    "action": { "type": "string", "enum": ["PROPOSE", "CONFIRM"] },
+                    "source": { "type": "string", "enum": ["RULE", "LLM", "HUMAN"] },
+                    "confidence": { "type": ["integer", "null"] },
+                    "fields": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+                    "after": { "type": "object" },
+                } } })),
+            "annotations": { "title": "Get a transaction's enrichment history", "readOnlyHint": true, "idempotentHint": true },
         }),
         json!({
             "name": "record_household_balance",
@@ -890,6 +1158,134 @@ where
                     .await,
                 "resolveHouseholdConflict",
                 "conflict",
+            )
+        }
+        "list_household_categories" => rename(
+            ctx.run(
+                "query McpCategories { householdCategories { id group label } }",
+                json!({}),
+            )
+            .await,
+            "householdCategories",
+            "categories",
+        ),
+        "list_household_merchants" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpMerchants($instanceId: ID!) {{ householdMerchants(instanceId: \
+                 $instanceId) {{ {MERCHANT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id })).await,
+                "householdMerchants",
+                "merchants",
+            )
+        }
+        "create_household_merchant" => {
+            let (Some(instance_id), Some(name)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "name"),
+            ) else {
+                return Some(missing_argument("instanceId/name"));
+            };
+            let doc = format!(
+                "mutation McpCreateMerchant($instanceId: ID!, $name: String!) {{ \
+                 createHouseholdMerchant(instanceId: $instanceId, name: $name) \
+                 {{ {MERCHANT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id, "name": name }))
+                    .await,
+                "createHouseholdMerchant",
+                "merchant",
+            )
+        }
+        "update_household_merchant" => {
+            let (Some(id), Some(name)) =
+                (string_arg(arguments, "id"), string_arg(arguments, "name"))
+            else {
+                return Some(missing_argument("id/name"));
+            };
+            let doc = format!(
+                "mutation McpUpdateMerchant($id: ID!, $name: String!) {{ \
+                 updateHouseholdMerchant(id: $id, name: $name) {{ {MERCHANT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "id": id, "name": name })).await,
+                "updateHouseholdMerchant",
+                "merchant",
+            )
+        }
+        "list_household_needs_review" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpNeedsReview($instanceId: ID!, $accountId: ID, $below: Int!, \
+                 $limit: Int!) {{ householdNeedsReview(instanceId: $instanceId, accountId: \
+                 $accountId, belowConfidence: $below, limit: $limit) {{ total openConflicts \
+                 items {{ reason transaction {{ {TXN_FIELDS} }} }} }} }}"
+            );
+            let int = |name: &str, default: i64| {
+                arguments
+                    .get(name)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(default)
+            };
+            let vars = json!({
+                "instanceId": instance_id,
+                "accountId": string_arg(arguments, "accountId"),
+                "below": int("belowConfidence", 80),
+                "limit": int("limit", 50),
+            });
+            rename(ctx.run(&doc, vars).await, "householdNeedsReview", "review")
+        }
+        "propose_household_enrichment" | "confirm_household_enrichment" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let (list, input, field) = if name == "propose_household_enrichment" {
+                (
+                    "proposals",
+                    "HouseholdEnrichmentProposal",
+                    "proposeHouseholdEnrichment",
+                )
+            } else {
+                (
+                    "confirmations",
+                    "HouseholdEnrichmentConfirmation",
+                    "confirmHouseholdEnrichment",
+                )
+            };
+            let Some(items) = arguments.get(list).filter(|v| v.is_array()) else {
+                return Some(missing_argument(list));
+            };
+            let doc = format!(
+                "mutation McpEnrich($instanceId: ID!, $items: [{input}!]!) {{ \
+                 {field}(instanceId: $instanceId, {list}: $items) {{ applied skipped \
+                 transaction {{ {TXN_FIELDS} }} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id, "items": items }))
+                    .await,
+                field,
+                "results",
+            )
+        }
+        "get_household_enrichment_history" => {
+            let Some(txn_id) = string_arg(arguments, "txnId") else {
+                return Some(missing_argument("txnId"));
+            };
+            let doc = "query McpEnrichmentHistory($txnId: ID!) { \
+                householdEnrichmentHistory(txnId: $txnId) { id createdAt action source \
+                confidence fields after { kind category merchantId tags beneficiaryPersonId \
+                essential business event } } }";
+            rename(
+                ctx.run(doc, json!({ "txnId": txn_id })).await,
+                "householdEnrichmentHistory",
+                "history",
             )
         }
         "record_household_balance" => {

@@ -568,6 +568,13 @@ impl TryInto<db::HouseholdTxn> for Item {
             created_at: n("created_at")? as u64,
             superseded_at: self.i64_field("superseded_at")?.map(|v| v as u64),
             superseded_by: self.string_field("superseded_by")?,
+            enrichment: match self.string_field("enrichment")? {
+                Some(j) => {
+                    serde_json::from_str(&j).map_err(|e| anyhow!("bad enrichment JSON: {e}"))?
+                }
+                None => db::TxnEnrichment::default(),
+            },
+            enrichment_version: self.i64_field("enrichment_version")?.unwrap_or(0) as u32,
         })
     }
 }
@@ -630,6 +637,63 @@ impl TryInto<db::HouseholdConflict> for Item {
             resolution,
             resolved_at: self.i64_field("resolved_at")?.map(|v| v as u64),
             resolved_by_user_id: self.string_field("resolved_by_user_id")?,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdMerchant> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdMerchant, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdMerchant missing {f}");
+        Ok(db::HouseholdMerchant {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            name: self.string_field("name")?.ok_or_else(|| need("name"))?,
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+            updated_at: self
+                .i64_field("updated_at")?
+                .ok_or_else(|| need("updated_at"))? as u64,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdEnrichmentEvent> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdEnrichmentEvent, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdEnrichmentEvent missing {f}");
+        let action = self.string_field("action")?.ok_or_else(|| need("action"))?;
+        let source = self.string_field("source")?.ok_or_else(|| need("source"))?;
+        let after = self.string_field("after")?.ok_or_else(|| need("after"))?;
+        let fields = match self.0.get("fields") {
+            Some(AttributeValue::Ss(v)) => {
+                let mut v = v.clone();
+                v.sort();
+                v
+            }
+            _ => Vec::new(),
+        };
+        Ok(db::HouseholdEnrichmentEvent {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            txn_id: self.string_field("txn_id")?.ok_or_else(|| need("txn_id"))?,
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+            actor_user_id: self.string_field("actor_user_id")?,
+            action: db::EnrichmentAction::parse(&action)
+                .ok_or_else(|| anyhow!("unrecognized enrichment action: {action}"))?,
+            source: db::EnrichmentSource::parse(&source)
+                .ok_or_else(|| anyhow!("unrecognized enrichment source: {source}"))?,
+            confidence: self.i64_field("confidence")?.map(|v| v as u8),
+            fields,
+            after: serde_json::from_str(&after)
+                .map_err(|e| anyhow!("bad enrichment event JSON: {e}"))?,
         })
     }
 }
@@ -4742,6 +4806,156 @@ impl db::Handler for Handler {
             }
             start = next;
         }
+    }
+
+    // ── household enrichment ──────────────────────────────────────────────
+
+    async fn update_household_txn_enrichment(
+        &self,
+        txn_id: &str,
+        expected_version: u32,
+        enrichment: &db::TxnEnrichment,
+        event: &db::HouseholdEnrichmentEvent,
+    ) -> db::Result<bool> {
+        let json = |e: &db::TxnEnrichment| {
+            serde_json::to_string(e).map_err(|e| db::Error::Infrastructure(e.to_string()))
+        };
+        let str_ = |v: &str| AttributeValue::S(v.to_string());
+        let mut update = Update::builder()
+            .table_name(self.table_name("household_txn"))
+            .key("id", str_(txn_id))
+            .expression_attribute_values(
+                ":next",
+                AttributeValue::N((expected_version + 1).to_string()),
+            );
+        // Omit-optional-attributes house rule: an empty enrichment is absent.
+        update = if enrichment.is_empty() {
+            update.update_expression("SET enrichment_version = :next REMOVE enrichment")
+        } else {
+            update
+                .update_expression("SET enrichment = :e, enrichment_version = :next")
+                .expression_attribute_values(":e", str_(&json(enrichment)?))
+        };
+        update = if expected_version == 0 {
+            update.condition_expression(
+                "attribute_exists(id) AND attribute_not_exists(enrichment_version)",
+            )
+        } else {
+            update
+                .condition_expression("enrichment_version = :cur")
+                .expression_attribute_values(
+                    ":cur",
+                    AttributeValue::N(expected_version.to_string()),
+                )
+        };
+        let update = update
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+
+        let mut put = Put::builder()
+            .table_name(self.table_name("household_enrichment_event"))
+            .item("id", str_(&event.id))
+            .item("instance_id", str_(&event.instance_id))
+            .item("txn_id", str_(&event.txn_id))
+            .item(
+                "created_at",
+                AttributeValue::N(event.created_at.to_string()),
+            )
+            .item("action", str_(event.action.as_str()))
+            .item("source", str_(event.source.as_str()))
+            .item("after", str_(&json(&event.after)?))
+            .condition_expression("attribute_not_exists(id)");
+        if let Some(u) = &event.actor_user_id {
+            put = put.item("actor_user_id", str_(u));
+        }
+        if let Some(c) = event.confidence {
+            put = put.item("confidence", AttributeValue::N(c.to_string()));
+        }
+        if !event.fields.is_empty() {
+            put = put.item("fields", AttributeValue::Ss(event.fields.clone()));
+        }
+        let put = put
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        self.transact_write(
+            "update_household_txn_enrichment",
+            vec![
+                TransactWriteItem::builder().update(update).build(),
+                TransactWriteItem::builder().put(put).build(),
+            ],
+        )
+        .await
+    }
+
+    async fn list_household_enrichment_events(
+        &self,
+        txn_id: &str,
+    ) -> db::Result<Vec<db::HouseholdEnrichmentEvent>> {
+        query_all("list_household_enrichment_events", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_enrichment_event"))
+                .index_name("txn_id-created_at-index")
+                .key_condition_expression("txn_id = :txn_id")
+                .expression_attribute_values(":txn_id", AttributeValue::S(txn_id.to_string()))
+                .scan_index_forward(false)
+        })
+        .await
+    }
+
+    async fn create_household_merchant(
+        &self,
+        instance_id: &str,
+        name: &str,
+    ) -> db::Result<db::HouseholdMerchant> {
+        self.ensure_writable()?;
+        let id = new_id();
+        let now = crate::clock::now_sec();
+        let item = self.new_row_item(
+            &id,
+            instance_id,
+            now,
+            vec![("#n", ":name", Some(AttributeValue::S(name.to_string())))],
+        );
+        self.put_new_row("household_merchant", "create_household_merchant", item)
+            .await?;
+        Ok(db::HouseholdMerchant {
+            id,
+            instance_id: instance_id.to_string(),
+            name: name.to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    async fn get_household_merchants<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdMerchant>>> {
+        self.get_records("household_merchant", ids).await
+    }
+
+    async fn list_household_merchants_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdMerchant>> {
+        self.list_by_instance(
+            "household_merchant",
+            "list_household_merchants_by_instance",
+            instance_id,
+        )
+        .await
+    }
+
+    async fn update_household_merchant(&self, id: &str, name: &str) -> db::Result<()> {
+        self.replace_row_attributes(
+            "household_merchant",
+            "update_household_merchant",
+            id,
+            "HouseholdMerchant",
+            vec![("#n", ":name", Some(AttributeValue::S(name.to_string())))],
+        )
+        .await
     }
 
     // ── household_balance_check ───────────────────────────────────────────

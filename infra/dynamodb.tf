@@ -1416,3 +1416,81 @@ resource "aws_dynamodb_table" "household_balance_check" {
     projection_type = "ALL"
   }
 }
+
+# ── household_merchant ───────────────────────────────────────────────────────
+# Who a household's transactions were with, under one name however the bank
+# words it. A transaction's enrichment refers to one by id.
+
+resource "aws_dynamodb_table" "household_merchant" {
+  name                        = "${var.db_prefix}_household_merchant"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+
+  # Every merchant of one instance. ALL, unpaginated.
+  global_secondary_index {
+    name = "instance_id-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    projection_type = "ALL"
+  }
+}
+
+# ── household_enrichment_event ───────────────────────────────────────────────
+# Append-only history of every change to a transaction's enrichment, written
+# in the same transaction as the change.
+
+resource "aws_dynamodb_table" "household_enrichment_event" {
+  name                        = "${var.db_prefix}_household_enrichment_event"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "txn_id"
+    type = "S"
+  }
+  attribute {
+    name = "created_at"
+    type = "N"
+  }
+
+  # One transaction's history, newest first.
+  global_secondary_index {
+    name = "txn_id-created_at-index"
+    key_schema {
+      attribute_name = "txn_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "created_at"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}

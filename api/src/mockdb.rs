@@ -475,6 +475,49 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn update_household_txn_enrichment(
+        &self,
+        _txn_id: &str,
+        _expected_version: u32,
+        _enrichment: &db::TxnEnrichment,
+        _event: &db::HouseholdEnrichmentEvent,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_household_enrichment_events(
+        &self,
+        _txn_id: &str,
+    ) -> db::Result<Vec<db::HouseholdEnrichmentEvent>> {
+        Self::unsupported()
+    }
+
+    async fn create_household_merchant(
+        &self,
+        _instance_id: &str,
+        _name: &str,
+    ) -> db::Result<db::HouseholdMerchant> {
+        Self::unsupported()
+    }
+
+    async fn get_household_merchants<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdMerchant>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_merchants_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdMerchant>> {
+        Self::unsupported()
+    }
+
+    async fn update_household_merchant(&self, _id: &str, _name: &str) -> db::Result<()> {
+        Self::unsupported()
+    }
+
     async fn put_household_balance_check(&self, _c: &db::HouseholdBalanceCheck) -> db::Result<()> {
         Self::unsupported()
     }

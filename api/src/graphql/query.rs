@@ -26,7 +26,8 @@ use super::finance::{
 };
 use super::household::{
     self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdBalanceCheck,
-    HouseholdConflict, HouseholdFxRate, HouseholdImportBatch, HouseholdPerson,
+    HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdFxRate,
+    HouseholdImportBatch, HouseholdMerchant, HouseholdPerson, HouseholdReviewQueue,
     HouseholdTransaction,
 };
 use super::pagination::{build_connection, pagination_args};
@@ -3842,6 +3843,61 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdAccountCoverage>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::coverage(&**app, instance_id.as_str()).await
+    }
+
+    /// The household category list — fixed in code, the same for every
+    /// household. A transaction's `category` is one of these ids.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn household_categories(&self) -> Vec<HouseholdCategory> {
+        hh::categories()
+    }
+
+    /// A household instance's merchants, by name. Member; refuses another
+    /// kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_merchants(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<Vec<HouseholdMerchant>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::list_merchants(&**app, instance_id.as_str()).await
+    }
+
+    /// The review queue: transactions with no kind yet, or with a field
+    /// proposed below `belowConfidence` that nobody has confirmed — oldest
+    /// first, at most `limit` (≤ 200), with the total and the number of open
+    /// import conflicts. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_needs_review(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        account_id: Option<ID>,
+        #[graphql(default = 80)] below_confidence: i32,
+        #[graphql(default = 50)] limit: i32,
+    ) -> Result<HouseholdReviewQueue> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::needs_review(
+            &**app,
+            instance_id.as_str(),
+            account_id.as_ref().map(|a| a.as_str()),
+            below_confidence,
+            limit,
+        )
+        .await
+    }
+
+    /// Every change to one transaction's enrichment, newest first. Any
+    /// member; `NOT_FOUND` for a transaction that's missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn household_enrichment_history(
+        &self,
+        ctx: &Context<'_>,
+        txn_id: ID,
+    ) -> Result<Vec<HouseholdEnrichmentEvent>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::enrichment_history(ctx, &**app, txn_id.as_str()).await
     }
 
     /// Balances read off statements, each with what the imported

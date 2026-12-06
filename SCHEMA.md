@@ -748,6 +748,11 @@ date, and an account's nearest transaction before/after a date (reconciliation).
   `fingerprint_version` (N); `occurrence_idx` (N) — how many earlier rows of the same file share
   the fingerprint (identical same-day rows).
 - `batch_id` (S), `line_no` (N) — the import that first wrote it, and where.
+- `enrichment` (S, JSON, absent while empty) — what the transaction means: `kind`, `category`,
+  `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `event`, and `prov`
+  (per field: `source` `rule`|`llm`|`human`, `confidence` 0–100, `confirmed`). The only part of
+  the row that changes after import. `enrichment_version` (N, absent until the first write) —
+  bumped by every enrichment write, which is conditioned on it.
 - `superseded_at` (N), `superseded_by` (S, a conflict id) — set when a conflict's resolution
   replaced or removed it. Kept forever, but filtered out of every listing, overlap comparison and
   reconciliation neighbour.
@@ -792,6 +797,45 @@ What a statement import couldn't settle on its own, until a member resolves it (
   (S): absent while open. Resolving is one `TransactWriteItems`: this row (conditioned on
   `attribute_not_exists(resolution)`), any held rows inserted with their identity reservations,
   and the superseded transactions (conditioned on not already superseded).
+
+---
+
+### `{prefix}_household_merchant`
+
+Who a household's transactions were with, under one name however the bank words it. Referred to
+by `household_txn.enrichment.merchant_id`. Renamed, never deleted.
+
+| Attribute     | Type | Role          |
+| ------------- | ---- | ------------- |
+| `id`          | S    | Hash key (PK) |
+| `instance_id` | S    | GSI hash key  |
+
+**GSIs:** `instance_id-index` (ALL) — every merchant of one instance.
+
+**Non-obvious attributes:** `name` (S, a reserved word: alias it) — unique within the instance
+ignoring case, checked by the resolver, not by a condition. `created_at`, `updated_at` (N).
+
+---
+
+### `{prefix}_household_enrichment_event`
+
+Append-only history of every change to a transaction's enrichment, written in the same
+`TransactWriteItems` as the change.
+
+| Attribute    | Type | Role                        |
+| ------------ | ---- | --------------------------- |
+| `id`         | S    | Hash key (PK)               |
+| `txn_id`     | S    | GSI hash key                |
+| `created_at` | N    | GSI sort key — Unix seconds |
+
+**GSIs:** `txn_id-created_at-index` (ALL) — one transaction's history, newest first.
+
+**Non-obvious attributes:**
+
+- `instance_id` (S); `action` (S, a reserved word: alias it) — `propose` | `confirm`; `source`
+  (S) — `rule` | `llm` | `human`; `confidence` (N, absent for a confirmation).
+- `fields` (SS, absent when empty) — the enrichment fields that changed.
+- `after` (S, JSON) — the whole enrichment after the change. `actor_user_id` (S).
 
 ---
 

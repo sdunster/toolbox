@@ -730,6 +730,12 @@ pub struct HouseholdTransaction {
     /// The import that added it, and its line in that file.
     pub batch_id: ID,
     pub line_no: i32,
+    /// What it means — see `proposeHouseholdEnrichment`. Every field is
+    /// `null`/empty until something sets it.
+    #[graphql(flatten)]
+    pub enrichment: HouseholdEnrichmentValues,
+    /// Where each set enrichment field came from.
+    pub provenance: Vec<HouseholdFieldProvenance>,
 }
 
 impl From<db::HouseholdTxn> for HouseholdTransaction {
@@ -747,6 +753,8 @@ impl From<db::HouseholdTxn> for HouseholdTransaction {
             bank_merchant: t.bank_merchant,
             batch_id: ID(t.batch_id),
             line_no: t.line_no as i32,
+            provenance: provenance_of(&t.enrichment),
+            enrichment: (&t.enrichment).into(),
         }
     }
 }
@@ -1338,4 +1346,745 @@ pub async fn remove_balance_check<A: App + HasDb>(
     household_instance(app, &check.instance_id).await?;
     app.db().delete_household_balance_check(&check.id).await?;
     Ok(check.id)
+}
+
+// ── Enrichment ──────────────────────────────────────────────────────────────
+
+/// What a transaction is, for reporting. Only `SPEND` (net of `REFUND`) is
+/// spending.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdTxnKind {
+    Spend,
+    Income,
+    /// Money moving between accounts — never spending or income by itself.
+    Transfer,
+    Refund,
+    Fee,
+    Interest,
+    /// Buying or selling investments.
+    Investment,
+    Tax,
+    /// A zero-amount line the bank uses for a message; counted nowhere.
+    Notice,
+}
+
+impl From<db::TxnKind> for HouseholdTxnKind {
+    fn from(k: db::TxnKind) -> Self {
+        use db::TxnKind as K;
+        match k {
+            K::Spend => Self::Spend,
+            K::Income => Self::Income,
+            K::Transfer => Self::Transfer,
+            K::Refund => Self::Refund,
+            K::Fee => Self::Fee,
+            K::Interest => Self::Interest,
+            K::Investment => Self::Investment,
+            K::Tax => Self::Tax,
+            K::Notice => Self::Notice,
+        }
+    }
+}
+
+impl From<HouseholdTxnKind> for db::TxnKind {
+    fn from(k: HouseholdTxnKind) -> Self {
+        use HouseholdTxnKind as K;
+        match k {
+            K::Spend => Self::Spend,
+            K::Income => Self::Income,
+            K::Transfer => Self::Transfer,
+            K::Refund => Self::Refund,
+            K::Fee => Self::Fee,
+            K::Interest => Self::Interest,
+            K::Investment => Self::Investment,
+            K::Tax => Self::Tax,
+            K::Notice => Self::Notice,
+        }
+    }
+}
+
+/// An enrichment field.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdEnrichmentField {
+    Kind,
+    Category,
+    Merchant,
+    Tags,
+    Beneficiary,
+    Essential,
+    Business,
+    Event,
+}
+
+impl From<household::enrich::Field> for HouseholdEnrichmentField {
+    fn from(f: household::enrich::Field) -> Self {
+        use household::enrich::Field as F;
+        match f {
+            F::Kind => Self::Kind,
+            F::Category => Self::Category,
+            F::Merchant => Self::Merchant,
+            F::Tags => Self::Tags,
+            F::Beneficiary => Self::Beneficiary,
+            F::Essential => Self::Essential,
+            F::Business => Self::Business,
+            F::Event => Self::Event,
+        }
+    }
+}
+
+impl From<HouseholdEnrichmentField> for household::enrich::Field {
+    fn from(f: HouseholdEnrichmentField) -> Self {
+        use HouseholdEnrichmentField as F;
+        match f {
+            F::Kind => Self::Kind,
+            F::Category => Self::Category,
+            F::Merchant => Self::Merchant,
+            F::Tags => Self::Tags,
+            F::Beneficiary => Self::Beneficiary,
+            F::Essential => Self::Essential,
+            F::Business => Self::Business,
+            F::Event => Self::Event,
+        }
+    }
+}
+
+/// Who set an enrichment field.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdEnrichmentSource {
+    /// A deterministic rule.
+    Rule,
+    /// Proposed by an AI client.
+    Llm,
+    /// A person.
+    Human,
+}
+
+impl From<db::EnrichmentSource> for HouseholdEnrichmentSource {
+    fn from(s: db::EnrichmentSource) -> Self {
+        match s {
+            db::EnrichmentSource::Rule => Self::Rule,
+            db::EnrichmentSource::Llm => Self::Llm,
+            db::EnrichmentSource::Human => Self::Human,
+        }
+    }
+}
+
+/// Where one enrichment field's value came from.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdFieldProvenance {
+    pub field: HouseholdEnrichmentField,
+    pub source: HouseholdEnrichmentSource,
+    /// 0–100.
+    pub confidence: i32,
+    /// A person confirmed it; a proposal never overwrites it.
+    pub confirmed: bool,
+}
+
+fn provenance_of(e: &db::TxnEnrichment) -> Vec<HouseholdFieldProvenance> {
+    household::enrich::Field::ALL
+        .into_iter()
+        .filter_map(|f| {
+            e.prov.get(f.as_str()).map(|p| HouseholdFieldProvenance {
+                field: f.into(),
+                source: p.source.into(),
+                confidence: p.confidence.into(),
+                confirmed: p.confirmed,
+            })
+        })
+        .collect()
+}
+
+/// A transaction's enrichment values.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdEnrichmentValues {
+    pub kind: Option<HouseholdTxnKind>,
+    /// A category id from `householdCategories` (`food.groceries`).
+    pub category: Option<String>,
+    pub merchant_id: Option<ID>,
+    pub tags: Vec<String>,
+    /// Who it was for; `null` means the household.
+    pub beneficiary_person_id: Option<ID>,
+    pub essential: Option<bool>,
+    /// For the sole-trader business, not the household.
+    pub business: Option<bool>,
+    /// A one-off it belongs to (a trip, a build).
+    pub event: Option<String>,
+}
+
+impl From<&db::TxnEnrichment> for HouseholdEnrichmentValues {
+    fn from(e: &db::TxnEnrichment) -> Self {
+        Self {
+            kind: e.kind.map(Into::into),
+            category: e.category.clone(),
+            merchant_id: e.merchant_id.clone().map(ID),
+            tags: e.tags.clone(),
+            beneficiary_person_id: e.beneficiary_person_id.clone().map(ID),
+            essential: e.essential,
+            business: e.business,
+            event: e.event.clone(),
+        }
+    }
+}
+
+/// Enrichment values to set; a field left out is left alone. A blank string
+/// or an empty `tags` is refused — clearing is `clear` on a confirmation.
+#[derive(InputObject, Clone, Debug, Default)]
+pub struct HouseholdEnrichmentInput {
+    pub kind: Option<HouseholdTxnKind>,
+    /// A category id from `householdCategories`.
+    pub category: Option<String>,
+    /// A merchant of this household (`householdMerchants`).
+    pub merchant_id: Option<ID>,
+    /// Lowercased and de-duplicated; at most 10.
+    pub tags: Option<Vec<String>>,
+    /// A person of this household.
+    pub beneficiary_person_id: Option<ID>,
+    pub essential: Option<bool>,
+    pub business: Option<bool>,
+    pub event: Option<String>,
+}
+
+/// One transaction's proposed enrichment.
+#[derive(InputObject, Clone, Debug)]
+pub struct HouseholdEnrichmentProposal {
+    pub txn_id: ID,
+    #[graphql(flatten)]
+    pub values: HouseholdEnrichmentInput,
+    /// 0–100: how sure the proposer is, across the fields given.
+    pub confidence: i32,
+}
+
+/// One transaction's confirmation: `values` are set as the person's own,
+/// `clear` removes fields, and every other field already set is confirmed.
+#[derive(InputObject, Clone, Debug)]
+pub struct HouseholdEnrichmentConfirmation {
+    pub txn_id: ID,
+    #[graphql(flatten)]
+    pub values: HouseholdEnrichmentInput,
+    #[graphql(default)]
+    pub clear: Vec<HouseholdEnrichmentField>,
+}
+
+/// What a propose/confirm did to one transaction.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdEnrichmentResult {
+    pub transaction: HouseholdTransaction,
+    /// Fields that changed (set, cleared or confirmed).
+    pub applied: Vec<HouseholdEnrichmentField>,
+    /// Proposed fields left alone because a person set or confirmed them.
+    pub skipped: Vec<HouseholdEnrichmentField>,
+}
+
+/// An assignable category (the list is fixed in code).
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdCategory {
+    /// `group.leaf` — what a transaction stores.
+    pub id: String,
+    pub group: String,
+    pub label: String,
+}
+
+/// `householdCategories`.
+pub fn categories() -> Vec<HouseholdCategory> {
+    household::category::CATEGORIES
+        .iter()
+        .map(|c| HouseholdCategory {
+            id: c.id.to_string(),
+            group: c.group_label.to_string(),
+            label: c.label.to_string(),
+        })
+        .collect()
+}
+
+/// Who a transaction was with (`household_merchant`).
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdMerchant {
+    pub id: ID,
+    pub name: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<db::HouseholdMerchant> for HouseholdMerchant {
+    fn from(m: db::HouseholdMerchant) -> Self {
+        Self {
+            id: ID(m.id),
+            name: m.name,
+            created_at: m.created_at as i64,
+            updated_at: m.updated_at as i64,
+        }
+    }
+}
+
+/// `householdMerchants`: by name.
+pub async fn list_merchants<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<Vec<HouseholdMerchant>> {
+    let instance = household_instance(app, instance_id).await?;
+    let mut merchants = app
+        .db()
+        .list_household_merchants_by_instance(&instance.id)
+        .await?;
+    merchants.sort_by_key(|m| m.name.to_lowercase());
+    Ok(merchants.into_iter().map(Into::into).collect())
+}
+
+/// `createHouseholdMerchant`: names are unique in a household, ignoring case.
+pub async fn create_merchant<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    name: &str,
+) -> Result<HouseholdMerchant> {
+    let instance = household_instance(app, instance_id).await?;
+    let existing = app
+        .db()
+        .list_household_merchants_by_instance(&instance.id)
+        .await?;
+    let name = household::validate_merchant_name(name, None, &existing).map_err(|e| anyhow!(e))?;
+    Ok(app
+        .db()
+        .create_household_merchant(&instance.id, &name)
+        .await?
+        .into())
+}
+
+/// `updateHouseholdMerchant`: rename.
+pub async fn update_merchant<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+    name: &str,
+) -> Result<HouseholdMerchant> {
+    let memberships = caller_memberships(ctx)?;
+    let current = app
+        .db()
+        .get_household_merchants(&[id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|m| is_member(memberships, &m.instance_id))
+        .ok_or_else(|| ApiError::not_found("HouseholdMerchant", id))?;
+    household_instance(app, &current.instance_id).await?;
+    let existing = app
+        .db()
+        .list_household_merchants_by_instance(&current.instance_id)
+        .await?;
+    let name = household::validate_merchant_name(name, Some(&current.id), &existing)
+        .map_err(|e| anyhow!(e))?;
+    app.db()
+        .update_household_merchant(&current.id, &name)
+        .await?;
+    Ok(db::HouseholdMerchant {
+        name,
+        updated_at: crate::clock::now_sec(),
+        ..current
+    }
+    .into())
+}
+
+fn raw_patch(v: &HouseholdEnrichmentInput) -> household::enrich::RawPatch<'_> {
+    household::enrich::RawPatch {
+        kind: v.kind.map(Into::into),
+        category: v.category.as_deref(),
+        merchant_id: v.merchant_id.as_ref().map(|i| i.as_str()),
+        tags: v.tags.as_deref(),
+        beneficiary_person_id: v.beneficiary_person_id.as_ref().map(|i| i.as_str()),
+        essential: v.essential,
+        business: v.business,
+        event: v.event.as_deref(),
+    }
+}
+
+/// Validate a batch before anything is written: its size, every patch's own
+/// values, every transaction (in this instance, not superseded, named once)
+/// and every merchant and person it refers to. Returns the patches and the
+/// transactions, in the batch's order.
+async fn check_enrichment_batch<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    items: &[(&str, &HouseholdEnrichmentInput)],
+) -> Result<Vec<(household::enrich::Patch, db::HouseholdTxn)>> {
+    use household::enrich;
+    if items.is_empty() {
+        return Err(anyhow!("nothing to do: the list is empty"));
+    }
+    if items.len() > enrich::MAX_BATCH {
+        return Err(anyhow!(
+            "at most {} transactions in one call",
+            enrich::MAX_BATCH
+        ));
+    }
+    let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = ids.iter().find(|id| !seen.insert(**id)) {
+        return Err(anyhow!("transaction {dup} is listed twice"));
+    }
+    let patches = items
+        .iter()
+        .map(|(id, v)| enrich::validate_patch(&raw_patch(v)).map_err(|e| anyhow!("{id}: {e}")))
+        .collect::<Result<Vec<_>>>()?;
+    let txns = app.db().get_household_txns(&ids).await?;
+    let mut out = Vec::with_capacity(items.len());
+    for ((id, patch), txn) in ids.iter().zip(patches).zip(txns) {
+        let txn = txn
+            .filter(|t| t.instance_id == instance.id)
+            .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id))?;
+        if txn.superseded_at.is_some() {
+            return Err(anyhow!(
+                "transaction {id} was superseded and can't be enriched"
+            ));
+        }
+        out.push((patch, txn));
+    }
+    let wanted = |pick: fn(&enrich::Patch) -> Option<&String>| -> Vec<String> {
+        let mut v: Vec<String> = out.iter().filter_map(|(p, _)| pick(p).cloned()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let merchant_ids = wanted(|p| p.merchant_id.as_ref());
+    if !merchant_ids.is_empty() {
+        let found = app.db().get_household_merchants(&merchant_ids).await?;
+        for (id, m) in merchant_ids.iter().zip(found) {
+            if m.is_none_or(|m| m.instance_id != instance.id) {
+                return Err(anyhow!(
+                    "merchantId {id:?} is not a merchant of this household"
+                ));
+            }
+        }
+    }
+    let person_ids = wanted(|p| p.beneficiary_person_id.as_ref());
+    if !person_ids.is_empty() {
+        let found = app.db().get_household_people(&person_ids).await?;
+        for (id, p) in person_ids.iter().zip(found) {
+            if p.is_none_or(|p| p.instance_id != instance.id) {
+                return Err(anyhow!(
+                    "beneficiaryPersonId {id:?} is not a person of this household"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What one enrichment write is, for its history row.
+struct EnrichmentWrite<'a> {
+    action: db::EnrichmentAction,
+    source: db::EnrichmentSource,
+    confidence: Option<u8>,
+    user_id: Option<&'a str>,
+}
+
+/// The fields a computed change touched, and those it left alone.
+type FieldChange = (
+    db::TxnEnrichment,
+    Vec<household::enrich::Field>,
+    Vec<household::enrich::Field>,
+);
+
+/// Write one transaction's enrichment with its history row, recomputing
+/// from a fresh read if another write got in first. Nothing is written
+/// (and no history added) when `compute` changes nothing.
+async fn write_enrichment<A: App + HasDb>(
+    app: &A,
+    mut txn: db::HouseholdTxn,
+    write: &EnrichmentWrite<'_>,
+    compute: impl Fn(&db::TxnEnrichment) -> Result<FieldChange>,
+) -> Result<HouseholdEnrichmentResult> {
+    for _ in 0..3 {
+        let (after, applied, skipped) = compute(&txn.enrichment)?;
+        if !applied.is_empty() {
+            let event = db::HouseholdEnrichmentEvent {
+                id: crate::dynamodb::new_id(),
+                instance_id: txn.instance_id.clone(),
+                txn_id: txn.id.clone(),
+                created_at: crate::clock::now_sec(),
+                actor_user_id: write.user_id.map(str::to_string),
+                action: write.action,
+                source: write.source,
+                confidence: write.confidence,
+                fields: applied.iter().map(|f| f.as_str().to_string()).collect(),
+                after: after.clone(),
+            };
+            let done = app
+                .db()
+                .update_household_txn_enrichment(&txn.id, txn.enrichment_version, &after, &event)
+                .await?;
+            if !done {
+                txn = app
+                    .db()
+                    .get_household_txns(&[txn.id.as_str()])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .flatten()
+                    .ok_or_else(|| ApiError::not_found("HouseholdTransaction", &txn.id))?;
+                continue;
+            }
+            txn.enrichment = after;
+            txn.enrichment_version += 1;
+        }
+        return Ok(HouseholdEnrichmentResult {
+            transaction: txn.into(),
+            applied: applied.into_iter().map(Into::into).collect(),
+            skipped: skipped.into_iter().map(Into::into).collect(),
+        });
+    }
+    Err(ApiError::conflict(
+        "The transaction's enrichment kept changing while writing it — try again",
+    )
+    .into())
+}
+
+fn caller_user_id<'a>(ctx: &'a Context<'_>) -> Option<&'a str> {
+    match ctx.data_opt::<AuthInfo>() {
+        Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+/// `proposeHouseholdEnrichment`: suggestions from an AI client. A field a
+/// person set or confirmed is skipped, never overwritten.
+pub async fn propose_enrichment<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    proposals: &[HouseholdEnrichmentProposal],
+) -> Result<Vec<HouseholdEnrichmentResult>> {
+    use household::enrich;
+    let instance = household_instance(app, instance_id).await?;
+    if let Some(p) = proposals
+        .iter()
+        .find(|p| !(0..=100).contains(&p.confidence))
+    {
+        return Err(anyhow!(
+            "{}: confidence must be 0 to 100",
+            p.txn_id.as_str()
+        ));
+    }
+    let items: Vec<(&str, &HouseholdEnrichmentInput)> = proposals
+        .iter()
+        .map(|p| (p.txn_id.as_str(), &p.values))
+        .collect();
+    let checked = check_enrichment_batch(app, &instance, &items).await?;
+    if let Some((_, t)) = checked.iter().find(|(p, _)| p.fields().is_empty()) {
+        return Err(anyhow!("{}: no fields to propose", t.id));
+    }
+    let mut out = Vec::with_capacity(checked.len());
+    for ((patch, txn), proposal) in checked.into_iter().zip(proposals) {
+        let confidence = proposal.confidence as u8;
+        let write = EnrichmentWrite {
+            action: db::EnrichmentAction::Propose,
+            source: db::EnrichmentSource::Llm,
+            confidence: Some(confidence),
+            user_id: caller_user_id(ctx),
+        };
+        out.push(
+            write_enrichment(app, txn, &write, |current| {
+                let p =
+                    enrich::apply_proposal(current, &patch, db::EnrichmentSource::Llm, confidence);
+                Ok((p.enrichment, p.applied, p.skipped))
+            })
+            .await?,
+        );
+    }
+    Ok(out)
+}
+
+/// `confirmHouseholdEnrichment`: a person's decision.
+pub async fn confirm_enrichment<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    confirmations: &[HouseholdEnrichmentConfirmation],
+) -> Result<Vec<HouseholdEnrichmentResult>> {
+    use household::enrich;
+    let instance = household_instance(app, instance_id).await?;
+    let items: Vec<(&str, &HouseholdEnrichmentInput)> = confirmations
+        .iter()
+        .map(|c| (c.txn_id.as_str(), &c.values))
+        .collect();
+    let checked = check_enrichment_batch(app, &instance, &items).await?;
+    // Refuse a set-and-clear of the same field before writing anything.
+    let clears: Vec<Vec<enrich::Field>> = confirmations
+        .iter()
+        .map(|c| c.clear.iter().map(|f| (*f).into()).collect())
+        .collect();
+    for ((patch, txn), clear) in checked.iter().zip(&clears) {
+        enrich::apply_confirmation(&txn.enrichment, patch, clear)
+            .map_err(|e| anyhow!("{}: {e}", txn.id))?;
+    }
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Confirm,
+        source: db::EnrichmentSource::Human,
+        confidence: None,
+        user_id: caller_user_id(ctx),
+    };
+    let mut out = Vec::with_capacity(checked.len());
+    for ((patch, txn), clear) in checked.into_iter().zip(&clears) {
+        out.push(
+            write_enrichment(app, txn, &write, |current| {
+                let (after, changed) =
+                    enrich::apply_confirmation(current, &patch, clear).map_err(|e| anyhow!(e))?;
+                Ok((after, changed, Vec::new()))
+            })
+            .await?,
+        );
+    }
+    Ok(out)
+}
+
+/// Why a transaction needs review.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdReviewReason {
+    /// It has no kind yet, so no report can count it correctly.
+    NoKind,
+    /// A field was proposed with low confidence and nobody has confirmed it.
+    LowConfidence,
+}
+
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdReviewItem {
+    pub transaction: HouseholdTransaction,
+    pub reason: HouseholdReviewReason,
+}
+
+/// `householdNeedsReview`'s result.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdReviewQueue {
+    /// How many transactions need review in all; `items` holds the oldest
+    /// `limit` of them.
+    pub total: i32,
+    pub items: Vec<HouseholdReviewItem>,
+    /// Open import conflicts (`householdConflicts`), which also need a person.
+    pub open_conflicts: i32,
+}
+
+/// The most `householdNeedsReview` returns in one call.
+const MAX_REVIEW_LIMIT: i32 = 200;
+
+/// `householdNeedsReview`: transactions with no kind, or with an unconfirmed
+/// field proposed below `below_confidence`, oldest first.
+pub async fn needs_review<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: Option<&str>,
+    below_confidence: i32,
+    limit: i32,
+) -> Result<HouseholdReviewQueue> {
+    use household::enrich::{self, ReviewReason};
+    let instance = household_instance(app, instance_id).await?;
+    if !(0..=100).contains(&below_confidence) {
+        return Err(anyhow!("belowConfidence must be 0 to 100"));
+    }
+    if !(1..=MAX_REVIEW_LIMIT).contains(&limit) {
+        return Err(anyhow!("limit must be 1 to {MAX_REVIEW_LIMIT}"));
+    }
+    let txns = match account_id {
+        Some(a) => {
+            let account = instance_account(app, &instance.id, a).await?;
+            app.db()
+                .list_household_txns_by_account(&account.id, None, None)
+                .await?
+        }
+        None => {
+            app.db()
+                .list_household_txns_by_instance(&instance.id, None, None)
+                .await?
+        }
+    };
+    let mut total = 0;
+    let mut items = Vec::new();
+    for t in txns.into_iter().filter(|t| t.superseded_at.is_none()) {
+        let Some(reason) = enrich::needs_review(&t.enrichment, below_confidence as u8) else {
+            continue;
+        };
+        total += 1;
+        if items.len() < limit as usize {
+            items.push(HouseholdReviewItem {
+                transaction: t.into(),
+                reason: match reason {
+                    ReviewReason::NoKind => HouseholdReviewReason::NoKind,
+                    ReviewReason::LowConfidence => HouseholdReviewReason::LowConfidence,
+                },
+            });
+        }
+    }
+    let open_conflicts = app
+        .db()
+        .list_household_conflicts_by_instance(&instance.id)
+        .await?
+        .iter()
+        .filter(|c| c.resolution.is_none() && account_id.is_none_or(|a| c.account_id == a))
+        .count() as i32;
+    Ok(HouseholdReviewQueue {
+        total,
+        items,
+        open_conflicts,
+    })
+}
+
+/// How an enrichment change was made.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdEnrichmentAction {
+    Propose,
+    Confirm,
+}
+
+/// One change to a transaction's enrichment (`household_enrichment_event`).
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdEnrichmentEvent {
+    pub id: ID,
+    pub created_at: i64,
+    pub action: HouseholdEnrichmentAction,
+    pub source: HouseholdEnrichmentSource,
+    /// The proposal's confidence (none for a confirmation).
+    pub confidence: Option<i32>,
+    /// The fields that changed.
+    pub fields: Vec<HouseholdEnrichmentField>,
+    /// The enrichment after the change.
+    pub after: HouseholdEnrichmentValues,
+}
+
+/// `householdEnrichmentHistory`: a transaction's changes, newest first.
+pub async fn enrichment_history<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    txn_id: &str,
+) -> Result<Vec<HouseholdEnrichmentEvent>> {
+    let memberships = caller_memberships(ctx)?;
+    let txn = app
+        .db()
+        .get_household_txns(&[txn_id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|t| is_member(memberships, &t.instance_id))
+        .ok_or_else(|| ApiError::not_found("HouseholdTransaction", txn_id))?;
+    household_instance(app, &txn.instance_id).await?;
+    Ok(app
+        .db()
+        .list_household_enrichment_events(&txn.id)
+        .await?
+        .into_iter()
+        .map(|e| HouseholdEnrichmentEvent {
+            id: ID(e.id),
+            created_at: e.created_at as i64,
+            action: match e.action {
+                db::EnrichmentAction::Propose => HouseholdEnrichmentAction::Propose,
+                db::EnrichmentAction::Confirm => HouseholdEnrichmentAction::Confirm,
+            },
+            source: e.source.into(),
+            confidence: e.confidence.map(Into::into),
+            fields: e
+                .fields
+                .iter()
+                .filter_map(|f| household::enrich::Field::parse(f))
+                .map(Into::into)
+                .collect(),
+            after: (&e.after).into(),
+        })
+        .collect())
 }

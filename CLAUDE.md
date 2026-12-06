@@ -728,8 +728,30 @@ local setup, and `SCHEMA.md` for the data model.
     `FINGERPRINT_VERSION` and a migration. Finally the file's opening/closing balance is compared
     with the account's transactions either side of its range (`reconciliation`: `ok`/`mismatch`/
     `unchecked`) — a mismatch is recorded and raised as a conflict, not refused. Transactions are facts from
-    the export and are never edited; `householdTransactions` lists them (≤ 2 years). Never put a
+    the export and are never edited (only their enrichment changes — below); `householdTransactions` lists them (≤ 2 years). Never put a
     real export in the repo or a test.
+  - **Enrichment (`household/enrich.rs`, `category.rs`): what a transaction means, layered on
+    the bank's facts.** The bank's own attributes are never edited; a transaction's enrichment
+    is one JSON attribute (`enrichment`, absent while empty, `db::TxnEnrichment`) — `kind`
+    (`db::TxnKind`: only `spend`, net of `refund`, is spending; a `transfer` never is),
+    `category`, `merchant_id`, `tags`, `beneficiary_person_id` (absent = the household),
+    `essential`, `business`, `event` — plus **provenance per field** (`prov`: source `rule` |
+    `llm` | `human`, confidence 0–100, `confirmed`). Two writes, both pure functions over the
+    row: `proposeHouseholdEnrichment` (`apply_proposal`, source `llm`, what an MCP client
+    suggests) and `confirmHouseholdEnrichment` (`apply_confirmation`, a person's decision: the
+    values given become theirs, `clear` removes fields, and every other set field is marked
+    confirmed). **A proposal never overwrites a field a person set or confirmed** — it comes
+    back in `skipped`; don't add a path around that. A batch (≤ 50) is validated whole before
+    anything is written; each transaction's write is one `TransactWriteItems` — the row,
+    conditioned on `enrichment_version`, and an append-only `household_enrichment_event` — and
+    a write that changes nothing writes nothing. `householdNeedsReview` is the queue: no `kind`,
+    or an unconfirmed field below a confidence threshold (default 80).
+    **Categories are a fixed list in code** (`category::CATEGORIES`, two-level `group.leaf`
+    ids), not per-instance configuration, so totals stay comparable. Nothing mirrors the list:
+    the web and the MCP tools read `householdCategories`. Adding one is a line there; renaming
+    or removing one needs a `RENAMED` entry so `category::canonical` keeps reading stored ids.
+    Merchants (`household_merchant`) are per instance, names unique ignoring case, renamed but
+    never deleted.
   - **Balance checks (`household/balance.rs`, `{prefix}_household_balance_check`): a balance read
     off a statement, compared on every read.** `recordHouseholdBalance` (any member) stores one
     account's closing balance for one day — id `{account_id}#{date}`, so recording the day again

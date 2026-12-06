@@ -116,6 +116,11 @@ const householdPageQuery = graphql`
       balanceAfterCents
       bankTxnType
       bankCategory
+      kind
+      category
+      provenance {
+        confirmed
+      }
     }
   }
 `;
@@ -430,6 +435,8 @@ function Content({ instanceId }: { instanceId: string }) {
                 "Description",
                 "Type",
                 "Bank category",
+                "Kind",
+                "Category",
                 "Amount",
                 "Balance",
               ]}
@@ -441,6 +448,19 @@ function Content({ instanceId }: { instanceId: string }) {
                   <td className={td}>{t.description}</td>
                   <td className={td}>{t.bankTxnType}</td>
                   <td className={td}>{t.bankCategory}</td>
+                  <td
+                    className={td}
+                    title={
+                      t.provenance.length === 0
+                        ? undefined
+                        : t.provenance.every((p) => p.confirmed)
+                          ? "Confirmed"
+                          : "Not yet confirmed"
+                    }
+                  >
+                    {t.kind}
+                  </td>
+                  <td className={td}>{t.category}</td>
                   <td className={`${td} text-right font-mono`}>
                     {formatCents(t.amountCents)}
                     {t.currency === "AUD" ? "" : ` ${t.currency}`}

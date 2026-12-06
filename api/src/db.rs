@@ -1101,6 +1101,167 @@ pub struct HouseholdTxn {
     pub superseded_at: Option<u64>,
     /// The conflict that did.
     pub superseded_by: Option<String>,
+    /// What the transaction means — the only part of the row that changes
+    /// after import (`update_household_txn_enrichment`).
+    pub enrichment: TxnEnrichment,
+    /// Bumped by every enrichment write; `0` (absent) until the first.
+    pub enrichment_version: u32,
+}
+
+/// What a transaction is, for reporting: only `Spend` (net of `Refund`)
+/// is spending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TxnKind {
+    Spend,
+    Income,
+    /// Money moving between accounts, the household's or not — never
+    /// spending or income by itself.
+    Transfer,
+    Refund,
+    Fee,
+    Interest,
+    /// Buying or selling investments.
+    Investment,
+    Tax,
+    /// A zero-amount line the bank uses for a message (a rate change, a
+    /// minimum repayment): kept, counted nowhere.
+    Notice,
+}
+
+/// Who set an enrichment field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrichmentSource {
+    /// A deterministic rule.
+    Rule,
+    /// Proposed by an AI client over MCP.
+    Llm,
+    /// A person.
+    Human,
+}
+
+impl EnrichmentSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Llm => "llm",
+            Self::Human => "human",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "rule" => Some(Self::Rule),
+            "llm" => Some(Self::Llm),
+            "human" => Some(Self::Human),
+            _ => None,
+        }
+    }
+}
+
+/// Where one enrichment field's value came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FieldProvenance {
+    pub source: EnrichmentSource,
+    /// 0–100.
+    pub confidence: u8,
+    /// A person has confirmed it; a proposal never overwrites it.
+    pub confirmed: bool,
+}
+
+/// A transaction's enrichment, stored as one JSON attribute (`enrichment`,
+/// absent while empty). See `household::enrich` for the rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TxnEnrichment {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TxnKind>,
+    /// A `household::category` id (`food.groceries`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merchant_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Who it was for; absent means the household.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beneficiary_person_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub essential: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub business: Option<bool>,
+    /// A one-off it belongs to (a trip, a build), so it can be left out of
+    /// baseline spending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// Provenance by field name (`household::enrich::Field::as_str`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub prov: std::collections::BTreeMap<String, FieldProvenance>,
+}
+
+impl TxnEnrichment {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A `household_merchant` row: who a transaction was with, under one
+/// normalised name however the bank words it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdMerchant {
+    pub id: String,
+    pub instance_id: String,
+    pub name: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl HasID for HouseholdMerchant {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// What an enrichment write was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrichmentAction {
+    Propose,
+    Confirm,
+}
+
+impl EnrichmentAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Propose => "propose",
+            Self::Confirm => "confirm",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "propose" => Some(Self::Propose),
+            "confirm" => Some(Self::Confirm),
+            _ => None,
+        }
+    }
+}
+
+/// A `household_enrichment_event` row: one change to a transaction's
+/// enrichment. Append-only — written in the same transaction as the change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdEnrichmentEvent {
+    pub id: String,
+    pub instance_id: String,
+    pub txn_id: String,
+    pub created_at: u64,
+    pub actor_user_id: Option<String>,
+    pub action: EnrichmentAction,
+    pub source: EnrichmentSource,
+    /// The proposal's confidence (absent for a confirmation).
+    pub confidence: Option<u8>,
+    /// The fields that changed (`household::enrich::Field::as_str`).
+    pub fields: Vec<String>,
+    /// The enrichment after the change.
+    pub after: TxnEnrichment,
 }
 
 impl HouseholdTxn {
@@ -3586,6 +3747,41 @@ pub trait Handler: Sync {
         insert: &[HouseholdTxn],
         supersede_ids: &[String],
     ) -> impl Future<Output = Result<bool>> + Send;
+
+    // ── household enrichment ─────────────────────────────────────────────
+    /// Replace a transaction's enrichment and append `event` to its history,
+    /// in one transaction conditioned on `expected_version` (the
+    /// `enrichment_version` the caller read). `false` when it has moved on.
+    fn update_household_txn_enrichment(
+        &self,
+        txn_id: &str,
+        expected_version: u32,
+        enrichment: &TxnEnrichment,
+        event: &HouseholdEnrichmentEvent,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// A transaction's enrichment history, newest first.
+    fn list_household_enrichment_events(
+        &self,
+        txn_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdEnrichmentEvent>>> + Send;
+    fn create_household_merchant(
+        &self,
+        instance_id: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<HouseholdMerchant>> + Send;
+    fn get_household_merchants<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> impl Future<Output = Result<Vec<Option<HouseholdMerchant>>>> + Send;
+    fn list_household_merchants_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdMerchant>>> + Send;
+    fn update_household_merchant(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     // ── household_balance_check ──────────────────────────────────────────
     /// Write a balance check, replacing any for the same account and day.

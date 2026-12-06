@@ -4,7 +4,9 @@
 //! load rows and call in here.
 
 pub mod balance;
+pub mod category;
 pub mod coverage;
+pub mod enrich;
 pub mod fx;
 pub mod import;
 pub mod nab;
@@ -47,6 +49,27 @@ fn optional_text(raw: Option<&str>, field: &str, max: usize) -> Result<Option<St
         return Err(format!("{field} cannot be longer than {max} characters"));
     }
     Ok(Some(trimmed.to_string()))
+}
+
+/// A merchant's name, trimmed and checked against the instance's others
+/// (case-insensitively; `self_id` is the merchant being renamed).
+pub fn validate_merchant_name(
+    raw: &str,
+    self_id: Option<&str>,
+    merchants: &[db::HouseholdMerchant],
+) -> Result<String, String> {
+    let name = require_name(raw)?;
+    let lower = name.to_lowercase();
+    if let Some(other) = merchants
+        .iter()
+        .find(|m| Some(m.id.as_str()) != self_id && m.name.to_lowercase() == lower)
+    {
+        return Err(format!(
+            "there is already a merchant called {:?} ({})",
+            other.name, other.id
+        ));
+    }
+    Ok(name)
 }
 
 /// A person's fields, trimmed and checked.

@@ -294,6 +294,8 @@ pub fn held_to_txns(
             created_at: now,
             superseded_at: None,
             superseded_by: None,
+            enrichment: Default::default(),
+            enrichment_version: 0,
         })
         .collect()
 }
@@ -549,6 +551,8 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
                         created_at: now,
                         superseded_at: None,
                         superseded_by: None,
+                        enrichment: Default::default(),
+                        enrichment_version: 0,
                     })
                 }
             })
@@ -717,6 +721,8 @@ mod tests {
             created_at: 0,
             superseded_at: None,
             superseded_by: None,
+            enrichment: Default::default(),
+            enrichment_version: 0,
         }
     }
 

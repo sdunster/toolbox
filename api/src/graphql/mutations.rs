@@ -36,8 +36,9 @@ use super::finance::{
 };
 use super::household::{
     self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
-    HouseholdConflict, HouseholdConflictResolution, HouseholdImportResult, HouseholdPerson,
-    HouseholdPersonInput,
+    HouseholdConflict, HouseholdConflictResolution, HouseholdEnrichmentConfirmation,
+    HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdImportResult,
+    HouseholdMerchant, HouseholdPerson, HouseholdPersonInput,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4669,6 +4670,59 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         Ok(HouseholdConflict::new(
             hh::resolve_conflict(ctx, &*self.app, id.as_str(), resolution.into()).await?,
         ))
+    }
+
+    /// Add a merchant to a household instance. Names are unique in the
+    /// household, ignoring case. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_merchant(
+        &self,
+        instance_id: ID,
+        name: String,
+    ) -> Result<HouseholdMerchant> {
+        hh::create_merchant(&*self.app, instance_id.as_str(), &name).await
+    }
+
+    /// Rename a merchant. Any member; `NOT_FOUND` for one that's missing or
+    /// not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_merchant(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        name: String,
+    ) -> Result<HouseholdMerchant> {
+        hh::update_merchant(ctx, &*self.app, id.as_str(), &name).await
+    }
+
+    /// Propose enrichment for up to 50 transactions (source `LLM`, each with
+    /// a 0–100 confidence). The whole batch is validated before anything is
+    /// written. A field a person set or confirmed is never overwritten — it
+    /// comes back in `skipped`. Applied fields are unconfirmed. The bank's
+    /// own facts never change. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn propose_household_enrichment(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        proposals: Vec<HouseholdEnrichmentProposal>,
+    ) -> Result<Vec<HouseholdEnrichmentResult>> {
+        hh::propose_enrichment(ctx, &*self.app, instance_id.as_str(), &proposals).await
+    }
+
+    /// Record a person's decision on up to 50 transactions: the values
+    /// given are set as theirs, `clear` removes fields, and every other
+    /// field already set is confirmed — so a confirmation with only a
+    /// `txnId` means "what's there is right". Confirmed fields are never
+    /// overwritten by a proposal. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn confirm_household_enrichment(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        confirmations: Vec<HouseholdEnrichmentConfirmation>,
+    ) -> Result<Vec<HouseholdEnrichmentResult>> {
+        hh::confirm_enrichment(ctx, &*self.app, instance_id.as_str(), &confirmations).await
     }
 
     /// Record an account's closing balance on a day, as a statement shows
