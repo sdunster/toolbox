@@ -25,8 +25,8 @@ use super::finance::{
     ProjectFinancialsInfo, ReceivablesReport, ReportBasisType,
 };
 use super::household::{
-    self as hh, HouseholdAccount, HouseholdFxRate, HouseholdImportBatch, HouseholdPerson,
-    HouseholdTransaction,
+    self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdConflict, HouseholdFxRate,
+    HouseholdImportBatch, HouseholdPerson, HouseholdTransaction,
 };
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3810,6 +3810,37 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             account_id.as_ref().map(|a| a.as_str()),
         )
         .await
+    }
+
+    /// A household instance's import conflicts, newest first — open ones
+    /// only unless `includeResolved`. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_conflicts(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        #[graphql(default = false)] include_resolved: bool,
+    ) -> Result<Vec<HouseholdConflict<A>>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(
+            hh::list_conflicts(&**app, instance_id.as_str(), include_resolved)
+                .await?
+                .into_iter()
+                .map(HouseholdConflict::new)
+                .collect(),
+        )
+    }
+
+    /// Which days each account's imports cover, the gaps between, and its
+    /// open conflicts. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_coverage(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<Vec<HouseholdAccountCoverage>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::coverage(&**app, instance_id.as_str()).await
     }
 
     /// A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,

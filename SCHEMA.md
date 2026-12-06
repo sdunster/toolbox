@@ -699,7 +699,7 @@ Household-only. Written `importing` when the import starts; finishing adds the r
 - `status` (S, a reserved word: `#st`) — `importing` | `complete`. `row_count` (N) — data rows,
   excluded ones included; `excluded` (S, JSON `[{line_no, reason}]`, absent when none).
 - `opening_balance_cents`/`closing_balance_cents` (N, absent without a running balance).
-- On completion: `inserted_count`, `existing_count` (N), `reconciliation` (S — `ok` | `mismatch` |
+- On completion: `inserted_count`, `existing_count`, `conflict_count` (N), `reconciliation` (S — `ok` | `mismatch` |
   `unchecked`), `reconciliation_detail` (S, absent when `ok`), `completed_at` (N).
 - `uploaded_by_user_id` (S) — absent for CLI imports.
 
@@ -748,6 +748,9 @@ date, and an account's nearest transaction before/after a date (reconciliation).
   `fingerprint_version` (N); `occurrence_idx` (N) — how many earlier rows of the same file share
   the fingerprint (identical same-day rows).
 - `batch_id` (S), `line_no` (N) — the import that first wrote it, and where.
+- `superseded_at` (N), `superseded_by` (S, a conflict id) — set when a conflict's resolution
+  replaced or removed it. Kept forever, but filtered out of every listing, overlap comparison and
+  reconciliation neighbour.
 
 ---
 
@@ -762,6 +765,33 @@ Uniqueness reservations, each written in one transaction with what it reserves
 
 - `{account_id}#file#{sha256}` → `batch_id` (S): the same file again finds its batch.
 - `{account_id}#fp#{fingerprint}#{occurrence_idx}` → `txn_id` (S): an overlapping file skips it.
+
+---
+
+### `{prefix}_household_conflict`
+
+What a statement import couldn't settle on its own, until a member resolves it (see CLAUDE.md's
+"Household" entry). Never deleted; resolving is one-way.
+
+| Attribute     | Type | Role                                                       |
+| ------------- | ---- | ---------------------------------------------------------- |
+| `id`          | S    | Hash key (PK) — `{batch_id}#{posted_date}` or `{batch_id}#balance` |
+| `instance_id` | S    | GSI hash key                                               |
+| `created_at`  | N    | GSI sort key — Unix seconds                                |
+
+**GSIs:** `instance_id-created_at-index` (ALL) — an instance's conflicts, newest first.
+
+**Non-obvious attributes:**
+
+- `account_id`, `batch_id` (S); `kind` (S, a reserved word: alias it) — `missing_in_export` |
+  `changed` | `balance_mismatch`; `posted_date` (S, absent for a balance mismatch); `detail` (S).
+- `existing_txn_ids` (SS, absent when empty) — stored transactions the file disagrees with.
+- `held` (S, JSON array, absent when empty) — the file's rows not inserted, with everything needed
+  to insert them (fingerprint, occurrence, `posted_key`, amounts, bank fields).
+- `resolution` (S — `ignore` | `insert` | `supersede`), `resolved_at` (N), `resolved_by_user_id`
+  (S): absent while open. Resolving is one `TransactWriteItems`: this row (conditioned on
+  `attribute_not_exists(resolution)`), any held rows inserted with their identity reservations,
+  and the superseded transactions (conditioned on not already superseded).
 
 ---
 

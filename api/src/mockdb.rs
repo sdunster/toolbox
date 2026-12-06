@@ -412,6 +412,13 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn get_household_txns<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdTxn>>> {
+        Self::unsupported()
+    }
+
     async fn list_household_txns_by_account(
         &self,
         _account_id: &str,
@@ -436,6 +443,35 @@ impl db::Handler for Handler {
         _date: &str,
         _which: db::Neighbour,
     ) -> db::Result<Option<db::HouseholdTxn>> {
+        Self::unsupported()
+    }
+
+    async fn put_household_conflicts(&self, _c: &[db::HouseholdConflict]) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn get_household_conflicts<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdConflict>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_conflicts_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdConflict>> {
+        Self::unsupported()
+    }
+
+    async fn resolve_household_conflict(
+        &self,
+        _id: &str,
+        _resolution: db::ConflictResolution,
+        _resolved_by_user_id: Option<&str>,
+        _insert: &[db::HouseholdTxn],
+        _supersede_ids: &[String],
+    ) -> db::Result<bool> {
         Self::unsupported()
     }
 

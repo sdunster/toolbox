@@ -3,10 +3,13 @@
 //! tokens. Every file is synthetic, built in NAB's exact export shape.
 //!
 //!   - an import, its repeat (`alreadyImported`), and an overlapping file
-//!     (only the new days are added, identical same-day rows kept apart) —
-//!     but one that disagrees about a shared day is refused;
+//!     (only the new days are added, identical same-day rows kept apart);
 //!   - reconciliation against the transactions either side: OK for a file
-//!     that carries on from the last, MISMATCH for one after a gap;
+//!     that carries on from the last, MISMATCH (and a conflict) after a gap;
+//!     and the coverage that leaves;
+//!   - conflicts: a reworded row (CHANGED, held back, then superseded), a
+//!     stored row missing from a later file (MISSING_IN_EXPORT, ignored),
+//!     resolutions a kind refuses, and no second resolution;
 //!   - not-yet-processed rows left out, and the range stopping short of them;
 //!   - refusals that write nothing: another account's number, a broken
 //!     running balance, a non-NAB account, an outsider.
@@ -166,12 +169,6 @@ async fn import_repeat_and_overlap() {
     assert_eq!(overlap["batch"]["insertedCount"], 2);
     assert_eq!(overlap["batch"]["existingCount"], 3);
 
-    // A file that disagrees with an earlier import about a shared day (NAB
-    // rewording a description) is refused, not doubled.
-    let reworded = nab_csv(NUMBER, 0, &both).replace("GROCERIES", "GROCERIES PTY");
-    let err = import(&w, "reworded.csv", &reworded).await.unwrap_err();
-    assert!(err.contains("on 2026-02-02"), "{err}");
-
     let txns = transactions(&w).await;
     let amounts: Vec<i64> = txns
         .iter()
@@ -189,6 +186,7 @@ async fn import_repeat_and_overlap() {
     let may = nab_csv(NUMBER, 5_000, &[("04 May 26", -100, "BUS", true)]);
     let gap = import(&w, "may.csv", &may).await.unwrap();
     assert_eq!(gap["batch"]["reconciliation"], "MISMATCH");
+    assert_eq!(gap["batch"]["conflictCount"], 1);
     assert!(
         gap["batch"]["reconciliationDetail"]
             .as_str()
@@ -213,6 +211,138 @@ async fn import_repeat_and_overlap() {
         .collect();
     assert_eq!(names.len(), 4);
     assert!(names.contains(&"jan.csv") && names.contains(&"may.csv"));
+
+    let coverage = call(
+        &w,
+        "get_household_coverage",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    let c = &coverage["coverage"][0];
+    assert_eq!(
+        c["ranges"],
+        json!([
+            {"start": "2026-01-05", "end": "2026-02-20"},
+            {"start": "2026-03-03", "end": "2026-03-03"},
+            {"start": "2026-05-04", "end": "2026-05-04"},
+        ])
+    );
+    assert_eq!(
+        c["gaps"],
+        json!([
+            {"start": "2026-02-21", "end": "2026-03-02"},
+            {"start": "2026-03-04", "end": "2026-05-03"},
+        ])
+    );
+    assert_eq!(c["lastDate"], "2026-05-04");
+    assert_eq!(c["openConflicts"], 1);
+}
+
+async fn conflicts(w: &World, include_resolved: bool) -> Vec<Value> {
+    call(
+        w,
+        "list_household_conflicts",
+        json!({"instanceId": w.instance, "includeResolved": include_resolved}),
+    )
+    .await
+    .unwrap()["conflicts"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn resolve(w: &World, id: &Value, resolution: &str) -> Result<Value, String> {
+    call(
+        w,
+        "resolve_household_conflict",
+        json!({"id": id, "resolution": resolution}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn conflicts_are_raised_and_resolved() {
+    let Some(w) = world().await else { return };
+    let both: Vec<Row> = JAN.iter().chain(FEB.iter()).copied().collect();
+    import(&w, "jan-feb.csv", &nab_csv(NUMBER, 0, &both))
+        .await
+        .unwrap();
+
+    // NAB rewords a description: the new row is held, not doubled.
+    let reworded = nab_csv(NUMBER, 0, &both).replace("GROCERIES", "GROCERIES PTY");
+    let out = import(&w, "reworded.csv", &reworded).await.unwrap();
+    assert_eq!(out["batch"]["insertedCount"], 0);
+    assert_eq!(out["batch"]["existingCount"], 4);
+    assert_eq!(out["batch"]["conflictCount"], 1);
+    assert_eq!(transactions(&w).await.len(), 5);
+    let open = conflicts(&w, false).await;
+    assert_eq!(open.len(), 1);
+    let changed = &open[0];
+    assert_eq!(changed["kind"], "CHANGED");
+    assert_eq!(changed["postedDate"], "2026-02-02");
+    assert_eq!(
+        changed["existingTransactions"][0]["description"],
+        "GROCERIES"
+    );
+    assert_eq!(changed["heldRows"][0]["description"], "GROCERIES PTY");
+
+    let resolved = resolve(&w, &changed["id"], "SUPERSEDE").await.unwrap();
+    assert_eq!(resolved["conflict"]["resolution"], "SUPERSEDE");
+    let descriptions: Vec<String> = transactions(&w)
+        .await
+        .iter()
+        .map(|t| t["description"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(descriptions.len(), 5);
+    assert!(descriptions.contains(&"GROCERIES PTY".to_string()));
+    assert!(!descriptions.contains(&"GROCERIES".to_string()));
+    let again = resolve(&w, &changed["id"], "IGNORE").await.unwrap_err();
+    assert!(again.contains("already resolved"), "{again}");
+
+    // A later January export with only one of the two coffees: the stored
+    // second coffee is missing from it, and so its closing balance no longer
+    // meets February's. Nothing is deleted.
+    let one_coffee = nab_csv(NUMBER, 0, &JAN[..2]);
+    let out = import(&w, "one-coffee.csv", &one_coffee).await.unwrap();
+    assert_eq!(out["batch"]["conflictCount"], 2);
+    assert_eq!(out["batch"]["reconciliation"], "MISMATCH");
+    let open = conflicts(&w, false).await;
+    let kinds: Vec<&str> = open.iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds.len(), 2);
+    assert!(kinds.contains(&"MISSING_IN_EXPORT") && kinds.contains(&"BALANCE_MISMATCH"));
+    let balance = open
+        .iter()
+        .find(|c| c["kind"] == "BALANCE_MISMATCH")
+        .unwrap();
+    let refused = resolve(&w, &balance["id"], "SUPERSEDE").await.unwrap_err();
+    assert!(refused.contains("can't resolve"), "{refused}");
+    resolve(&w, &balance["id"], "IGNORE").await.unwrap();
+    let missing = open
+        .iter()
+        .find(|c| c["kind"] == "MISSING_IN_EXPORT")
+        .unwrap();
+    assert_eq!(missing["kind"], "MISSING_IN_EXPORT");
+    assert_eq!(missing["heldRows"], json!([]));
+    assert_eq!(missing["existingTransactions"][0]["description"], "COFFEE");
+    let refused = resolve(&w, &missing["id"], "INSERT").await.unwrap_err();
+    assert!(refused.contains("can't resolve"), "{refused}");
+    resolve(&w, &missing["id"], "IGNORE").await.unwrap();
+    assert_eq!(transactions(&w).await.len(), 5);
+
+    assert!(conflicts(&w, false).await.is_empty());
+    assert_eq!(conflicts(&w, true).await.len(), 3);
+
+    // An outsider can't resolve (or see) one.
+    let err = call_tool(
+        &w.f,
+        &w.outsider_token,
+        "resolve_household_conflict",
+        json!({"id": missing["id"], "resolution": "IGNORE"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("missing"), "{err}");
 }
 
 #[tokio::test]

@@ -980,6 +980,27 @@ type HouseholdAccount {
 }
 
 """
+What one account's imports cover.
+"""
+type HouseholdAccountCoverage {
+	accountId: ID!
+	accountName: String!
+	"""
+	Merged import ranges, oldest first.
+	"""
+	ranges: [HouseholdDateRange!]!
+	"""
+	Days between them no import covers.
+	"""
+	gaps: [HouseholdDateRange!]!
+	"""
+	The last day covered — export from about a week before it next time.
+	"""
+	lastDate: String
+	openConflicts: Int!
+}
+
+"""
 `createHouseholdAccount`/`updateHouseholdAccount`'s argument (update is
 a full replace — every field is written, a blank or `null` optional one
 is removed).
@@ -1018,6 +1039,74 @@ enum HouseholdAccountTypeEnum {
 	LOAN
 	BROKERAGE
 	OTHER
+}
+
+type HouseholdConflict {
+	id: ID!
+	accountId: ID!
+	"""
+	The import that raised it.
+	"""
+	batchId: ID!
+	kind: HouseholdConflictKind!
+	"""
+	The day it's about (none for a balance mismatch).
+	"""
+	postedDate: String
+	detail: String
+	"""
+	The stored transactions the file disagrees with.
+	"""
+	existingTransactions: [HouseholdTransaction!]!
+	"""
+	The file's rows held back.
+	"""
+	heldRows: [HouseholdHeldRow!]!
+	resolved: Boolean!
+	resolution: HouseholdConflictResolution
+	resolvedAt: Int
+	createdAt: Int!
+}
+
+enum HouseholdConflictKind {
+	"""
+	Stored transactions on a day the file covers aren't in it.
+	"""
+	MISSING_IN_EXPORT
+	"""
+	The file and the stored transactions differ both ways on a day —
+	usually a reworded description. The file's rows are held.
+	"""
+	CHANGED
+	"""
+	The file's balances don't line up with the account's other
+	transactions.
+	"""
+	BALANCE_MISMATCH
+}
+
+enum HouseholdConflictResolution {
+	"""
+	Keep the stored transactions; drop the held rows.
+	"""
+	IGNORE
+	"""
+	Insert the held rows beside the stored ones (CHANGED only).
+	"""
+	INSERT
+	"""
+	Insert the held rows, if any, and supersede the stored ones
+	(MISSING_IN_EXPORT and CHANGED).
+	"""
+	SUPERSEDE
+}
+
+"""
+An inclusive span of days.
+"""
+type HouseholdDateRange {
+	start: String!
+	end: String!
 }
 
 """
@@ -1059,6 +1148,17 @@ type HouseholdFxRate {
 }
 
 """
+A row of an export a conflict held back.
+"""
+type HouseholdHeldRow {
+	lineNo: Int!
+	postedDate: String!
+	amountCents: Int!
+	description: String!
+	balanceAfterCents: Int
+}
+
+"""
 One bank export imported into one account (`household_import_batch`).
 """
 type HouseholdImportBatch {
@@ -1096,6 +1196,10 @@ type HouseholdImportBatch {
 	Transactions already there (overlap with an earlier file).
 	"""
 	existingCount: Int
+	"""
+	Conflicts this import raised (see `householdConflicts`).
+	"""
+	conflictCount: Int
 	reconciliation: ReconciliationStatusType
 	reconciliationDetail: String
 	createdAt: Int!
@@ -2227,6 +2331,15 @@ type MutationRoot {
 	"""
 	importHouseholdStatement(accountId: ID!, filename: String!, content: String!): HouseholdImportResult!
 	"""
+	Resolve an import conflict: `IGNORE` keeps the stored transactions
+	(and drops any held rows), `INSERT` adds the held rows beside them,
+	`SUPERSEDE` adds the held rows and supersedes the stored ones (kept,
+	but hidden from every listing). Nothing is deleted. One-way: a
+	resolved conflict can't be reopened. Any member; `NOT_FOUND` for a
+	conflict that's missing or not yours, `CONFLICT` if already resolved.
+	"""
+	resolveHouseholdConflict(id: ID!, resolution: HouseholdConflictResolution!): HouseholdConflict!
+	"""
 	Create a client in a finance instance. Member, like `createProject`;
 	rejects a support instance. See `ClientInput`.
 	"""
@@ -2832,6 +2945,16 @@ type QueryRoot {
 	one account's. Member; refuses another kind.
 	"""
 	householdImportBatches(instanceId: ID!, accountId: ID): [HouseholdImportBatch!]!
+	"""
+	A household instance's import conflicts, newest first — open ones
+	only unless `includeResolved`. Member; refuses another kind.
+	"""
+	householdConflicts(instanceId: ID!, includeResolved: Boolean! = false): [HouseholdConflict!]!
+	"""
+	Which days each account's imports cover, the gaps between, and its
+	open conflicts. Member; refuses another kind.
+	"""
+	householdCoverage(instanceId: ID!): [HouseholdAccountCoverage!]!
 	"""
 	A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
 	at most two years), oldest first — every account's, or one's.

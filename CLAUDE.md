@@ -710,13 +710,24 @@ local setup, and `SCHEMA.md` for the data model.
     (`household-imports/…`, kept forever) and every row verbatim to `household_raw_row`, both by
     deterministic keys; and **each transaction is inserted with its identity reservation
     (`{account_id}#fp#{fingerprint}#{occurrence_idx}`) in one `TransactWriteItems`** (25 per
-    call), so an overlapping file skips what's there. The fingerprint is
+    call), so an overlapping file skips what's there. **Overlap is compared per day**
+    (`import::classify_overlap`): on a day an earlier import of the account also covers, rows
+    only the file has are inserted — unless the day also has stored rows the file lacks, which
+    is what a reworded description looks like; then the file's extra rows are *held* and the
+    day becomes one `changed` conflict (`household_conflict`). Stored rows alone missing are a
+    `missing_in_export` conflict, and a reconciliation mismatch a `balance_mismatch` one.
+    **Nothing is deleted or guessed**: a member resolves each (`resolveHouseholdConflict`,
+    one-way — `ignore`; `insert` the held rows; or `supersede`, which inserts them and marks the
+    stored ones `superseded_at`, kept but filtered out of every listing, comparison and
+    reconciliation neighbour). Conflict ids are `{batch_id}#{date}`/`{batch_id}#balance`, written
+    only if absent, so a resumed import doesn't raise one twice. `householdCoverage` merges each
+    account's completed import ranges and reports the gaps. The fingerprint is
     `statement::fingerprint` over account, date, amount and normalised description; identical
     same-day rows are told apart by `occurrence_idx`, counted within the file — sound only
     because parsers yield whole days. Changing the normaliser or fingerprint needs a new
     `FINGERPRINT_VERSION` and a migration. Finally the file's opening/closing balance is compared
     with the account's transactions either side of its range (`reconciliation`: `ok`/`mismatch`/
-    `unchecked`) — a mismatch is recorded and reported, not refused. Transactions are facts from
+    `unchecked`) — a mismatch is recorded and raised as a conflict, not refused. Transactions are facts from
     the export and are never edited; `householdTransactions` lists them (≤ 2 years). Never put a
     real export in the repo or a test.
 

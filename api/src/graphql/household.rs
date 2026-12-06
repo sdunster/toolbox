@@ -656,6 +656,8 @@ pub struct HouseholdImportBatch {
     pub inserted_count: Option<i32>,
     /// Transactions already there (overlap with an earlier file).
     pub existing_count: Option<i32>,
+    /// Conflicts this import raised (see `householdConflicts`).
+    pub conflict_count: Option<i32>,
     pub reconciliation: Option<ReconciliationStatusType>,
     pub reconciliation_detail: Option<String>,
     pub created_at: i64,
@@ -688,6 +690,7 @@ impl From<db::HouseholdImportBatch> for HouseholdImportBatch {
             closing_balance_cents: b.closing_balance_cents,
             inserted_count: r.map(|r| r.inserted_count as i32),
             existing_count: r.map(|r| r.existing_count as i32),
+            conflict_count: r.map(|r| r.conflict_count as i32),
             reconciliation: r.map(|r| r.reconciliation.into()),
             reconciliation_detail: r.and_then(|r| r.reconciliation_detail.clone()),
             created_at: b.created_at as i64,
@@ -851,5 +854,306 @@ pub async fn list_transactions<A: App + HasDb>(
                 .await?
         }
     };
-    Ok(txns.into_iter().map(HouseholdTransaction::from).collect())
+    Ok(txns
+        .into_iter()
+        .filter(|t| t.superseded_at.is_none())
+        .map(HouseholdTransaction::from)
+        .collect())
+}
+
+// ── Conflicts and coverage ──────────────────────────────────────────────────
+
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdConflictKind {
+    /// Stored transactions on a day the file covers aren't in it.
+    MissingInExport,
+    /// The file and the stored transactions differ both ways on a day —
+    /// usually a reworded description. The file's rows are held.
+    Changed,
+    /// The file's balances don't line up with the account's other
+    /// transactions.
+    BalanceMismatch,
+}
+
+impl From<db::ConflictKind> for HouseholdConflictKind {
+    fn from(k: db::ConflictKind) -> Self {
+        match k {
+            db::ConflictKind::MissingInExport => Self::MissingInExport,
+            db::ConflictKind::Changed => Self::Changed,
+            db::ConflictKind::BalanceMismatch => Self::BalanceMismatch,
+        }
+    }
+}
+
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdConflictResolution {
+    /// Keep the stored transactions; drop the held rows.
+    Ignore,
+    /// Insert the held rows beside the stored ones (CHANGED only).
+    Insert,
+    /// Insert the held rows, if any, and supersede the stored ones
+    /// (MISSING_IN_EXPORT and CHANGED).
+    Supersede,
+}
+
+impl From<HouseholdConflictResolution> for db::ConflictResolution {
+    fn from(r: HouseholdConflictResolution) -> Self {
+        match r {
+            HouseholdConflictResolution::Ignore => Self::Ignore,
+            HouseholdConflictResolution::Insert => Self::Insert,
+            HouseholdConflictResolution::Supersede => Self::Supersede,
+        }
+    }
+}
+
+impl From<db::ConflictResolution> for HouseholdConflictResolution {
+    fn from(r: db::ConflictResolution) -> Self {
+        match r {
+            db::ConflictResolution::Ignore => Self::Ignore,
+            db::ConflictResolution::Insert => Self::Insert,
+            db::ConflictResolution::Supersede => Self::Supersede,
+        }
+    }
+}
+
+/// A row of an export a conflict held back.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdHeldRow {
+    pub line_no: i32,
+    pub posted_date: String,
+    pub amount_cents: i64,
+    pub description: String,
+    pub balance_after_cents: Option<i64>,
+}
+
+/// Something an import couldn't settle (`household_conflict`).
+pub struct HouseholdConflict<A> {
+    rec: db::HouseholdConflict,
+    _app: PhantomData<A>,
+}
+
+impl<A> HouseholdConflict<A> {
+    pub fn new(rec: db::HouseholdConflict) -> Self {
+        Self {
+            rec,
+            _app: PhantomData,
+        }
+    }
+}
+
+#[Object]
+impl<A: App + HasDb + Send + Sync + 'static> HouseholdConflict<A> {
+    async fn id(&self) -> ID {
+        ID(self.rec.id.clone())
+    }
+    async fn account_id(&self) -> ID {
+        ID(self.rec.account_id.clone())
+    }
+    /// The import that raised it.
+    async fn batch_id(&self) -> ID {
+        ID(self.rec.batch_id.clone())
+    }
+    async fn kind(&self) -> HouseholdConflictKind {
+        self.rec.kind.into()
+    }
+    /// The day it's about (none for a balance mismatch).
+    async fn posted_date(&self) -> Option<&str> {
+        self.rec.posted_date.as_deref()
+    }
+    async fn detail(&self) -> Option<&str> {
+        self.rec.detail.as_deref()
+    }
+    /// The stored transactions the file disagrees with.
+    async fn existing_transactions(&self, ctx: &Context<'_>) -> Result<Vec<HouseholdTransaction>> {
+        if self.rec.existing_txn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(app
+            .db()
+            .get_household_txns(&self.rec.existing_txn_ids)
+            .await?
+            .into_iter()
+            .flatten()
+            .map(HouseholdTransaction::from)
+            .collect())
+    }
+    /// The file's rows held back.
+    async fn held_rows(&self) -> Vec<HouseholdHeldRow> {
+        self.rec
+            .held
+            .iter()
+            .map(|h| HouseholdHeldRow {
+                line_no: h.line_no as i32,
+                posted_date: h.posted_date.clone(),
+                amount_cents: h.amount_cents,
+                description: h.raw_description.clone(),
+                balance_after_cents: h.balance_after_cents,
+            })
+            .collect()
+    }
+    async fn resolved(&self) -> bool {
+        self.rec.resolution.is_some()
+    }
+    async fn resolution(&self) -> Option<HouseholdConflictResolution> {
+        self.rec.resolution.map(Into::into)
+    }
+    async fn resolved_at(&self) -> Option<i64> {
+        self.rec.resolved_at.map(|v| v as i64)
+    }
+    async fn created_at(&self) -> i64 {
+        self.rec.created_at as i64
+    }
+}
+
+/// An inclusive span of days.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdDateRange {
+    pub start: String,
+    pub end: String,
+}
+
+/// What one account's imports cover.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdAccountCoverage {
+    pub account_id: ID,
+    pub account_name: String,
+    /// Merged import ranges, oldest first.
+    pub ranges: Vec<HouseholdDateRange>,
+    /// Days between them no import covers.
+    pub gaps: Vec<HouseholdDateRange>,
+    /// The last day covered — export from about a week before it next time.
+    pub last_date: Option<String>,
+    pub open_conflicts: i32,
+}
+
+/// `householdConflicts`: newest first, open ones only unless asked.
+pub async fn list_conflicts<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    include_resolved: bool,
+) -> Result<Vec<db::HouseholdConflict>> {
+    let instance = household_instance(app, instance_id).await?;
+    Ok(app
+        .db()
+        .list_household_conflicts_by_instance(&instance.id)
+        .await?
+        .into_iter()
+        .filter(|c| include_resolved || c.resolution.is_none())
+        .collect())
+}
+
+/// `resolveHouseholdConflict`.
+pub async fn resolve_conflict<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+    resolution: db::ConflictResolution,
+) -> Result<db::HouseholdConflict> {
+    let memberships = caller_memberships(ctx)?;
+    let conflict = app
+        .db()
+        .get_household_conflicts(&[id])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .filter(|c| is_member(memberships, &c.instance_id))
+        .ok_or_else(|| ApiError::not_found("HouseholdConflict", id))?;
+    household_instance(app, &conflict.instance_id).await?;
+    if conflict.resolution.is_some() {
+        return Err(ApiError::conflict("This conflict is already resolved").into());
+    }
+    if !household::import::resolution_allowed(conflict.kind, resolution) {
+        return Err(anyhow!(
+            "{} can't resolve a {} conflict",
+            resolution.as_str(),
+            conflict.kind.as_str()
+        ));
+    }
+    let account = app
+        .db()
+        .get_household_accounts(&[conflict.account_id.as_str()])
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| ApiError::not_found("HouseholdAccount", &conflict.account_id))?;
+    let insert = household::import::held_to_txns(&conflict, resolution, &account.fields.currency);
+    let supersede: Vec<String> = if resolution == db::ConflictResolution::Supersede {
+        conflict.existing_txn_ids.clone()
+    } else {
+        Vec::new()
+    };
+    let user_id = match ctx.data_opt::<AuthInfo>() {
+        Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
+        _ => None,
+    };
+    let done = app
+        .db()
+        .resolve_household_conflict(&conflict.id, resolution, user_id, &insert, &supersede)
+        .await?;
+    if !done {
+        return Err(ApiError::conflict(
+            "The conflict changed while resolving it (already resolved, or its transactions \
+             were changed by another resolution) — read it again",
+        )
+        .into());
+    }
+    Ok(db::HouseholdConflict {
+        resolution: Some(resolution),
+        resolved_at: Some(crate::clock::now_sec()),
+        resolved_by_user_id: user_id.map(str::to_string),
+        ..conflict
+    })
+}
+
+/// `householdCoverage`: every account (closed ones included), by name.
+pub async fn coverage<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<Vec<HouseholdAccountCoverage>> {
+    let instance = household_instance(app, instance_id).await?;
+    let mut accounts = app
+        .db()
+        .list_household_accounts_by_instance(&instance.id)
+        .await?;
+    accounts.sort_by(|a, b| {
+        a.fields
+            .name
+            .to_lowercase()
+            .cmp(&b.fields.name.to_lowercase())
+    });
+    let batches = app
+        .db()
+        .list_household_import_batches_by_instance(&instance.id)
+        .await?;
+    let conflicts = app
+        .db()
+        .list_household_conflicts_by_instance(&instance.id)
+        .await?;
+    let range = |(start, end): (String, String)| HouseholdDateRange { start, end };
+    Ok(accounts
+        .into_iter()
+        .map(|a| {
+            let spans: Vec<(String, String)> = batches
+                .iter()
+                .filter(|b| b.account_id == a.id && b.status == db::ImportBatchStatus::Complete)
+                .map(|b| (b.range_start.clone(), b.range_end.clone()))
+                .collect();
+            let merged = household::coverage::merge_ranges(&spans);
+            let gaps = household::coverage::gaps(&merged);
+            HouseholdAccountCoverage {
+                account_id: ID(a.id.clone()),
+                account_name: a.fields.name.clone(),
+                last_date: merged.last().map(|r| r.1.clone()),
+                ranges: merged.into_iter().map(range).collect(),
+                gaps: gaps.into_iter().map(range).collect(),
+                open_conflicts: conflicts
+                    .iter()
+                    .filter(|c| c.account_id == a.id && c.resolution.is_none())
+                    .count() as i32,
+            }
+        })
+        .collect())
 }

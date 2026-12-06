@@ -1328,3 +1328,47 @@ resource "aws_dynamodb_table" "household_import_key" {
     type = "S"
   }
 }
+
+# ── household_conflict ───────────────────────────────────────────────────────
+# What a statement import couldn't settle on its own (a day the file and the
+# stored transactions disagree, a balance that doesn't line up) until a member
+# resolves it. `id` is `{batch_id}#{date}` or `{batch_id}#balance`.
+
+resource "aws_dynamodb_table" "household_conflict" {
+  name                        = "${var.db_prefix}_household_conflict"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+  attribute {
+    name = "created_at"
+    type = "N"
+  }
+
+  # An instance's conflicts, newest first.
+  global_secondary_index {
+    name = "instance_id-created_at-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "created_at"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}

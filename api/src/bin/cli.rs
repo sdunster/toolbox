@@ -856,10 +856,12 @@ async fn import_statements(
                 account.fields.name, b.id
             ),
             (Some(r), false) => println!(
-                "{name} → {}: {} added, {} already there, {} excluded, {} to {}; reconciliation {}{}",
+                "{name} → {}: {} added, {} already there, {} conflicts, {} excluded, {} to {}; \
+                 reconciliation {}{}",
                 account.fields.name,
                 r.inserted_count,
                 r.existing_count,
+                r.conflict_count,
                 b.excluded.len(),
                 b.range_start,
                 b.range_end,

@@ -19,17 +19,22 @@
 //!    `household_import_key` in the same transaction as the row, so an
 //!    overlapping file — or a resumed import — skips what's already there and
 //!    nothing is inserted twice.
-//! 5. **Reconcile and finish**: compare the file's opening/closing balances
-//!    with the account's transactions either side of its range, and mark the
-//!    batch complete.
+//! 5. **Raise conflicts, reconcile and finish**: anything the import couldn't
+//!    settle becomes a `household_conflict` (below); the file's opening and
+//!    closing balances are compared with the account's transactions either
+//!    side of its range; the batch is marked complete.
 //!
 //! Occurrence indexes are counted within the file, which is sound because a
 //! parser only ever yields whole days (NAB's drops a partly-processed day).
-//! A file may overlap earlier imports, but on every day they share it must
-//! hold exactly the transactions already stored ([`check_overlap`]) or it is
-//! refused before anything is written — a reworded description would
-//! otherwise insert a second copy. (Resolving such a disagreement is future
-//! work.)
+//!
+//! **Overlap** ([`classify_overlap`]): on a day an earlier import of the
+//! account also covers, the file and the stored transactions are compared by
+//! identity. Rows only the file has are new and inserted — unless the day
+//! also has stored rows the file lacks, which is what a reworded description
+//! looks like: then the file's extra rows are *held* and the day becomes one
+//! `changed` conflict. Stored rows alone missing from the file are a
+//! `missing_in_export` conflict. Nothing is ever deleted or guessed; a member
+//! resolves each conflict (`resolve`: ignore, insert or supersede).
 
 use std::collections::HashMap;
 
@@ -156,63 +161,141 @@ pub fn reconcile(
     }
 }
 
-/// Refuse a file that disagrees with an earlier import about a day both
-/// cover: on every such day the file's transactions (by fingerprint, repeats
-/// counted) must be exactly the ones already stored. Days no earlier import
-/// covers are new and unchecked. `covered` holds the earlier imports'
-/// `(range_start, range_end)`; `existing` the account's stored transactions
-/// within the file's range.
-pub fn check_overlap(
+/// One day an overlapping file disagrees with the stored transactions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayConflict {
+    pub date: String,
+    /// Stored transactions the file doesn't have.
+    pub missing_txn_ids: Vec<String>,
+    /// The file's rows (indexes into its rows) held back with the conflict.
+    pub held_rows: Vec<usize>,
+}
+
+/// Compare a file with the stored transactions on every day an earlier
+/// import of the account also covers (`covered`: their `(range_start,
+/// range_end)`). `existing` is the account's non-superseded transactions in
+/// the file's range `[range_start, range_end]`. Returns one conflict per day
+/// that has stored rows the file lacks; the file's own extra rows that day
+/// are held in it. Extra rows on a day with nothing missing aren't conflicts
+/// — they're inserted.
+pub fn classify_overlap(
     rows: &[statement::ParsedRow],
     planned: &[PlannedTxn],
+    range: (&str, &str),
     covered: &[(String, String)],
     existing: &[db::HouseholdTxn],
-) -> Result<(), String> {
-    use std::collections::BTreeMap;
+) -> Vec<DayConflict> {
+    use std::collections::{BTreeMap, HashSet};
     let is_covered = |d: &str| {
-        covered
-            .iter()
-            .any(|(s, e)| s.as_str() <= d && d <= e.as_str())
+        range.0 <= d
+            && d <= range.1
+            && covered
+                .iter()
+                .any(|(s, e)| s.as_str() <= d && d <= e.as_str())
     };
-    let mut file: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut file: BTreeMap<&str, Vec<(&str, u32, usize)>> = BTreeMap::new();
     for p in planned {
         let date = rows[p.row_index].posted_date.as_str();
         if is_covered(date) {
-            file.entry(date).or_default().push(&p.fingerprint);
-        }
-    }
-    let mut stored: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for t in existing {
-        if is_covered(&t.posted_date) {
-            stored
-                .entry(t.posted_date.as_str())
+            file.entry(date)
                 .or_default()
-                .push(&t.fingerprint);
+                .push((&p.fingerprint, p.occurrence_idx, p.row_index));
         }
     }
-    let first = rows.first().map_or("", |r| r.posted_date.as_str());
-    let last = rows.last().map_or("", |r| r.posted_date.as_str());
-    let days: std::collections::BTreeSet<&str> = file
-        .keys()
-        .chain(stored.keys().filter(|d| first <= **d && **d <= last))
-        .copied()
-        .collect();
-    for day in days {
-        let mut a = file.get(day).cloned().unwrap_or_default();
-        let mut b = stored.get(day).cloned().unwrap_or_default();
-        a.sort_unstable();
-        b.sort_unstable();
-        if a != b {
-            return Err(format!(
-                "on {day} the file has {} transaction(s) but an earlier import of this account \
-                 recorded {} different ones — the overlap can't be merged automatically yet; \
-                 export a range that starts after the last import instead",
-                a.len(),
-                b.len()
-            ));
+    let mut stored: BTreeMap<&str, Vec<&db::HouseholdTxn>> = BTreeMap::new();
+    for t in existing.iter().filter(|t| t.superseded_at.is_none()) {
+        if is_covered(&t.posted_date) {
+            stored.entry(t.posted_date.as_str()).or_default().push(t);
         }
     }
-    Ok(())
+    let mut out = Vec::new();
+    for (date, txns) in stored {
+        let in_file: HashSet<(&str, u32)> = file
+            .get(date)
+            .map(|v| v.iter().map(|(fp, occ, _)| (*fp, *occ)).collect())
+            .unwrap_or_default();
+        let in_store: HashSet<(&str, u32)> = txns
+            .iter()
+            .map(|t| (t.fingerprint.as_str(), t.occurrence_idx))
+            .collect();
+        let mut missing: Vec<String> = txns
+            .iter()
+            .filter(|t| !in_file.contains(&(t.fingerprint.as_str(), t.occurrence_idx)))
+            .map(|t| t.id.clone())
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        missing.sort();
+        let held_rows = file
+            .get(date)
+            .map(|v| {
+                v.iter()
+                    .filter(|(fp, occ, _)| !in_store.contains(&(*fp, *occ)))
+                    .map(|(_, _, i)| *i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(DayConflict {
+            date: date.to_string(),
+            missing_txn_ids: missing,
+            held_rows,
+        });
+    }
+    out
+}
+
+/// Which resolutions a kind of conflict accepts: a missing row can be kept
+/// (`Ignore`) or superseded; a changed day any of the three; a balance
+/// mismatch only acknowledged (`Ignore`).
+pub fn resolution_allowed(kind: db::ConflictKind, r: db::ConflictResolution) -> bool {
+    use db::{ConflictKind as K, ConflictResolution as R};
+    matches!(
+        (kind, r),
+        (K::MissingInExport, R::Ignore | R::Supersede)
+            | (K::Changed, _)
+            | (K::BalanceMismatch, R::Ignore)
+    )
+}
+
+/// The transactions resolving `conflict` with `resolution` inserts, built
+/// from its held rows.
+pub fn held_to_txns(
+    conflict: &db::HouseholdConflict,
+    resolution: db::ConflictResolution,
+    currency: &str,
+) -> Vec<db::HouseholdTxn> {
+    if resolution == db::ConflictResolution::Ignore {
+        return Vec::new();
+    }
+    let now = crate::clock::now_sec();
+    conflict
+        .held
+        .iter()
+        .map(|h| db::HouseholdTxn {
+            id: crate::dynamodb::new_id(),
+            instance_id: conflict.instance_id.clone(),
+            account_id: conflict.account_id.clone(),
+            posted_date: h.posted_date.clone(),
+            posted_key: h.posted_key.clone(),
+            amount_cents: h.amount_cents,
+            currency: currency.to_string(),
+            raw_description: h.raw_description.clone(),
+            description_norm: h.description_norm.clone(),
+            balance_after_cents: h.balance_after_cents,
+            bank_txn_type: h.bank_txn_type.clone(),
+            bank_category: h.bank_category.clone(),
+            bank_merchant: h.bank_merchant.clone(),
+            fingerprint: h.fingerprint.clone(),
+            fingerprint_version: statement::FINGERPRINT_VERSION,
+            occurrence_idx: h.occurrence_idx,
+            batch_id: conflict.batch_id.clone(),
+            line_no: h.line_no,
+            created_at: now,
+            superseded_at: None,
+            superseded_by: None,
+        })
+        .collect()
 }
 
 /// What an import did.
@@ -318,8 +401,8 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
     let st = &checked.statement;
     let planned = plan(&account.id, &st.rows);
 
-    // Days an earlier import of this account already vouches for must agree
-    // with this file exactly (not this file's own batch, if resuming).
+    // Days an earlier import of this account already vouches for (not this
+    // file's own batch, if resuming): compared before anything is written.
     let covered: Vec<(String, String)> = db
         .list_household_import_batches_by_instance(&account.instance_id)
         .await?
@@ -328,7 +411,9 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
         .filter(|b| b.range_start <= checked.range_end && checked.range_start <= b.range_end)
         .map(|b| (b.range_start, b.range_end))
         .collect();
-    if !covered.is_empty() {
+    let day_conflicts = if covered.is_empty() {
+        Vec::new()
+    } else {
         let existing = db
             .list_household_txns_by_account(
                 &account.id,
@@ -336,8 +421,18 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
                 Some(&checked.range_end),
             )
             .await?;
-        check_overlap(&st.rows, &planned, &covered, &existing).map_err(|e| anyhow!(e))?;
-    }
+        classify_overlap(
+            &st.rows,
+            &planned,
+            (&checked.range_start, &checked.range_end),
+            &covered,
+            &existing,
+        )
+    };
+    let held: std::collections::HashSet<usize> = day_conflicts
+        .iter()
+        .flat_map(|c| c.held_rows.iter().copied())
+        .collect();
     let filename = safe_filename(filename);
     let new_id = crate::dynamodb::new_id();
     let batch = db::HouseholdImportBatch {
@@ -412,7 +507,11 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
     let mut inserted = 0u32;
     let mut existing = 0u32;
     let now = crate::clock::now_sec();
-    for chunk in planned.chunks(LOOKUP_CHUNK) {
+    let to_insert: Vec<&PlannedTxn> = planned
+        .iter()
+        .filter(|p| !held.contains(&p.row_index))
+        .collect();
+    for chunk in to_insert.chunks(LOOKUP_CHUNK) {
         let key_ids: Vec<String> = chunk
             .iter()
             .map(|p| format!("{}#fp#{}#{}", account.id, p.fingerprint, p.occurrence_idx))
@@ -448,6 +547,8 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
                         batch_id: batch.id.clone(),
                         line_no: r.line_no as u32,
                         created_at: now,
+                        superseded_at: None,
+                        superseded_by: None,
                     })
                 }
             })
@@ -471,9 +572,93 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
         .await?;
     let (reconciliation, reconciliation_detail) =
         reconcile(checked.chain, before.as_ref(), after.as_ref());
+
+    let mut conflicts: Vec<db::HouseholdConflict> = day_conflicts
+        .iter()
+        .map(|c| {
+            let held: Vec<db::HeldRow> = c
+                .held_rows
+                .iter()
+                .map(|&i| {
+                    let r = &st.rows[i];
+                    let p = &planned[i];
+                    db::HeldRow {
+                        line_no: r.line_no as u32,
+                        posted_date: r.posted_date.clone(),
+                        posted_key: p.posted_key.clone(),
+                        amount_cents: r.amount_cents,
+                        raw_description: r.raw_description.clone(),
+                        description_norm: p.description_norm.clone(),
+                        balance_after_cents: r.balance_after_cents,
+                        bank_txn_type: r.bank_txn_type.clone(),
+                        bank_category: r.bank_category.clone(),
+                        bank_merchant: r.bank_merchant.clone(),
+                        fingerprint: p.fingerprint.clone(),
+                        occurrence_idx: p.occurrence_idx,
+                    }
+                })
+                .collect();
+            let (kind, detail) = if held.is_empty() {
+                (
+                    db::ConflictKind::MissingInExport,
+                    format!(
+                        "{} stored transaction(s) on {} aren't in this file",
+                        c.missing_txn_ids.len(),
+                        c.date
+                    ),
+                )
+            } else {
+                (
+                    db::ConflictKind::Changed,
+                    format!(
+                        "on {} this file has {} transaction(s) that weren't stored and lacks {} \
+                         that were — often the bank rewording a description",
+                        c.date,
+                        held.len(),
+                        c.missing_txn_ids.len()
+                    ),
+                )
+            };
+            db::HouseholdConflict {
+                id: format!("{}#{}", batch.id, c.date),
+                instance_id: account.instance_id.clone(),
+                account_id: account.id.clone(),
+                batch_id: batch.id.clone(),
+                kind,
+                posted_date: Some(c.date.clone()),
+                existing_txn_ids: c.missing_txn_ids.clone(),
+                held,
+                detail: Some(detail),
+                created_at: now,
+                resolution: None,
+                resolved_at: None,
+                resolved_by_user_id: None,
+            }
+        })
+        .collect();
+    if reconciliation == db::ReconciliationStatus::Mismatch {
+        conflicts.push(db::HouseholdConflict {
+            id: format!("{}#balance", batch.id),
+            instance_id: account.instance_id.clone(),
+            account_id: account.id.clone(),
+            batch_id: batch.id.clone(),
+            kind: db::ConflictKind::BalanceMismatch,
+            posted_date: None,
+            existing_txn_ids: Vec::new(),
+            held: Vec::new(),
+            detail: reconciliation_detail.clone(),
+            created_at: now,
+            resolution: None,
+            resolved_at: None,
+            resolved_by_user_id: None,
+        });
+    }
+    db.put_household_conflicts(&conflicts).await?;
+
     let result = db::ImportBatchResult {
         inserted_count: inserted,
         existing_count: existing,
+        conflict_count: conflicts.len() as u32,
         reconciliation,
         reconciliation_detail,
         completed_at: crate::clock::now_sec(),
@@ -530,6 +715,8 @@ mod tests {
             batch_id: "b".into(),
             line_no: 2,
             created_at: 0,
+            superseded_at: None,
+            superseded_by: None,
         }
     }
 
@@ -560,30 +747,87 @@ mod tests {
     }
 
     #[test]
-    fn overlap_must_agree_on_shared_days() {
+    fn overlap_is_classified_per_day() {
         let rows = [
             row("2026-01-01", -500, "coffee"),
             row("2026-01-02", 100, "refund"),
+            row("2026-01-02", -9, "new on a matching day"),
             row("2026-01-03", -7, "bus"),
         ];
         let p = plan("acct", &rows);
-        let stored = |i: usize| db::HouseholdTxn {
-            posted_date: rows[i].posted_date.clone(),
+        let stored = |i: usize, id: &str| db::HouseholdTxn {
+            id: id.into(),
             fingerprint: p[i].fingerprint.clone(),
+            occurrence_idx: p[i].occurrence_idx,
             ..txn(&rows[i].posted_date, rows[i].amount_cents, 0)
         };
         let covered = [("2025-12-01".to_string(), "2026-01-02".to_string())];
-        // Same rows on the shared days: fine (Jan 3 is new).
-        assert!(check_overlap(&rows, &p, &covered, &[stored(0), stored(1)]).is_ok());
-        // A shared day missing a stored row, or with one the file lacks.
-        let err = check_overlap(&rows, &p, &covered, &[stored(0)]).unwrap_err();
-        assert!(err.starts_with("on 2026-01-02"), "{err}");
-        let mut reworded = stored(0);
-        reworded.fingerprint = "different".into();
-        let err = check_overlap(&rows, &p, &covered, &[reworded, stored(1)]).unwrap_err();
-        assert!(err.starts_with("on 2026-01-01"), "{err}");
-        // Nothing covered: nothing to compare.
-        assert!(check_overlap(&rows, &p, &[], &[]).is_ok());
+        let range = ("2026-01-01", "2026-01-03");
+        // Stored rows all in the file: no conflict (the extra Jan 2 row and
+        // uncovered Jan 3 are simply inserted).
+        assert!(
+            classify_overlap(
+                &rows,
+                &p,
+                range,
+                &covered,
+                &[stored(0, "a"), stored(1, "b")]
+            )
+            .is_empty()
+        );
+        // A reworded Jan 1 row: stored "old" missing, the file's row held.
+        let mut old = stored(0, "old");
+        old.fingerprint = "different".into();
+        let c = classify_overlap(&rows, &p, range, &covered, &[old, stored(1, "b")]);
+        assert_eq!(
+            c,
+            [DayConflict {
+                date: "2026-01-01".into(),
+                missing_txn_ids: vec!["old".into()],
+                held_rows: vec![0],
+            }]
+        );
+        // A stored row the file lacks entirely: missing, nothing held.
+        let gone = db::HouseholdTxn {
+            id: "gone".into(),
+            fingerprint: "x".into(),
+            ..txn("2025-12-31", 1, 0)
+        };
+        let wide = ("2025-12-31", "2026-01-03");
+        let c = classify_overlap(
+            &rows,
+            &p,
+            wide,
+            &covered,
+            &[gone.clone(), stored(0, "a"), stored(1, "b")],
+        );
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].date, "2025-12-31");
+        assert!(c[0].held_rows.is_empty());
+        // A superseded row never counts, and nothing covered means nothing to compare.
+        let mut sup = gone;
+        sup.superseded_at = Some(1);
+        assert!(
+            classify_overlap(
+                &rows,
+                &p,
+                wide,
+                &covered,
+                &[sup, stored(0, "a"), stored(1, "b")]
+            )
+            .is_empty()
+        );
+        assert!(classify_overlap(&rows, &p, range, &[], &[stored(0, "a")]).is_empty());
+    }
+
+    #[test]
+    fn resolutions_by_kind() {
+        use db::{ConflictKind as K, ConflictResolution as R};
+        assert!(resolution_allowed(K::Changed, R::Insert));
+        assert!(resolution_allowed(K::MissingInExport, R::Supersede));
+        assert!(!resolution_allowed(K::MissingInExport, R::Insert));
+        assert!(resolution_allowed(K::BalanceMismatch, R::Ignore));
+        assert!(!resolution_allowed(K::BalanceMismatch, R::Supersede));
     }
 
     #[test]

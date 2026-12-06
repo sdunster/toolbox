@@ -1036,8 +1036,11 @@ pub struct HouseholdImportBatch {
 pub struct ImportBatchResult {
     /// Transactions this import wrote.
     pub inserted_count: u32,
-    /// Transactions that were already there (an interrupted import resumed).
+    /// Transactions that were already there (an overlapping file, or an
+    /// interrupted import resumed).
     pub existing_count: u32,
+    /// Conflicts this import raised (`household_conflict`).
+    pub conflict_count: u32,
     pub reconciliation: ReconciliationStatus,
     pub reconciliation_detail: Option<String>,
     pub completed_at: u64,
@@ -1093,6 +1096,11 @@ pub struct HouseholdTxn {
     pub batch_id: String,
     pub line_no: u32,
     pub created_at: u64,
+    /// Set when a conflict's resolution replaced or removed it: kept, but
+    /// left out of every listing and comparison.
+    pub superseded_at: Option<u64>,
+    /// The conflict that did.
+    pub superseded_by: Option<String>,
 }
 
 impl HouseholdTxn {
@@ -1122,6 +1130,114 @@ pub struct HouseholdImportKey {
 }
 
 impl HasID for HouseholdImportKey {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// What a `household_conflict` is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Transactions stored for a day this file covers aren't in it.
+    MissingInExport,
+    /// A day's stored transactions and the file's differ both ways — most
+    /// often the bank rewording a description. The file's rows are held.
+    Changed,
+    /// The file's balances don't line up with the account's other
+    /// transactions (see the batch's reconciliation).
+    BalanceMismatch,
+}
+
+impl ConflictKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingInExport => "missing_in_export",
+            Self::Changed => "changed",
+            Self::BalanceMismatch => "balance_mismatch",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "missing_in_export" => Some(Self::MissingInExport),
+            "changed" => Some(Self::Changed),
+            "balance_mismatch" => Some(Self::BalanceMismatch),
+            _ => None,
+        }
+    }
+}
+
+/// How a conflict was resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictResolution {
+    /// Leave the stored transactions as they are; drop the held rows.
+    Ignore,
+    /// Insert the held rows beside the stored ones.
+    Insert,
+    /// Insert the held rows (if any) and supersede the stored ones.
+    Supersede,
+}
+
+impl ConflictResolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Insert => "insert",
+            Self::Supersede => "supersede",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ignore" => Some(Self::Ignore),
+            "insert" => Some(Self::Insert),
+            "supersede" => Some(Self::Supersede),
+            _ => None,
+        }
+    }
+}
+
+/// A row of an export held back by a conflict, with everything needed to
+/// insert it if the conflict is resolved that way.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldRow {
+    pub line_no: u32,
+    pub posted_date: String,
+    pub posted_key: String,
+    pub amount_cents: i64,
+    pub raw_description: String,
+    pub description_norm: String,
+    pub balance_after_cents: Option<i64>,
+    pub bank_txn_type: Option<String>,
+    pub bank_category: Option<String>,
+    pub bank_merchant: Option<String>,
+    pub fingerprint: String,
+    pub occurrence_idx: u32,
+}
+
+/// A `household_conflict`: something an import couldn't settle on its own.
+/// Nothing is ever deleted to resolve one — at most superseded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HouseholdConflict {
+    /// `{batch_id}#{posted_date}` or `{batch_id}#balance` — deterministic,
+    /// so a resumed import doesn't raise it twice.
+    pub id: String,
+    pub instance_id: String,
+    pub account_id: String,
+    pub batch_id: String,
+    pub kind: ConflictKind,
+    /// The day it's about (absent for a balance mismatch).
+    pub posted_date: Option<String>,
+    /// Stored transactions the file disagrees with.
+    pub existing_txn_ids: Vec<String>,
+    /// The file's rows held back.
+    pub held: Vec<HeldRow>,
+    pub detail: Option<String>,
+    pub created_at: u64,
+    pub resolution: Option<ConflictResolution>,
+    pub resolved_at: Option<u64>,
+    pub resolved_by_user_id: Option<String>,
+}
+
+impl HasID for HouseholdConflict {
     fn id(&self) -> &str {
         &self.id
     }
@@ -3382,8 +3498,13 @@ pub trait Handler: Sync {
         &self,
         txns: &[HouseholdTxn],
     ) -> impl Future<Output = Result<bool>> + Send;
+    fn get_household_txns<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> impl Future<Output = Result<Vec<Option<HouseholdTxn>>>> + Send;
     /// An account's transactions, oldest first, optionally within
-    /// `from..=to` (`YYYY-MM-DD`) — `account_id-posted_key-index`.
+    /// `from..=to` (`YYYY-MM-DD`) — `account_id-posted_key-index`. Every
+    /// listing includes superseded rows; callers filter.
     fn list_household_txns_by_account(
         &self,
         account_id: &str,
@@ -3398,13 +3519,42 @@ pub trait Handler: Sync {
         from: Option<&str>,
         to: Option<&str>,
     ) -> impl Future<Output = Result<Vec<HouseholdTxn>>> + Send;
-    /// The account's nearest transaction strictly before or after `date`.
+    /// The account's nearest non-superseded transaction strictly before or
+    /// after `date`.
     fn household_txn_neighbour(
         &self,
         account_id: &str,
         date: &str,
         which: Neighbour,
     ) -> impl Future<Output = Result<Option<HouseholdTxn>>> + Send;
+
+    /// Write conflicts that don't exist yet (a resumed import's are kept as
+    /// they are, resolved or not).
+    fn put_household_conflicts(
+        &self,
+        conflicts: &[HouseholdConflict],
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn get_household_conflicts<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> impl Future<Output = Result<Vec<Option<HouseholdConflict>>>> + Send;
+    /// Every conflict of an instance, newest first.
+    fn list_household_conflicts_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdConflict>>> + Send;
+    /// Resolve an open conflict in one transaction: mark it resolved
+    /// (conditioned on it still being open), insert `insert` with their
+    /// identity reservations, and supersede `supersede_ids` (conditioned on
+    /// not already being superseded). `false` when any condition fails.
+    fn resolve_household_conflict(
+        &self,
+        id: &str,
+        resolution: ConflictResolution,
+        resolved_by_user_id: Option<&str>,
+        insert: &[HouseholdTxn],
+        supersede_ids: &[String],
+    ) -> impl Future<Output = Result<bool>> + Send;
 
     // ── household_fx_rate ────────────────────────────────────────────────
     /// Upsert daily rates for `pair`, keyed `{instance_id}#{pair}#{date}`, so

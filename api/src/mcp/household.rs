@@ -125,8 +125,41 @@ fn account_props() -> serde_json::Map<String, Value> {
 /// The fields every import-batch tool returns.
 const BATCH_FIELDS: &str = "id accountId filename fileSha256 parser parserVersion rangeStart \
     rangeEnd complete rowCount excluded { lineNo reason } openingBalanceCents \
-    closingBalanceCents insertedCount existingCount reconciliation reconciliationDetail \
+    closingBalanceCents insertedCount existingCount conflictCount reconciliation \
+    reconciliationDetail \
     createdAt completedAt";
+
+/// The fields every conflict tool returns.
+const CONFLICT_FIELDS: &str = "id accountId batchId kind postedDate detail \
+    existingTransactions { id postedDate amountCents description balanceAfterCents } \
+    heldRows { lineNo postedDate amountCents description balanceAfterCents } \
+    resolved resolution resolvedAt createdAt";
+
+fn conflict_schema() -> Value {
+    let row = json!({ "type": "object", "properties": {
+        "postedDate": { "type": "string" },
+        "amountCents": { "type": "integer" },
+        "description": { "type": "string" },
+        "balanceAfterCents": { "type": ["integer", "null"] },
+    } });
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "accountId": { "type": "string" },
+            "batchId": { "type": "string" },
+            "kind": { "type": "string", "enum": ["MISSING_IN_EXPORT", "CHANGED", "BALANCE_MISMATCH"] },
+            "postedDate": { "type": ["string", "null"] },
+            "detail": { "type": ["string", "null"] },
+            "existingTransactions": { "type": "array", "items": row.clone() },
+            "heldRows": { "type": "array", "items": row },
+            "resolved": { "type": "boolean" },
+            "resolution": { "type": ["string", "null"], "enum": ["IGNORE", "INSERT", "SUPERSEDE", null] },
+            "resolvedAt": { "type": ["integer", "null"] },
+            "createdAt": { "type": "integer" },
+        },
+    })
+}
 
 /// The fields every transaction tool returns.
 const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
@@ -156,6 +189,8 @@ fn batch_schema() -> Value {
             "closingBalanceCents": opt_int,
             "insertedCount": opt_int,
             "existingCount": opt_int,
+            "conflictCount": { "type": ["integer", "null"], "description": "Conflicts raised; \
+                see list_household_conflicts." },
             "reconciliation": { "type": ["string", "null"], "enum": ["OK", "MISMATCH", "UNCHECKED", null] },
             "reconciliationDetail": opt_str,
             "createdAt": { "type": "integer" },
@@ -377,8 +412,9 @@ pub fn catalogue() -> Vec<Value> {
                 file are skipped, not doubled. NAB rows not yet processed are left out (see \
                 `excluded`); export again later to pick them up. Check `reconciliation`: \
                 MISMATCH means the balances don't line up with the account's other \
-                transactions (a missing or doubled stretch) — tell the user. Any member. Sends \
-                no email.",
+                transactions (a missing or doubled stretch) — tell the user. If \
+                `conflictCount` > 0 the file disagreed with earlier imports about some days; \
+                call list_household_conflicts. Any member. Sends no email.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -436,6 +472,79 @@ pub fn catalogue() -> Vec<Value> {
             },
             "outputSchema": wrap("transactions", json!({ "type": "array", "items": txn_schema() })),
             "annotations": { "title": "List transactions", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_conflicts",
+            "title": "List import conflicts",
+            "description": "What statement imports of a HOUSEHOLD instance couldn't settle on \
+                their own, newest first (open ones only unless includeResolved). \
+                MISSING_IN_EXPORT: stored transactions on a day the new file covers aren't in \
+                it. CHANGED: on one day the file and the stored transactions differ both ways — \
+                usually the bank rewording a description; the file's rows (`heldRows`) were not \
+                inserted. BALANCE_MISMATCH: the file's balances don't line up with the \
+                account's other transactions. Show the user `existingTransactions` beside \
+                `heldRows` and let them decide; don't resolve on your own judgement. Any member \
+                can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "includeResolved": { "type": "boolean", "default": false },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("conflicts", json!({ "type": "array", "items": conflict_schema() })),
+            "annotations": { "title": "List import conflicts", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "resolve_household_conflict",
+            "title": "Resolve an import conflict",
+            "description": "Resolve one conflict from list_household_conflicts, as the user \
+                decided. IGNORE: keep the stored transactions and drop any held rows (the only \
+                choice for BALANCE_MISMATCH, which acknowledges it). INSERT (CHANGED only): add \
+                the held rows beside the stored ones — both were real. SUPERSEDE: add the held \
+                rows, if any, and supersede the stored ones — the stored ones were wrong or \
+                renamed (for MISSING_IN_EXPORT: the stored ones shouldn't be there). Superseded \
+                transactions are kept but hidden from every listing; nothing is deleted. \
+                IRREVERSIBLE: a resolved conflict can't be reopened. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "resolution": { "type": "string", "enum": ["IGNORE", "INSERT", "SUPERSEDE"] },
+                },
+                "required": ["id", "resolution"],
+            },
+            "outputSchema": wrap("conflict", conflict_schema()),
+            "annotations": { "title": "Resolve an import conflict", "destructiveHint": true },
+        }),
+        json!({
+            "name": "get_household_coverage",
+            "title": "Get import coverage",
+            "description": "For each account of a HOUSEHOLD instance: the date ranges its \
+                statement imports cover (merged), the gaps between them, the last day covered \
+                and how many conflicts are open. Use it to tell the user what to export next: \
+                from about a week before `lastDate` (overlap is safe) to today. Any member can \
+                read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "instanceId": { "type": "string" } },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("coverage", json!({ "type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "accountId": { "type": "string" },
+                    "accountName": { "type": "string" },
+                    "ranges": { "type": "array", "items": { "type": "object", "properties": {
+                        "start": { "type": "string" }, "end": { "type": "string" } } } },
+                    "gaps": { "type": "array", "items": { "type": "object", "properties": {
+                        "start": { "type": "string" }, "end": { "type": "string" } } } },
+                    "lastDate": { "type": ["string", "null"] },
+                    "openConflicts": { "type": "integer" },
+                },
+            } })),
+            "annotations": { "title": "Get import coverage", "readOnlyHint": true, "idempotentHint": true },
         }),
     ]
 }
@@ -660,6 +769,53 @@ where
                 ctx.run(&doc, vars).await,
                 "householdTransactions",
                 "transactions",
+            )
+        }
+        "list_household_conflicts" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpConflicts($instanceId: ID!, $includeResolved: Boolean!) {{ \
+                 householdConflicts(instanceId: $instanceId, includeResolved: $includeResolved) \
+                 {{ {CONFLICT_FIELDS} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id,
+                "includeResolved": arguments.get("includeResolved").and_then(Value::as_bool).unwrap_or(false),
+            });
+            rename(ctx.run(&doc, vars).await, "householdConflicts", "conflicts")
+        }
+        "resolve_household_conflict" => {
+            let (Some(id), Some(resolution)) = (
+                string_arg(arguments, "id"),
+                string_arg(arguments, "resolution"),
+            ) else {
+                return Some(missing_argument("id/resolution"));
+            };
+            let doc = format!(
+                "mutation McpResolveConflict($id: ID!, $resolution: HouseholdConflictResolution!) \
+                 {{ resolveHouseholdConflict(id: $id, resolution: $resolution) \
+                 {{ {CONFLICT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "id": id, "resolution": resolution }))
+                    .await,
+                "resolveHouseholdConflict",
+                "conflict",
+            )
+        }
+        "get_household_coverage" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = "query McpCoverage($instanceId: ID!) { householdCoverage(instanceId: \
+                $instanceId) { accountId accountName ranges { start end } gaps { start end } \
+                lastDate openConflicts } }";
+            rename(
+                ctx.run(doc, json!({ "instanceId": instance_id })).await,
+                "householdCoverage",
+                "coverage",
             )
         }
         _ => return None,

@@ -35,8 +35,8 @@ use super::finance::{
     CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
 };
 use super::household::{
-    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdImportResult,
-    HouseholdPerson, HouseholdPersonInput,
+    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdConflict,
+    HouseholdConflictResolution, HouseholdImportResult, HouseholdPerson, HouseholdPersonInput,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4650,6 +4650,24 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         content: String,
     ) -> Result<HouseholdImportResult> {
         hh::import_statement(ctx, &*self.app, account_id.as_str(), &filename, &content).await
+    }
+
+    /// Resolve an import conflict: `IGNORE` keeps the stored transactions
+    /// (and drops any held rows), `INSERT` adds the held rows beside them,
+    /// `SUPERSEDE` adds the held rows and supersedes the stored ones (kept,
+    /// but hidden from every listing). Nothing is deleted. One-way: a
+    /// resolved conflict can't be reopened. Any member; `NOT_FOUND` for a
+    /// conflict that's missing or not yours, `CONFLICT` if already resolved.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn resolve_household_conflict(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        resolution: HouseholdConflictResolution,
+    ) -> Result<HouseholdConflict<A>> {
+        Ok(HouseholdConflict::new(
+            hh::resolve_conflict(ctx, &*self.app, id.as_str(), resolution.into()).await?,
+        ))
     }
 
     // ── Clients ───────────────────────────────────────────────────────────────

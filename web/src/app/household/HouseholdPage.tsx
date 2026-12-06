@@ -60,6 +60,39 @@ const householdPageQuery = graphql`
       }
       reconciliation
       reconciliationDetail
+      conflictCount
+      createdAt
+    }
+    householdCoverage(instanceId: $instanceId) {
+      accountId
+      accountName
+      ranges {
+        start
+        end
+      }
+      gaps {
+        start
+        end
+      }
+      lastDate
+      openConflicts
+    }
+    householdConflicts(instanceId: $instanceId) {
+      id
+      accountId
+      kind
+      postedDate
+      detail
+      existingTransactions {
+        id
+        amountCents
+        description
+      }
+      heldRows {
+        lineNo
+        amountCents
+        description
+      }
       createdAt
     }
     householdTransactions(instanceId: $instanceId, from: $txnFrom, to: $fxTo) {
@@ -203,6 +236,77 @@ function Content({ instanceId }: { instanceId: string }) {
       </section>
 
       <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">Coverage</h2>
+        {data.householdCoverage.every((c) => c.ranges.length === 0) ? (
+          <p className="text-sm text-ink-muted">Nothing imported yet.</p>
+        ) : (
+          <Table
+            headings={[
+              "Account",
+              "Covered",
+              "Gaps",
+              "Last day",
+              "Open conflicts",
+            ]}
+          >
+            {data.householdCoverage.map((c) => (
+              <tr key={c.accountId}>
+                <td className={`${td} font-medium`}>{c.accountName}</td>
+                <td className={td}>
+                  {c.ranges.map((r) => `${r.start} – ${r.end}`).join(", ")}
+                </td>
+                <td className={td}>
+                  {c.gaps.map((r) => `${r.start} – ${r.end}`).join(", ")}
+                </td>
+                <td className={td}>{c.lastDate}</td>
+                <td className={td}>{c.openConflicts || ""}</td>
+              </tr>
+            ))}
+          </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">
+          Open conflicts
+        </h2>
+        {data.householdConflicts.length === 0 ? (
+          <p className="text-sm text-ink-muted">None.</p>
+        ) : (
+          <Table
+            headings={["Account", "Kind", "Day", "Stored", "In the file", "Id"]}
+          >
+            {data.householdConflicts.map((c) => (
+              <tr key={c.id}>
+                <td className={td}>{accountName.get(c.accountId)}</td>
+                <td className={td} title={c.detail ?? undefined}>
+                  {c.kind}
+                </td>
+                <td className={td}>{c.postedDate}</td>
+                <td className={td}>
+                  {c.existingTransactions
+                    .map(
+                      (t) => `${t.description} ${formatCents(t.amountCents)}`,
+                    )
+                    .join("; ")}
+                </td>
+                <td className={td}>
+                  {c.heldRows
+                    .map(
+                      (h) => `${h.description} ${formatCents(h.amountCents)}`,
+                    )
+                    .join("; ")}
+                </td>
+                <td className={`${td} font-mono text-xs text-ink-muted`}>
+                  {c.id}
+                </td>
+              </tr>
+            ))}
+          </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
         <h2 className="text-lg font-semibold text-ink-strong">
           Statement imports
         </h2>
@@ -218,6 +322,7 @@ function Content({ instanceId }: { instanceId: string }) {
               "Rows",
               "Added",
               "Already there",
+              "Conflicts",
               "Left out",
               "Reconciled",
               "Id",
@@ -236,6 +341,7 @@ function Content({ instanceId }: { instanceId: string }) {
                 <td className={td}>{b.rowCount}</td>
                 <td className={td}>{b.complete ? b.insertedCount : "—"}</td>
                 <td className={td}>{b.existingCount}</td>
+                <td className={td}>{b.conflictCount || ""}</td>
                 <td
                   className={td}
                   title={b.excluded
@@ -332,7 +438,8 @@ function Content({ instanceId }: { instanceId: string }) {
 
 /**
  * `/app/household` — the selected household instance's accounts (closed
- * ones dimmed), people (archived ones included), statement imports, the
+ * ones dimmed), people (archived ones included), import coverage and open
+ * conflicts, statement imports, the
  * last two months of transactions and the last month of AUD/USD rates,
  * read-only: the household
  * feature is driven through MCP, and this page exists to see what's in the

@@ -470,6 +470,7 @@ impl TryInto<db::HouseholdImportBatch> for Item {
                 Some(db::ImportBatchResult {
                     inserted_count: self.i64_field("inserted_count")?.unwrap_or(0) as u32,
                     existing_count: self.i64_field("existing_count")?.unwrap_or(0) as u32,
+                    conflict_count: self.i64_field("conflict_count")?.unwrap_or(0) as u32,
                     reconciliation: db::ReconciliationStatus::parse(&rec)
                         .ok_or_else(|| anyhow!("unrecognized reconciliation: {rec}"))?,
                     reconciliation_detail: self.string_field("reconciliation_detail")?,
@@ -565,6 +566,8 @@ impl TryInto<db::HouseholdTxn> for Item {
             batch_id: s("batch_id")?,
             line_no: n("line_no")? as u32,
             created_at: n("created_at")? as u64,
+            superseded_at: self.i64_field("superseded_at")?.map(|v| v as u64),
+            superseded_by: self.string_field("superseded_by")?,
         })
     }
 }
@@ -576,6 +579,57 @@ impl TryInto<db::HouseholdImportKey> for Item {
             id: self.id()?,
             batch_id: self.string_field("batch_id")?,
             txn_id: self.string_field("txn_id")?,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdConflict> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdConflict, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdConflict missing {f}");
+        let kind = self.string_field("kind")?.ok_or_else(|| need("kind"))?;
+        let held: Vec<db::HeldRow> = match self.string_field("held")? {
+            Some(j) => serde_json::from_str(&j).map_err(|e| anyhow!("bad held JSON: {e}"))?,
+            None => Vec::new(),
+        };
+        let resolution = match self.string_field("resolution")? {
+            Some(r) => Some(
+                db::ConflictResolution::parse(&r)
+                    .ok_or_else(|| anyhow!("unrecognized resolution: {r}"))?,
+            ),
+            None => None,
+        };
+        let existing_txn_ids = match self.0.get("existing_txn_ids") {
+            Some(AttributeValue::Ss(v)) => {
+                let mut v = v.clone();
+                v.sort();
+                v
+            }
+            _ => Vec::new(),
+        };
+        Ok(db::HouseholdConflict {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            account_id: self
+                .string_field("account_id")?
+                .ok_or_else(|| need("account_id"))?,
+            batch_id: self
+                .string_field("batch_id")?
+                .ok_or_else(|| need("batch_id"))?,
+            kind: db::ConflictKind::parse(&kind)
+                .ok_or_else(|| anyhow!("unrecognized conflict kind: {kind}"))?,
+            posted_date: self.string_field("posted_date")?,
+            existing_txn_ids,
+            held,
+            detail: self.string_field("detail")?,
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+            resolution,
+            resolved_at: self.i64_field("resolved_at")?.map(|v| v as u64),
+            resolved_by_user_id: self.string_field("resolved_by_user_id")?,
         })
     }
 }
@@ -1577,6 +1631,41 @@ fn import_batch_item(b: &db::HouseholdImportBatch) -> HashMap<String, AttributeV
     }
     if let Some(u) = &b.uploaded_by_user_id {
         item.insert("uploaded_by_user_id".to_string(), str_(u));
+    }
+    item
+}
+
+/// A new `household_conflict` row. Optional attributes are omitted.
+fn household_conflict_item(c: &db::HouseholdConflict) -> HashMap<String, AttributeValue> {
+    let str_ = |v: &str| AttributeValue::S(v.to_string());
+    let mut item = HashMap::from([
+        ("id".to_string(), str_(&c.id)),
+        ("instance_id".to_string(), str_(&c.instance_id)),
+        ("account_id".to_string(), str_(&c.account_id)),
+        ("batch_id".to_string(), str_(&c.batch_id)),
+        ("kind".to_string(), str_(c.kind.as_str())),
+        (
+            "created_at".to_string(),
+            AttributeValue::N(c.created_at.to_string()),
+        ),
+    ]);
+    if let Some(d) = &c.posted_date {
+        item.insert("posted_date".to_string(), str_(d));
+    }
+    if !c.existing_txn_ids.is_empty() {
+        item.insert(
+            "existing_txn_ids".to_string(),
+            AttributeValue::Ss(c.existing_txn_ids.clone()),
+        );
+    }
+    if !c.held.is_empty() {
+        item.insert(
+            "held".to_string(),
+            str_(&serde_json::to_string(&c.held).unwrap_or_default()),
+        );
+    }
+    if let Some(d) = &c.detail {
+        item.insert("detail".to_string(), str_(d));
     }
     item
 }
@@ -4306,6 +4395,11 @@ impl db::Handler for Handler {
                     num(result.existing_count.into()),
                 ),
                 (
+                    "conflict_count",
+                    ":conflicts",
+                    num(result.conflict_count.into()),
+                ),
+                (
                     "reconciliation",
                     ":rec",
                     Some(AttributeValue::S(
@@ -4412,6 +4506,13 @@ impl db::Handler for Handler {
         self.transact_write("insert_household_txns", items).await
     }
 
+    async fn get_household_txns<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdTxn>>> {
+        self.get_records_consistent("household_txn", ids).await
+    }
+
     async fn list_household_txns_by_account(
         &self,
         account_id: &str,
@@ -4446,6 +4547,124 @@ impl db::Handler for Handler {
         .await
     }
 
+    async fn put_household_conflicts(&self, conflicts: &[db::HouseholdConflict]) -> db::Result<()> {
+        self.ensure_writable()?;
+        for c in conflicts {
+            let resp = self
+                .client
+                .put_item()
+                .table_name(self.table_name("household_conflict"))
+                .set_item(Some(household_conflict_item(c)))
+                .condition_expression("attribute_not_exists(id)")
+                .return_consumed_capacity(ReturnConsumedCapacity::Total)
+                .send()
+                .await;
+            match resp {
+                Ok(r) => record_capacity(
+                    "put_household_conflicts",
+                    r.consumed_capacity(),
+                    CapKind::Write,
+                ),
+                Err(SdkError::ServiceError(ref se))
+                    if se.err().is_conditional_check_failed_exception() => {}
+                Err(e) => return Err(db::Error::Infrastructure(sdk_err_msg(e))),
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_household_conflicts<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdConflict>>> {
+        self.get_records_consistent("household_conflict", ids).await
+    }
+
+    async fn list_household_conflicts_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdConflict>> {
+        query_all("list_household_conflicts_by_instance", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_conflict"))
+                .index_name("instance_id-created_at-index")
+                .key_condition_expression("instance_id = :instance_id")
+                .expression_attribute_values(
+                    ":instance_id",
+                    AttributeValue::S(instance_id.to_string()),
+                )
+                .scan_index_forward(false)
+        })
+        .await
+    }
+
+    async fn resolve_household_conflict(
+        &self,
+        id: &str,
+        resolution: db::ConflictResolution,
+        resolved_by_user_id: Option<&str>,
+        insert: &[db::HouseholdTxn],
+        supersede_ids: &[String],
+    ) -> db::Result<bool> {
+        let actions = 1 + insert.len() * 2 + supersede_ids.len();
+        if actions > 100 {
+            return Err(db::Error::Infrastructure(format!(
+                "resolving conflict {id} needs {actions} writes (at most 100 in one transaction)"
+            )));
+        }
+        let now = crate::clock::now_sec().to_string();
+        let mut set = "SET resolution = :r, resolved_at = :now".to_string();
+        let mut conflict = Update::builder()
+            .table_name(self.table_name("household_conflict"))
+            .key("id", AttributeValue::S(id.to_string()))
+            .condition_expression("attribute_exists(id) AND attribute_not_exists(resolution)")
+            .expression_attribute_values(":r", AttributeValue::S(resolution.as_str().to_string()))
+            .expression_attribute_values(":now", AttributeValue::N(now.clone()));
+        if let Some(u) = resolved_by_user_id {
+            set.push_str(", resolved_by_user_id = :u");
+            conflict = conflict.expression_attribute_values(":u", AttributeValue::S(u.to_string()));
+        }
+        let conflict = conflict
+            .update_expression(set)
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        let mut items = vec![TransactWriteItem::builder().update(conflict).build()];
+        for t in insert {
+            let put_txn = Put::builder()
+                .table_name(self.table_name("household_txn"))
+                .set_item(Some(household_txn_item(t)))
+                .condition_expression("attribute_not_exists(id)")
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            let put_key = Put::builder()
+                .table_name(self.table_name("household_import_key"))
+                .item("id", AttributeValue::S(t.key_id()))
+                .item("txn_id", AttributeValue::S(t.id.clone()))
+                .condition_expression("attribute_not_exists(id)")
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            items.push(TransactWriteItem::builder().put(put_txn).build());
+            items.push(TransactWriteItem::builder().put(put_key).build());
+        }
+        for txn_id in supersede_ids {
+            let update = Update::builder()
+                .table_name(self.table_name("household_txn"))
+                .key("id", AttributeValue::S(txn_id.clone()))
+                .update_expression("SET superseded_at = :now, superseded_by = :c")
+                .condition_expression(
+                    "attribute_exists(id) AND attribute_not_exists(superseded_at)",
+                )
+                .expression_attribute_values(":now", AttributeValue::N(now.clone()))
+                .expression_attribute_values(":c", AttributeValue::S(id.to_string()))
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            items.push(TransactWriteItem::builder().update(update).build());
+        }
+        self.transact_write("resolve_household_conflict", items)
+            .await
+    }
+
     async fn household_txn_neighbour(
         &self,
         account_id: &str,
@@ -4466,28 +4685,38 @@ impl db::Handler for Handler {
                 true,
             ),
         };
-        let resp = self
-            .client
-            .query()
-            .table_name(self.table_name("household_txn"))
-            .index_name("account_id-posted_key-index")
-            .key_condition_expression(condition)
-            .expression_attribute_values(":a", AttributeValue::S(account_id.to_string()))
-            .expression_attribute_values(":k", AttributeValue::S(bound))
-            .scan_index_forward(forward)
-            .limit(1)
-            .return_consumed_capacity(ReturnConsumedCapacity::Total)
-            .send()
-            .await
-            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
-        record_capacity(
-            "household_txn_neighbour",
-            resp.consumed_capacity(),
-            CapKind::Read,
-        );
-        Ok(hydrate_items::<db::HouseholdTxn>(resp.items)?
-            .into_iter()
-            .next())
+        // Superseded rows are skipped, so read a few at a time until one isn't.
+        let mut start: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let resp = self
+                .client
+                .query()
+                .table_name(self.table_name("household_txn"))
+                .index_name("account_id-posted_key-index")
+                .key_condition_expression(condition)
+                .expression_attribute_values(":a", AttributeValue::S(account_id.to_string()))
+                .expression_attribute_values(":k", AttributeValue::S(bound.clone()))
+                .scan_index_forward(forward)
+                .limit(5)
+                .set_exclusive_start_key(start.take())
+                .return_consumed_capacity(ReturnConsumedCapacity::Total)
+                .send()
+                .await
+                .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+            record_capacity(
+                "household_txn_neighbour",
+                resp.consumed_capacity(),
+                CapKind::Read,
+            );
+            let next = resp.last_evaluated_key.clone();
+            let found = hydrate_items::<db::HouseholdTxn>(resp.items)?
+                .into_iter()
+                .find(|t| t.superseded_at.is_none());
+            if found.is_some() || next.is_none() {
+                return Ok(found);
+            }
+            start = next;
+        }
     }
 
     // ── household_fx_rate ─────────────────────────────────────────────────
