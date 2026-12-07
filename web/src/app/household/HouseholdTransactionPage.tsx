@@ -1,5 +1,10 @@
-import { Suspense, type ReactNode } from "react";
-import { graphql, useLazyLoadQuery } from "react-relay";
+import { Suspense, useState, type ReactNode } from "react";
+import {
+  fetchQuery,
+  graphql,
+  useLazyLoadQuery,
+  useRelayEnvironment,
+} from "react-relay";
 import { ErrorBoundary } from "react-error-boundary";
 import { Link, useParams } from "react-router";
 import type { HouseholdTransactionPageQuery } from "./__generated__/HouseholdTransactionPageQuery.graphql";
@@ -7,6 +12,7 @@ import type { HouseholdTransactionPageLinkedQuery } from "./__generated__/Househ
 import type { HouseholdTransactionPageRateQuery } from "./__generated__/HouseholdTransactionPageRateQuery.graphql";
 import type { HouseholdTransactionPageHistoryQuery } from "./__generated__/HouseholdTransactionPageHistoryQuery.graphql";
 import type { HouseholdTransactionPageInvoiceQuery } from "./__generated__/HouseholdTransactionPageInvoiceQuery.graphql";
+import type { HouseholdTransactionPageReceiptFileQuery } from "./__generated__/HouseholdTransactionPageReceiptFileQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -37,6 +43,15 @@ const householdTransactionPageQuery = graphql`
       bankMerchant
       batchId
       lineNo
+      provisional
+      manual
+      sourceRef
+      matchedTxnId
+      voidedAt
+      voidReason
+      provisionalMatch {
+        provisionalTxnId
+      }
       kind
       category
       merchantId
@@ -80,6 +95,24 @@ const householdTransactionPageQuery = graphql`
       followUp {
         note
         flaggedAt
+      }
+    }
+    householdReceipts(instanceId: $instanceId, txnIds: $ids) {
+      id
+      hasFile
+      filename
+      text
+      merchantName
+      purchasedOn
+      totalCents
+      currency
+      items {
+        line
+        kind
+        name
+        quantity
+        unit
+        amountCents
       }
     }
     householdAccounts(instanceId: $instanceId, includeClosed: true) {
@@ -130,6 +163,8 @@ const ACTION_LABELS: Record<string, string> = {
   PROPOSE: "Proposed",
   CONFIRM: "Confirmed",
   FOLLOW_UP: "Follow-up flag changed",
+  MATCH: "Matched to a provisional transaction",
+  UNMATCH: "Match undone",
 };
 
 const linkClass =
@@ -137,6 +172,59 @@ const linkClass =
 const muted = "text-sm text-ink-muted";
 const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
 const td = "px-3 py-2 align-top text-sm text-ink";
+
+/**
+ * A receipt's file: asks for a short-lived link when clicked and opens it.
+ * The file is only ever downloaded, never rendered in the app.
+ */
+function ReceiptDownload({
+  instanceId,
+  receiptId,
+  label,
+}: {
+  instanceId: string;
+  receiptId: string;
+  label: string;
+}) {
+  const environment = useRelayEnvironment();
+  const [failed, setFailed] = useState(false);
+  const open = () => {
+    setFailed(false);
+    fetchQuery<HouseholdTransactionPageReceiptFileQuery>(
+      environment,
+      graphql`
+        query HouseholdTransactionPageReceiptFileQuery(
+          $instanceId: ID!
+          $receiptId: ID!
+        ) {
+          householdReceiptFile(instanceId: $instanceId, receiptId: $receiptId) {
+            url
+          }
+        }
+      `,
+      { instanceId, receiptId },
+    )
+      .toPromise()
+      .then((d) => {
+        if (d?.householdReceiptFile.url) {
+          window.open(d.householdReceiptFile.url, "_blank", "noopener");
+        } else {
+          setFailed(true);
+        }
+      })
+      .catch(() => setFailed(true));
+  };
+  return (
+    <>
+      <button type="button" onClick={open} className={linkClass}>
+        {label}
+      </button>
+      {failed && (
+        <span className="ml-2 text-ink-muted">Couldn&rsquo;t be loaded.</span>
+      )}
+    </>
+  );
+}
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -398,7 +486,27 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
       : []),
     ...(t.refundOfTxnId ? [{ label: "Refund of", id: t.refundOfTxnId }] : []),
     ...t.refundedByTxnIds.map((id) => ({ label: "Refunded by", id })),
+    ...(t.matchedTxnId
+      ? [{ label: "Its bank transaction", id: t.matchedTxnId }]
+      : []),
+    ...(t.provisionalMatch
+      ? [
+          {
+            label: "First entered from a receipt as",
+            id: t.provisionalMatch.provisionalTxnId,
+          },
+        ]
+      : []),
   ];
+  const state = t.provisional
+    ? "Provisional: entered from a receipt, and not yet seen in a bank export. It counts as spending in the meantime."
+    : t.voidedAt != null
+      ? `Voided on ${new Date(t.voidedAt * 1000).toLocaleDateString()}${
+          t.voidReason ? `: ${t.voidReason}` : ""
+        }. It is kept, but counted nowhere.`
+      : t.matchedTxnId
+        ? "Entered from a receipt, then matched to its bank transaction, which is the one counted now."
+        : null;
   const unavailable = <p className={muted}>Couldn&rsquo;t be loaded.</p>;
 
   return (
@@ -413,6 +521,11 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
             {money(t.amountCents, t.currency)}
           </span>
         </p>
+        {state && (
+          <p className="mt-2 rounded-md border border-line-strong bg-surface-raised px-3 py-2 text-sm text-ink">
+            {state}
+          </p>
+        )}
         {t.followUp && (
           <p className="mt-2 rounded-md border border-line-strong bg-surface-raised px-3 py-2 text-sm text-ink">
             Flagged for follow-up on{" "}
@@ -422,7 +535,7 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
         )}
       </div>
 
-      <Section title="What the bank said">
+      <Section title={t.manual ? "What was entered" : "What the bank said"}>
         <Facts
           rows={[
             ["Date", t.postedDate],
@@ -453,7 +566,8 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
                 ? null
                 : money(t.balanceAfterCents, t.currency),
             ],
-            ["Import", `${t.batchId}, line ${t.lineNo}`],
+            ["Import", t.batchId && `${t.batchId}, line ${t.lineNo}`],
+            ["Entered from", t.sourceRef],
             ["Id", <span className="font-mono text-xs">{t.id}</span>],
           ]}
         />
@@ -592,6 +706,84 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
               </tbody>
             </table>
           </div>
+        </Section>
+      )}
+
+      {data.householdReceipts.length > 0 && (
+        <Section title="Receipts">
+          {data.householdReceipts.map((r) => (
+            <div
+              key={r.id}
+              className="flex flex-col gap-3 rounded-lg border border-line p-4"
+            >
+              <Facts
+                rows={[
+                  ["Merchant", r.merchantName],
+                  ["Purchased", r.purchasedOn],
+                  [
+                    "Total",
+                    r.totalCents != null &&
+                      money(r.totalCents, r.currency ?? t.currency),
+                  ],
+                  [
+                    "File",
+                    r.hasFile && (
+                      <ReceiptDownload
+                        instanceId={instanceId}
+                        receiptId={r.id}
+                        label={r.filename ?? "Download"}
+                      />
+                    ),
+                  ],
+                ]}
+              />
+              {r.items.length > 0 && (
+                <div className="overflow-x-auto rounded-lg border border-line">
+                  <table className="w-full divide-y divide-line-faint">
+                    <thead className="bg-surface-sunken">
+                      <tr>
+                        <th className={th}>Item</th>
+                        <th className={th}>Quantity</th>
+                        <th className={`${th} text-right`}>Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line-faint">
+                      {r.items.map((i) => (
+                        <tr key={i.line}>
+                          <td className={td}>
+                            {i.name}
+                            {i.kind !== "PRODUCT" && (
+                              <span className="ml-2 text-xs text-ink-muted">
+                                {i.kind.toLowerCase()}
+                              </span>
+                            )}
+                          </td>
+                          <td className={td}>
+                            {[i.quantity, i.unit].filter(Boolean).join(" ")}
+                          </td>
+                          <td
+                            className={`${td} text-right font-mono whitespace-nowrap`}
+                          >
+                            {formatCents(i.amountCents)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {r.text && (
+                <details>
+                  <summary className="cursor-pointer text-sm text-accent">
+                    What it says
+                  </summary>
+                  <pre className="mt-2 rounded-md bg-surface-sunken p-3 font-mono text-xs whitespace-pre-wrap text-ink">
+                    {r.text}
+                  </pre>
+                </details>
+              )}
+            </div>
+          ))}
         </Section>
       )}
 

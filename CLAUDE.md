@@ -693,7 +693,10 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     month it covers, and the page groups by the line's `date`, never the transaction's. Its
     "Count" control (`?basis=paid`) asks the API for the other basis; it doesn't recompute.
     `/app/household/txn/:txnId` is one transaction — the bank's
-    facts, the meaning with who set each field, its split, links and history — and is
+    facts (or, for a provisional one, what was entered, and whether it is still open,
+    matched or voided), the meaning with who set each field, its split, its receipts (what
+    each says, its lines, and the file as a download — a short-lived link fetched on click,
+    never rendered), links and history — and is
     where every other page points when it names a transaction (a linked transfer or
     refund is a link to that page). **A foreign amount shows a rough AUD equivalent**
     (`lib/household.ts`'s `audEquivalentCents`, the rate on or before the date from

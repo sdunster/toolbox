@@ -78,6 +78,7 @@ const householdExplorePageQuery = graphql`
           accountId
           amountCents
           currency
+          provisional
         }
       }
       unconverted {
@@ -741,6 +742,10 @@ function Content({
   // read knowing it.
   const spreadIn = spreadInCents(lines, range.from, range.to);
   const spreadOut = data.householdSpendingLines.spreadOutCents;
+  // Spending entered from receipts that no bank export has shown yet.
+  const provisionalSpend = apiLines
+    .filter((l) => l.spending && l.transaction.provisional)
+    .reduce((sum, l) => sum - l.amountCents, 0);
   const table = [...matching].sort(
     (a, b) => b.date.localeCompare(a.date) || a.cents - b.cents,
   );
@@ -839,6 +844,13 @@ function Content({
             .filter(Boolean)
             .join("; ")}
           .
+        </p>
+      )}
+
+      {provisionalSpend !== 0 && (
+        <p className="text-sm text-ink-muted">
+          {wholeDollars(provisionalSpend)} of the period&rsquo;s spending is
+          provisional: entered from a receipt and not yet seen in a bank export.
         </p>
       )}
 
@@ -1217,6 +1229,11 @@ function Content({
                         <Link to={txnPath(l.txnId)} className={linkButton}>
                           {t?.description ?? l.txnId}
                         </Link>
+                        {t?.provisional && (
+                          <span className="ml-2 text-xs text-ink-muted">
+                            provisional
+                          </span>
+                        )}
                         {l.part !== null && (
                           <span className="ml-2 text-xs text-ink-muted">
                             part {l.part + 1} of a split

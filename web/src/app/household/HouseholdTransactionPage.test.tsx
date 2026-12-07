@@ -40,6 +40,13 @@ function txn(over: Record<string, unknown> = {}) {
     bankMerchant: "Hotel Example",
     batchId: "batch-1",
     lineNo: 7,
+    provisional: false,
+    manual: false,
+    sourceRef: null,
+    matchedTxnId: null,
+    voidedAt: null,
+    voidReason: null,
+    provisionalMatch: null,
     kind: "SPEND",
     category: "travel.accommodation",
     merchantId: "m-hotel",
@@ -75,12 +82,17 @@ function txn(over: Record<string, unknown> = {}) {
   };
 }
 
-function usePage(found = true) {
+function usePage(
+  found = true,
+  over: Record<string, unknown> = {},
+  receipts: unknown[] = [],
+) {
   server.use(
     relayEndpoint.query("HouseholdTransactionPageQuery", () =>
       HttpResponse.json({
         data: {
-          householdTransactionsById: found ? [txn()] : [],
+          householdTransactionsById: found ? [txn(over)] : [],
+          householdReceipts: receipts,
           householdAccounts: [
             { __typename: "HouseholdAccount", id: "acc-card", name: "Card" },
           ],
@@ -216,5 +228,60 @@ describe("HouseholdTransactionPage", () => {
     expect(
       await screen.findByText(/There is no such transaction/),
     ).toBeInTheDocument();
+  });
+  it("shows a provisional transaction as one, with its receipt", async () => {
+    usePage(
+      true,
+      {
+        provisional: true,
+        manual: true,
+        batchId: null,
+        lineNo: null,
+        sourceRef: "order 1234",
+        currency: "AUD",
+        refundedByTxnIds: [],
+      },
+      [
+        {
+          __typename: "HouseholdReceipt",
+          id: "rc1",
+          hasFile: true,
+          filename: "receipt.pdf",
+          text: "HOTEL EXAMPLE\nTOTAL 45.00",
+          merchantName: "Hotel Example",
+          purchasedOn: "2026-01-04",
+          totalCents: 4500,
+          currency: "AUD",
+          items: [
+            {
+              line: 1,
+              kind: "PRODUCT",
+              name: "One night",
+              quantity: "1",
+              unit: null,
+              amountCents: 4500,
+            },
+          ],
+        },
+      ],
+    );
+    renderPage();
+    expect(
+      await screen.findByText(/Provisional: entered from a receipt/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "What was entered" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("order 1234")).toBeInTheDocument();
+    expect(screen.queryByText(/line 7/)).not.toBeInTheDocument();
+    // The receipt: what it says, its lines, and its file as a download.
+    expect(
+      screen.getByRole("heading", { name: "Receipts" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("One night")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "receipt.pdf" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/TOTAL 45\.00/)).toBeInTheDocument();
   });
 });

@@ -50,6 +50,7 @@ function line(id: string, amountCents: number, over: object = {}) {
       accountId: "acc-1",
       amountCents,
       currency: "AUD",
+      provisional: false,
     },
     ...over,
   };
@@ -293,6 +294,7 @@ describe("HouseholdExplorePage", () => {
             accountId: "acc-1",
             amountCents: -182500,
             currency: "AUD",
+            provisional: false,
           },
         }),
       ],
