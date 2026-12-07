@@ -738,9 +738,13 @@ will live beside these fields).
 | `account_id`  | S    | GSI hash key                            |
 | `instance_id` | S    | GSI hash key                            |
 | `posted_key`  | S    | GSI sort key — `{posted_date}#{seq:04}` |
+| `spread_end`  | S    | Sparse GSI sort key — see below         |
 
 **GSIs:** `account_id-posted_key-index` and `instance_id-posted_key-index` (both ALL) — listings by
 date, and an account's nearest transaction before/after a date (reconciliation).
+`instance_id-spread_end-index` (ALL, **sparse**) — only transactions with a spread: a spending
+report reads the ones whose spread reaches into its period (`spread_end >= from`), wherever they
+were posted, and checks where each starts from the row itself.
 
 **Non-obvious attributes:**
 
@@ -753,8 +757,11 @@ date, and an account's nearest transaction before/after a date (reconciliation).
   `fingerprint_version` (N); `occurrence_idx` (N) — how many earlier rows of the same file share
   the fingerprint (identical same-day rows).
 - `batch_id` (S), `line_no` (N) — the import that first wrote it, and where.
+- `spread_end` (S, `YYYY-MM-DD`, absent unless spread) — the last day any spread of the row covers:
+  its own (`enrichment.spread.to`) or a split part's, whichever is latest. Derived from the
+  enrichment and written (or `REMOVE`d) by every enrichment write, never on its own.
 - `enrichment` (S, JSON, absent while empty) — what the transaction means: `kind`, `category`,
-  `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `event_id` (a `household_events` id; a row written before events had ids has the event's name under `event` instead, until `cli household migrate-events` moves it), and `prov`
+  `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `spread` (`{from, to}`, the inclusive days the payment covers — `household::spread`; a split part may carry its own), `event_id` (a `household_events` id; a row written before events had ids has the event's name under `event` instead, until `cli household migrate-events` moves it), and `prov`
   (per field: `source` `rule`|`llm`|`human`, `confidence` 0–100, `confirmed`, and `rule_id` when a
   rule set it). It also holds the row's links (`household::links`), each absent when unset:
   `transfer_txn_id` (the other side of a transfer; that row names this one), `refund_of_txn_id`

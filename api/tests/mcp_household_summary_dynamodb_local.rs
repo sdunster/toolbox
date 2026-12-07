@@ -6,7 +6,9 @@
 //!     reported;
 //!   - spending net of a linked refund, a transfer left out, a split
 //!     counted as its parts, an event left out of the baseline;
-//!   - grouping, filters, refusals and an outsider.
+//!   - grouping, filters, refusals and an outsider;
+//!   - a payment with a spread counted over the days it covers, read back
+//!     from outside the period through the sparse index, and as paid.
 //!
 //! # Running this test
 //!
@@ -302,6 +304,7 @@ async fn spending_is_summarised_and_the_remainder_reported() {
         "2026-01-01",
         "2026-02-28",
         None,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -432,5 +435,237 @@ async fn spending_is_summarised_and_the_remainder_reported() {
         )
         .await
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_spread_payment_is_counted_over_the_days_it_covers() {
+    let Some(w) = world("mcp-hh-spread").await else {
+        return;
+    };
+    let policy = w.id("QANTAS", "2026-01-09");
+    let power = w.id("WOOLWORTHS", "2026-02-03");
+    // $500 paid on 9 January for the hundred days from 1 January: $5 a day.
+    // And $40 paid on 3 February for the three months up to it, in arrears.
+    let proposed = call(
+        &w,
+        "propose_household_enrichment",
+        json!({"instanceId": w.instance, "proposals": [
+            {"txnId": policy, "kind": "SPEND", "category": "insurance.home",
+             "spread": {"from": "2026-01-01", "to": "2026-04-10"}, "confidence": 95},
+            {"txnId": power, "kind": "SPEND", "category": "utilities.electricity",
+             "spread": {"months": 3, "backward": true}, "confidence": 95},
+        ]}),
+    )
+    .await
+    .unwrap();
+    let results = proposed["results"].as_array().unwrap();
+    assert_eq!(
+        results[0]["transaction"]["spread"],
+        json!({"from": "2026-01-01", "to": "2026-04-10"})
+    );
+    // Months are stored as the days they cover.
+    assert_eq!(
+        results[1]["transaction"]["spread"],
+        json!({"from": "2025-11-04", "to": "2026-02-03"})
+    );
+    assert!(
+        results[1]["applied"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("SPREAD"))
+    );
+
+    let over = |from: &'static str, to: &'static str, extra: Value| {
+        let w = &w;
+        async move {
+            let mut args = json!({"from": from, "to": to});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            summary(w, args).await.unwrap()
+        }
+    };
+
+    // January and February: 59 days of the policy, and of the power the
+    // days from 1 January (34 of its 92).
+    let s = over("2026-01-01", "2026-02-28", json!({})).await;
+    assert_eq!(s["basis"], "SPREAD");
+    assert_eq!(
+        groups(&s),
+        [
+            key("insurance.home", 29_500),
+            key("utilities.electricity", 1_478)
+        ]
+    );
+    assert_eq!(s["spreadOutCents"], 20_500 + 2_522);
+    assert_eq!(s["spreadFromEarlierCents"], 0);
+
+    // March holds no payment at all, and still counts its 31 days of the
+    // policy: read through the index.
+    let s = over("2026-03-01", "2026-03-31", json!({})).await;
+    assert_eq!(groups(&s), [key("insurance.home", 15_500)]);
+    assert_eq!(s["spreadFromEarlierCents"], 15_500);
+    assert_eq!(s["spreadOutCents"], 0);
+    assert_eq!(s["needsReviewCount"], 0);
+    // December, before either was paid, has its days of the power bill.
+    let s = over("2025-12-01", "2025-12-31", json!({})).await;
+    assert_eq!(groups(&s), [key("utilities.electricity", 1_348)]);
+    assert_eq!(s["spreadFromLaterCents"], 1_348);
+    // By month, across the lot.
+    let s = over("2025-11-01", "2026-04-30", json!({"groupBy": "MONTH"})).await;
+    assert_eq!(s["spendCents"], 54_000);
+    assert_eq!(
+        groups(&s),
+        [
+            key("2025-11", 1_174),
+            key("2025-12", 1_348),
+            key("2026-01", 16_848),
+            key("2026-02", 14_130),
+            key("2026-03", 15_500),
+            key("2026-04", 5_000),
+        ]
+    );
+
+    // As paid: everything on the day the bank shows.
+    let s = over("2026-03-01", "2026-03-31", json!({"basis": "PAID"})).await;
+    assert_eq!(s["spendCents"], 0);
+    assert_eq!(s["basis"], "PAID");
+    let s = over("2026-01-01", "2026-02-28", json!({"basis": "PAID"})).await;
+    assert_eq!(
+        groups(&s),
+        [
+            key("insurance.home", 50_000),
+            key("utilities.electricity", 4_000)
+        ]
+    );
+    assert_eq!(s["spreadOutCents"], 0);
+
+    // The lines behind March, as the web reads them.
+    let lines = toolbox::graphql::household::spending_lines(
+        &*w.f.app,
+        &w.instance,
+        "2026-03-01",
+        "2026-03-31",
+        None,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines.lines.len(), 1);
+    let line = &lines.lines[0];
+    assert_eq!(line.transaction.id.as_str(), policy);
+    assert_eq!(
+        (line.date.as_str(), line.amount_cents),
+        ("2026-03-01", -15_500)
+    );
+    let spread = line.spread.as_ref().unwrap();
+    assert_eq!(
+        (
+            spread.from.as_str(),
+            spread.to.as_str(),
+            spread.until.as_str()
+        ),
+        ("2026-01-01", "2026-04-10", "2026-03-31")
+    );
+    assert_eq!(spread.whole_amount_cents, -50_000);
+
+    // The user takes the power bill's spread off: December no longer has it.
+    let cleared = call(
+        &w,
+        "confirm_household_enrichment",
+        json!({"instanceId": w.instance, "confirmations": [
+            {"txnId": power, "clear": ["SPREAD"]},
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared["results"][0]["transaction"]["spread"], Value::Null);
+    let s = over("2025-12-01", "2025-12-31", json!({})).await;
+    assert_eq!(s["spendCents"], 0);
+
+    // A split's parts spread separately: the policy as two periods.
+    let split = call(
+        &w,
+        "split_household_transaction",
+        json!({"instanceId": w.instance, "txnId": policy, "confidence": 95, "parts": [
+            {"amountCents": -25_000, "spread": {"from": "2026-01-01", "to": "2026-02-19"}},
+            {"amountCents": -25_000, "spread": {"from": "2026-06-01", "to": "2026-07-20"}},
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        split["result"]["transaction"]["splits"][1]["spread"],
+        json!({"from": "2026-06-01", "to": "2026-07-20"})
+    );
+    // June: thirty of the second part's fifty days.
+    let s = over("2026-06-01", "2026-06-30", json!({})).await;
+    assert_eq!(groups(&s), [key("insurance.home", 15_000)]);
+    // March is in neither part.
+    let s = over("2026-03-01", "2026-03-31", json!({})).await;
+    assert_eq!(s["spendCents"], 0);
+
+    // Refusals: a spread is dates or months, in order, and not too long.
+    for bad in [
+        json!({"from": "2026-01-01"}),
+        json!({"from": "2026-01-01", "to": "2026-03-01", "months": 2}),
+        json!({"from": "2026-03-01", "to": "2026-01-01"}),
+        json!({"months": 37}),
+        json!({"from": "2026-01-01", "to": "2030-01-01"}),
+    ] {
+        let err = call(
+            &w,
+            "propose_household_enrichment",
+            json!({"instanceId": w.instance, "proposals": [
+                {"txnId": power, "spread": bad.clone(), "confidence": 95},
+            ]}),
+        )
+        .await;
+        assert!(err.is_err(), "{bad} should be refused");
+    }
+
+    // A rule's spread is months from each transaction's date, never dates.
+    let matcher = json!({"descriptionContains": "KMART 1234 SYDNEY"});
+    let rule = call(
+        &w,
+        "create_household_rule",
+        json!({"instanceId": w.instance, "name": "Kmart yearly", "match": matcher,
+               "set": {"kind": "SPEND", "spread": {"months": 12}}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rule["rule"]["set"]["spreadMonths"],
+        json!({"months": 12, "backward": false})
+    );
+    assert!(
+        call(
+            &w,
+            "create_household_rule",
+            json!({"instanceId": w.instance, "name": "Fixed", "match": matcher,
+                   "set": {"spread": {"from": "2026-01-01", "to": "2026-12-31"}}}),
+        )
+        .await
+        .is_err()
+    );
+    call(
+        &w,
+        "apply_household_rules",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    let kmart = w.id("KMART 1234 SYDNEY", "2026-01-12");
+    let after = call(
+        &w,
+        "get_household_transactions",
+        json!({"instanceId": w.instance, "ids": [kmart]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        after["transactions"][0]["spread"],
+        json!({"from": "2026-01-12", "to": "2027-01-11"})
     );
 }

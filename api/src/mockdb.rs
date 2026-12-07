@@ -437,6 +437,14 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn list_household_txns_spread_until(
+        &self,
+        _instance_id: &str,
+        _from: &str,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        Self::unsupported()
+    }
+
     async fn household_txn_neighbour(
         &self,
         _account_id: &str,

@@ -1875,7 +1875,48 @@ fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
             str_(&serde_json::to_string(&t.enrichment).unwrap_or_default()),
         );
     }
+    if let Some(end) = spread_end(&t.enrichment) {
+        item.insert("spread_end".to_string(), str_(&end));
+    }
     item
+}
+
+/// `household_txn.spread_end`: the last day any spread of the transaction
+/// covers, present only while it has one — the sort key of the sparse
+/// `instance_id-spread_end-index`. Written by every enrichment write.
+fn spread_end(e: &db::TxnEnrichment) -> Option<String> {
+    crate::household::spread::bounds(e).map(|(_, to)| to)
+}
+
+/// The `SET … REMOVE …` of an enrichment write, and the values it names
+/// beside `:next`: the JSON and `spread_end` when present, removed when
+/// not (the omit-optional-attributes house rule).
+fn enrichment_update(
+    e: &db::TxnEnrichment,
+) -> db::Result<(String, Vec<(&'static str, AttributeValue)>)> {
+    let mut sets = vec!["enrichment_version = :next"];
+    let mut removes = Vec::new();
+    let mut values = Vec::new();
+    if e.is_empty() {
+        removes.push("enrichment");
+    } else {
+        let json =
+            serde_json::to_string(e).map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        sets.push("enrichment = :e");
+        values.push((":e", AttributeValue::S(json)));
+    }
+    match spread_end(e) {
+        Some(end) => {
+            sets.push("spread_end = :se");
+            values.push((":se", AttributeValue::S(end)));
+        }
+        None => removes.push("spread_end"),
+    }
+    let mut expression = format!("SET {}", sets.join(", "));
+    if !removes.is_empty() {
+        expression.push_str(&format!(" REMOVE {}", removes.join(", ")));
+    }
+    Ok((expression, values))
 }
 
 /// The attribute name an `(alias, placeholder, value)` entry stands for —
@@ -4716,6 +4757,23 @@ impl db::Handler for Handler {
         .await
     }
 
+    async fn list_household_txns_spread_until(
+        &self,
+        instance_id: &str,
+        from: &str,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        query_all("list_household_txns_spread_until", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_txn"))
+                .index_name("instance_id-spread_end-index")
+                .key_condition_expression("instance_id = :i AND spread_end >= :from")
+                .expression_attribute_values(":i", AttributeValue::S(instance_id.to_string()))
+                .expression_attribute_values(":from", AttributeValue::S(from.to_string()))
+        })
+        .await
+    }
+
     async fn put_household_conflicts(&self, conflicts: &[db::HouseholdConflict]) -> db::Result<()> {
         self.ensure_writable()?;
         for c in conflicts {
@@ -4922,15 +4980,11 @@ impl db::Handler for Handler {
                 ":next",
                 AttributeValue::N((expected_version + 1).to_string()),
             );
-        // Omit-optional-attributes house rule: an empty enrichment is absent.
-        req = if enrichment.is_empty() {
-            req.update_expression("SET enrichment_version = :next REMOVE enrichment")
-        } else {
-            let json = serde_json::to_string(enrichment)
-                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
-            req.update_expression("SET enrichment = :e, enrichment_version = :next")
-                .expression_attribute_values(":e", AttributeValue::S(json))
-        };
+        let (expression, values) = enrichment_update(enrichment)?;
+        req = req.update_expression(expression);
+        for (name, value) in values {
+            req = req.expression_attribute_values(name, value);
+        }
         req = if expected_version == 0 {
             req.condition_expression(
                 "attribute_exists(id) AND attribute_not_exists(enrichment_version)",
@@ -4966,14 +5020,11 @@ impl db::Handler for Handler {
                     ":next",
                     AttributeValue::N((w.expected_version + 1).to_string()),
                 );
-            // Omit-optional-attributes house rule: an empty enrichment is absent.
-            update = if w.enrichment.is_empty() {
-                update.update_expression("SET enrichment_version = :next REMOVE enrichment")
-            } else {
-                update
-                    .update_expression("SET enrichment = :e, enrichment_version = :next")
-                    .expression_attribute_values(":e", str_(&json(&w.enrichment)?))
-            };
+            let (expression, values) = enrichment_update(&w.enrichment)?;
+            update = update.update_expression(expression);
+            for (name, value) in values {
+                update = update.expression_attribute_values(name, value);
+            }
             update = if w.expected_version == 0 {
                 update.condition_expression(
                     "attribute_exists(id) AND attribute_not_exists(enrichment_version)",

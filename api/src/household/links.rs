@@ -147,6 +147,12 @@ pub fn link_transfer(
                 t.id
             ));
         }
+        if e.spread.is_some() {
+            return Err(format!(
+                "transaction {} is spread over a period; a transfer can't be",
+                t.id
+            ));
+        }
     }
     let side = |t: &HouseholdTxn, other: &HouseholdTxn| -> Result<Change, String> {
         let mut linked = t.enrichment.clone();
@@ -343,7 +349,10 @@ pub fn validate_splits(txn: &HouseholdTxn, raw: &[RawSplit<'_>]) -> Result<Vec<T
             }
             other => other.map(str::to_string),
         };
-        let values = enrich::validate_patch(&r.values).map_err(|e| format!("part {n}: {e}"))?;
+        let mut values = enrich::validate_patch(&r.values).map_err(|e| format!("part {n}: {e}"))?;
+        values
+            .resolve_spread(&txn.posted_date)
+            .map_err(|e| format!("part {n}: {e}"))?;
         parts.push(TxnSplit {
             amount_cents: r.amount_cents,
             note,

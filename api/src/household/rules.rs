@@ -118,6 +118,14 @@ pub fn validate_rule(
     if set.fields().is_empty() {
         return Err("A rule must set at least one field".into());
     }
+    // A rule applies to transactions on many dates, so fixed days can't be
+    // right for all of them.
+    if set.spread.as_ref().is_some_and(|s| s.dates().is_some()) {
+        return Err(
+            "A rule's spread is a number of months from each transaction's date, not fixed dates"
+                .into(),
+        );
+    }
     Ok(HouseholdRuleFields {
         name,
         priority,
@@ -177,7 +185,10 @@ pub fn evaluate(
 
 /// Apply the rules to one transaction's current enrichment.
 pub fn apply(rules: &[HouseholdRule], txn: &HouseholdTxn, current: &TxnEnrichment) -> Proposed {
-    let (patch, from) = evaluate(rules, txn);
+    let (mut patch, from) = evaluate(rules, txn);
+    // A rule's spread is months from each transaction's own date. One that
+    // can't be resolved is left as it is, and `apply_sourced` skips it.
+    let _ = patch.resolve_spread(&txn.posted_date);
     enrich::apply_sourced(current, &patch, |field| FieldProvenance {
         source: EnrichmentSource::Rule,
         confidence: RULE_CONFIDENCE,
@@ -426,5 +437,52 @@ mod tests {
         enrich_new(&rules, &mut fresh);
         assert_eq!(fresh[0].enrichment, out.enrichment);
         assert!(fresh[1].enrichment.is_empty());
+    }
+
+    #[test]
+    fn a_rules_spread_is_months_from_each_transactions_date() {
+        use crate::db::{SpreadSpec, TxnSpread};
+        let set = |spread: SpreadSpec| EnrichmentPatch {
+            spread: Some(spread),
+            ..Default::default()
+        };
+        let matcher = || RawMatch {
+            description_contains: Some("NRMA"),
+            ..Default::default()
+        };
+        let months = |months, backward| SpreadSpec::Months { months, backward };
+        let rules = [rule("r1", 100, matcher(), set(months(12, false)))];
+        let t = txn("NRMA INSURANCE", -180_000);
+        let p = apply(&rules, &t, &t.enrichment);
+        assert_eq!(p.applied, [Field::Spread]);
+        assert_eq!(
+            p.enrichment.spread,
+            Some(TxnSpread {
+                from: "2026-01-09".into(),
+                to: "2027-01-08".into(),
+            })
+        );
+        assert_eq!(p.enrichment.prov["spread"].rule_id.as_deref(), Some("r1"));
+        // Applying it again changes nothing.
+        assert!(apply(&rules, &t, &p.enrichment).applied.is_empty());
+
+        // In arrears: the three months up to the payment.
+        let rules = [rule("r2", 100, matcher(), set(months(3, true)))];
+        assert_eq!(
+            apply(&rules, &t, &t.enrichment).enrichment.spread,
+            Some(TxnSpread {
+                from: "2025-10-10".into(),
+                to: "2026-01-09".into(),
+            })
+        );
+
+        // Fixed dates can't be right for every transaction a rule matches.
+        let fixed = set(SpreadSpec::Dates(TxnSpread {
+            from: "2026-01-01".into(),
+            to: "2026-12-31".into(),
+        }));
+        assert!(
+            validate_rule("r", None, false, validate_match(&matcher()).unwrap(), fixed).is_err()
+        );
     }
 }

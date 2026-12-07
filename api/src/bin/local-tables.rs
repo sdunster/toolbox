@@ -330,6 +330,7 @@ const TABLES: &[Table] = &[
             Attr("account_id", S),
             Attr("instance_id", S),
             Attr("posted_key", S),
+            Attr("spread_end", S),
         ],
         gsis: &[
             all(
@@ -341,6 +342,11 @@ const TABLES: &[Table] = &[
                 "instance_id-posted_key-index",
                 "instance_id",
                 Some("posted_key"),
+            ),
+            all(
+                "instance_id-spread_end-index",
+                "instance_id",
+                Some("spread_end"),
             ),
         ],
         ttl: None,

@@ -1278,6 +1278,10 @@ resource "aws_dynamodb_table" "household_txn" {
     name = "posted_key"
     type = "S"
   }
+  attribute {
+    name = "spread_end"
+    type = "S"
+  }
 
   # One account's transactions by date (listings, reconciliation neighbours).
   global_secondary_index {
@@ -1302,6 +1306,22 @@ resource "aws_dynamodb_table" "household_txn" {
     }
     key_schema {
       attribute_name = "posted_key"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+
+  # Sparse: only transactions with a spread (a payment counted over the days
+  # it covers) carry `spread_end`, the last of those days. A report reads the
+  # ones reaching into its period, wherever they were posted.
+  global_secondary_index {
+    name = "instance_id-spread_end-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "spread_end"
       key_type       = "RANGE"
     }
     projection_type = "ALL"

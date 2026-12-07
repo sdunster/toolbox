@@ -192,9 +192,10 @@ fn balance_check_schema() -> Value {
 const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
     balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo \
     kind category merchantId tags beneficiaryPersonId essential business eventId \
+    spread { from to } \
     transferTxnId refundOfTxnId refundedByTxnIds \
     splits { amountCents note kind category merchantId tags beneficiaryPersonId essential \
-    business eventId } \
+    business eventId spread { from to } } \
     financeLink { instanceId kind recordId } \
     provenance { field source confidence confirmed ruleId } \
     followUp { note flaggedAt }";
@@ -236,7 +237,8 @@ const EVENT_FIELDS: &str = "id name description archived createdAt updatedAt";
 const RULE_FIELDS: &str = "id name priority disabled createdAt updatedAt \
     match { descriptionContains bankTxnType bankCategory accountId amountMinCents \
     amountMaxCents } \
-    set { kind category merchantId tags beneficiaryPersonId essential business eventId }";
+    set { kind category merchantId tags beneficiaryPersonId essential business eventId \
+    spreadMonths { months backward } }";
 
 /// A rule's `match`, as input and (with nulls) as output.
 fn rule_match_schema() -> Value {
@@ -260,6 +262,17 @@ fn rule_match_schema() -> Value {
 fn rule_schema() -> Value {
     let mut set = enrichment_props();
     set.remove("txnId");
+    // A rule's spread comes back under its own name: months, never dates.
+    set.remove("spread");
+    set.insert(
+        "spreadMonths".into(),
+        json!({ "type": ["object", "null"], "description": "The spread the rule gives each \
+            matching transaction, in months from that transaction's date. To keep it when \
+            replacing the rule, send it back as `set.spread`.", "properties": {
+                "months": { "type": "integer" },
+                "backward": { "type": "boolean" },
+            } }),
+    );
     json!({ "type": "object", "properties": {
         "id": { "type": "string" },
         "name": { "type": "string" },
@@ -322,7 +335,7 @@ const TXN_KINDS: [&str; 9] = [
     "NOTICE",
 ];
 
-const ENRICHMENT_FIELDS: [&str; 12] = [
+const ENRICHMENT_FIELDS: [&str; 13] = [
     "KIND",
     "CATEGORY",
     "MERCHANT",
@@ -335,6 +348,7 @@ const ENRICHMENT_FIELDS: [&str; 12] = [
     "REFUND",
     "SPLITS",
     "FINANCE",
+    "SPREAD",
 ];
 
 /// How get_household_spending_summary can group.
@@ -347,6 +361,9 @@ const SPENDING_GROUPS: [&str; 7] = [
     "MONTH",
     "EVENT",
 ];
+
+/// When it counts a payment that has a spread.
+const SPENDING_BASES: [&str; 2] = ["SPREAD", "PAID"];
 
 /// Its filters, named as `HouseholdSpendingFilter` names them.
 const SPENDING_FILTERS: [&str; 5] = [
@@ -393,11 +410,33 @@ fn enrichment_props() -> serde_json::Map<String, Value> {
         "eventId": { "type": "string", "description": "The one-off it belongs to (a trip, \
             a build), so it can be left out of baseline spending: an id from \
             list_household_events (create_household_event adds one)." },
+        "spread": spread_prop(),
     });
     match props {
         Value::Object(m) => m,
         _ => unreachable!(),
     }
+}
+
+/// The `spread` an enrichment may set.
+fn spread_prop() -> Value {
+    json!({ "type": "object", "description": "The days one payment covers, when that is more \
+        than the day it was paid: a year's insurance or registration, a two-year licence, a \
+        yearly subscription, a quarterly bill. Spending reports then count it over those \
+        days, pro rata by day, instead of as one spike. Give EITHER `months` - counted from \
+        the transaction's posted date, forward by default (12 months paid on 14 March cover \
+        14 March to 13 March), or back to it with `backward: true` for a bill paid in \
+        arrears (a quarter's electricity) - OR `from` and `to` (both inclusive) when you \
+        know the actual period, e.g. from the policy or the invoice. Stored as dates. At \
+        most three years. Only SPEND and REFUND are spread; not allowed on a linked \
+        transfer. On a rule, `months` only. Don't spread an ordinary monthly bill.",
+        "properties": {
+            "months": { "type": "integer", "minimum": 1, "maximum": 36 },
+            "backward": { "type": "boolean", "default": false,
+                "description": "With `months`: they end on the posted date." },
+            "from": { "type": "string", "description": "YYYY-MM-DD." },
+            "to": { "type": "string", "description": "YYYY-MM-DD." },
+        } })
 }
 
 fn enrichment_result_schema() -> Value {
@@ -525,6 +564,12 @@ fn txn_schema() -> Value {
             "instanceId": { "type": "string" },
             "kind": { "type": "string", "enum": ["INVOICE_PAYMENT", "EXPENSE"] },
             "recordId": { "type": "string" },
+        } });
+    schema["properties"]["spread"] = json!({ "type": ["object", "null"], "description":
+        "The days it covers, both inclusive, when it has a spread: its spending is counted \
+        over them.", "properties": {
+            "from": { "type": "string" },
+            "to": { "type": "string" },
         } });
     schema
 }
@@ -1097,8 +1142,9 @@ pub fn catalogue() -> Vec<Value> {
             "name": "propose_household_enrichment",
             "title": "Propose enrichment",
             "description": "Propose what up to 50 transactions of a HOUSEHOLD instance mean: \
-                kind, category, merchant, tags, who it was for, essential, business, event. \
-                Give only the fields you can judge, and an honest `confidence` (0-100) per \
+                kind, category, merchant, tags, who it was for, essential, business, event, \
+                and a `spread` for a payment that covers a long period (annual insurance, a \
+                multi-year licence). Give only the fields you can judge, and an honest `confidence` (0-100) per \
                 transaction: below 80 it stays in the review queue for the user. Proposals are \
                 recorded as coming from an AI and are unconfirmed. A field the user set or \
                 confirmed, or that a rule set, is NEVER overwritten - it comes back in \
@@ -1130,7 +1176,8 @@ pub fn catalogue() -> Vec<Value> {
                 are set as the user's own; `clear` removes fields; and every other field \
                 already set is marked confirmed - so an entry with only `txnId` means \"what is \
                 there is right\", links and a split included. Confirmed fields are locked \
-                against later proposals. `clear: [\"SPLITS\"]` removes a split; a TRANSFER or \
+                against later proposals. `clear: [\"SPLITS\"]` removes a split and \
+                `clear: [\"SPREAD\"]` a spread; a TRANSFER or \
                 REFUND link is removed with unlink_household_transaction, not cleared here, \
                 and while linked a transaction's kind can't be changed. Any member. Sends no \
                 email.",
@@ -1342,7 +1389,9 @@ pub fn catalogue() -> Vec<Value> {
                 that add up to its amount exactly, each signed like it (a purchase's parts are \
                 negative) and carrying only the enrichment values that differ from the \
                 transaction's own - e.g. a supermarket shop that was part groceries, part a \
-                gift. Replaces an unconfirmed split; a split the user confirmed is left alone \
+                gift. A part may have its own `spread`, so one payment can cover two periods \
+                (or be part spread, part not); a part without one takes the transaction's. \
+                Replaces an unconfirmed split; a split the user confirmed is left alone \
                 and comes back in `skipped`. A proposal: give an honest `confidence` (0-100). \
                 To remove a split, confirm_household_enrichment with clear [\"SPLITS\"]. A \
                 linked transfer can't be split. Any member. Sends no email.",
@@ -1562,11 +1611,18 @@ pub fn catalogue() -> Vec<Value> {
                 spending: transfers never count, and income, fees, interest, tax and \
                 investments are totalled in `kinds`, beside the spending. A split counts as its \
                 parts; a linked refund takes its purchase's category; other currencies convert \
-                at the posted date's rate. `baselineSpendCents` leaves out spending that \
+                at the posted date's rate. A payment with a `spread` is counted over the days \
+                it covers, pro rata by day - only the days inside the period, even when it was \
+                paid before or after it - so a year's insurance is a twelfth a month, not a \
+                spike; `basis: \"PAID\"` counts every payment on the day it was made instead. \
+                `baselineSpendCents` leaves out spending that \
                 belongs to an event (a trip, a build); `businessSpendCents` is the sole \
                 trader's and is in no group. ALWAYS tell the user what the totals do not yet \
                 rest on: `unclassified` (transactions with no kind, counted nowhere), \
-                `uncategorisedSpendCents`, `unconverted` and `needsReviewCount`. Filters narrow \
+                `uncategorisedSpendCents`, `unconverted` and `needsReviewCount` - and, when \
+                they are not zero, what spreading moved across the period's edges: \
+                `spreadFromEarlierCents`, `spreadFromLaterCents` and `spreadOutCents`. Filters \
+                narrow \
                 the spending; `accountId` narrows everything. Any member can read.",
             "inputSchema": {
                 "type": "object",
@@ -1585,6 +1641,11 @@ pub fn catalogue() -> Vec<Value> {
                     "beneficiaryPersonId": { "type": "string" },
                     "eventId": { "type": "string", "description": "An id from \
                         list_household_events." },
+                    "basis": { "type": "string", "default": "SPREAD", "enum": SPENDING_BASES,
+                        "description": "SPREAD counts a payment that has a spread over the \
+                            days it covers. PAID counts every payment on the day it was made, \
+                            as the bank shows it - use it when the user asks what actually \
+                            went out." },
                 },
                 "required": ["instanceId", "from", "to"],
             },
@@ -1621,6 +1682,14 @@ pub fn catalogue() -> Vec<Value> {
                     "amountCents": { "type": "integer" },
                 } } },
                 "needsReviewCount": { "type": "integer" },
+                "basis": { "type": "string", "enum": SPENDING_BASES },
+                "spreadFromEarlierCents": { "type": "integer", "description": "The part of \
+                    spendCents from payments made before the period, spread into it." },
+                "spreadFromLaterCents": { "type": "integer", "description": "The part of \
+                    spendCents from payments made after the period, spread back into it \
+                    (bills in arrears): a recent month is short until its bill is paid." },
+                "spreadOutCents": { "type": "integer", "description": "Spending paid in the \
+                    period that its spread counts outside it, so is not in spendCents." },
             } })),
             "annotations": { "title": "Get a spending summary", "readOnlyHint": true, "idempotentHint": true },
         }),
@@ -2185,7 +2254,8 @@ where
             let doc = "query McpEnrichmentHistory($txnId: ID!) { \
                 householdEnrichmentHistory(txnId: $txnId) { id createdAt action source \
                 confidence fields after { kind category merchantId tags beneficiaryPersonId \
-                essential business eventId } linksAfter { transferTxnId refundOfTxnId \
+                essential business eventId spread { from to } } linksAfter { transferTxnId \
+                refundOfTxnId \
                 refundedByTxnIds splits { amountCents note category } } } }";
             rename(
                 ctx.run(doc, json!({ "txnId": txn_id })).await,
@@ -2494,14 +2564,17 @@ where
                 return Some(missing_argument("to"));
             };
             let doc = "query McpSpendingSummary($instanceId: ID!, $from: String!, $to: String!, \
-                $groupBy: HouseholdSpendingGroupBy!, $filter: HouseholdSpendingFilter!) { \
+                $groupBy: HouseholdSpendingGroupBy!, $filter: HouseholdSpendingFilter!, \
+                $basis: HouseholdSpendingBasis!) { \
                 householdSpendingSummary(instanceId: $instanceId, from: $from, to: $to, \
-                groupBy: $groupBy, filter: $filter) { from to currency spendCents \
+                groupBy: $groupBy, filter: $filter, basis: $basis) { from to currency \
+                spendCents \
                 baselineSpendCents businessSpendCents uncategorisedSpendCents \
                 groups { key label spendCents baselineSpendCents count } \
                 kinds { kind moneyInCents moneyOutCents count } \
                 unclassified { count moneyInCents moneyOutCents } \
-                unconverted { currency count amountCents } needsReviewCount } }";
+                unconverted { currency count amountCents } needsReviewCount basis \
+                spreadFromEarlierCents spreadFromLaterCents spreadOutCents } }";
             let mut filter = json!({});
             for key in SPENDING_FILTERS {
                 if let Some(v) = string_arg(arguments, key) {
@@ -2514,6 +2587,7 @@ where
                 "to": to,
                 "groupBy": string_arg(arguments, "groupBy").unwrap_or("CATEGORY"),
                 "filter": filter,
+                "basis": string_arg(arguments, "basis").unwrap_or("SPREAD"),
             });
             rename(
                 ctx.run(doc, vars).await,

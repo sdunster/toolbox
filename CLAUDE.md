@@ -688,8 +688,11 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     the summary counts — a transaction, or one part of a split one, with the values it
     ends up with, its amount in AUD and a `spending` flag — from the same pure function
     (`summary::spending_lines`, which `summarize` is built on), so the page's figures
-    can't drift from the summary's. Don't re-derive kind, refund inheritance or
-    conversion in the web. `/app/household/txn/:txnId` is one transaction — the bank's
+    can't drift from the summary's. Don't re-derive kind, refund inheritance,
+    conversion or a spread's shares in the web: a spread payment arrives as one line per
+    month it covers, and the page groups by the line's `date`, never the transaction's. Its
+    "Count" control (`?basis=paid`) asks the API for the other basis; it doesn't recompute.
+    `/app/household/txn/:txnId` is one transaction — the bank's
     facts, the meaning with who set each field, its split, links and history — and is
     where every other page points when it names a transaction (a linked transfer or
     refund is a link to that page). **A foreign amount shows a rough AUD equivalent**
@@ -834,6 +837,42 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     `rewrite_household_txn_enrichment` — a versioned write with **no history row**, for
     exactly this kind of change of representation and nothing else. Don't reuse the JSON key
     `event` for anything new.
+  - **Spreads (`household/spread.rs`): a payment counted over the days it covers.** A year's
+    insurance, a two-year licence, a quarter's power paid in arrears: `spread` in the enrichment
+    is two inclusive dates (`db::TxnSpread`), **independent of the posted date**, so it runs
+    forward from the payment, back from it, or anywhere else. It is an ordinary enrichment field
+    (`enrich::Field::Spread`: provenance, proposed, confirmed, cleared with `clear: [SPREAD]`)
+    and part of `EnrichmentPatch`, so a split part can carry its own (one payment, two periods;
+    a part without one takes the transaction's) and a rule can set one. It is **given** as
+    `from`/`to` or as `months` from the posted date — forward by default, `backward` for
+    arrears (`db::SpreadSpec`, `spread::resolve`) — and **stored on a transaction as dates,
+    always**: every path resolves the patch against the transaction first
+    (`Patch::resolve_spread`), and `apply_sourced`/`apply_confirmation` refuse months nobody
+    resolved. Only a rule keeps months (fixed dates are refused there — it matches transactions
+    on many dates), resolved per transaction in `rules::apply`. At most three years
+    (`MAX_SPREAD_DAYS`, a guard against a mistyped year). A linked transfer can't be spread, and
+    a spread transaction can't be linked as one.
+    - **Pro rata by day, in integer cents.** `spread::share` is the difference of a cumulative
+      figure (`round(total × days so far ÷ total days)`), so the shares of any way of cutting a
+      spread add up to the payment exactly. The amount converts to AUD once, at the posted
+      date's rate, and is then divided.
+    - **The summary counts it as one line per calendar month** (`summary::spending_lines`,
+      `Line.date`/`Line.spread`), clipped to the report's own dates, so a period cut mid-month
+      takes exactly its days. **Only `spend` and `refund` lines are spread**; a fee or income
+      with a spread is counted when paid. A refund doesn't take its purchase's spread. The
+      `PAID` basis (`summary::Basis`) turns it all off: every payment on the day it was made.
+    - **A payment posted outside the period can count inside it**, in either direction, so the
+      report reads more than the period's own transactions: the sparse
+      `instance_id-spread_end-index` (`spread_end`, the last day any spread of the row covers,
+      written or removed by every enrichment write — `dynamodb::enrichment_update`) gives the
+      spreads ending on or after `from`, and the resolver keeps those starting on or before
+      `to` (`graphql::household::report_txns`). A GSI is eventually consistent; for a report
+      that's fine.
+    - **What crosses the period's edges is reported**, like everything else the totals don't
+      rest on: `spreadFromEarlierCents`, `spreadFromLaterCents` (a recent month is short until
+      its bill in arrears is paid, and a past month moves when one is) and `spreadOutCents`
+      (paid in the period, counted outside it). The first year of imported history under-counts:
+      a premium paid before the earliest import is nowhere.
   - **Rules (`household/rules.rs`, `{prefix}_household_rule`): "transactions like this mean
     that", applied by code.** A rule is a matcher (`db::RuleMatch` — description contains, the
     bank's own type or category, account, amount bounds; every condition given must hold, and

@@ -1202,6 +1202,43 @@ pub struct EnrichmentPatch {
     /// See [`TxnEnrichment::legacy_event_name`].
     #[serde(rename = "event", skip_serializing_if = "Option::is_none")]
     pub legacy_event_name: Option<String>,
+    /// The days it covers (`household::spread`). Dates once it is on a
+    /// transaction or one of its parts; a rule keeps a number of months.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spread: Option<SpreadSpec>,
+}
+
+/// The days a payment covers, both inclusive (`YYYY-MM-DD`): what it cost
+/// is counted over them, pro rata by day, instead of on the day it was
+/// paid. Independent of the posted date — see `household::spread`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TxnSpread {
+    pub from: String,
+    pub to: String,
+}
+
+/// A spread as it is given: the days themselves, or a number of months
+/// from the transaction's posted date — forward from it, or back to it
+/// when `backward`. `household::spread::resolve` turns either into dates.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SpreadSpec {
+    Dates(TxnSpread),
+    Months {
+        months: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backward: bool,
+    },
+}
+
+impl SpreadSpec {
+    /// The dates, when it is given as dates.
+    pub fn dates(&self) -> Option<&TxnSpread> {
+        match self {
+            SpreadSpec::Dates(d) => Some(d),
+            SpreadSpec::Months { .. } => None,
+        }
+    }
 }
 
 /// Which transactions a [`HouseholdRule`] applies to: every condition
@@ -1288,6 +1325,10 @@ pub struct TxnEnrichment {
     /// `cli household migrate-events` — looks at it, and no write sets it.
     #[serde(rename = "event", skip_serializing_if = "Option::is_none")]
     pub legacy_event_name: Option<String>,
+    /// The days it covers, when that isn't just the day it was paid
+    /// (`household::spread`): spending is counted over them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spread: Option<TxnSpread>,
     /// The other side of a transfer between two of the household's accounts
     /// (`household::links`): each side names the other.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3914,6 +3955,15 @@ pub trait Handler: Sync {
         instance_id: &str,
         from: Option<&str>,
         to: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<HouseholdTxn>>> + Send;
+    /// An instance's transactions with a spread (their own or a split
+    /// part's) whose last day is on or after `from` — the sparse
+    /// `instance_id-spread_end-index`, eventually consistent. Superseded
+    /// rows included; the caller filters, and checks where each starts.
+    fn list_household_txns_spread_until(
+        &self,
+        instance_id: &str,
+        from: &str,
     ) -> impl Future<Output = Result<Vec<HouseholdTxn>>> + Send;
     /// The account's nearest non-superseded transaction strictly before or
     /// after `date`.

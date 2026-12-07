@@ -906,6 +906,58 @@ async fn live_txns_in_range<A: App + HasDb>(
         .collect())
 }
 
+/// When `householdSpendingSummary` and `householdSpendingLines` count a
+/// payment that has a spread.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum HouseholdSpendingBasis {
+    /// Over the days it covers, pro rata by day.
+    #[default]
+    Spread,
+    /// On the day it was paid, as the bank shows it.
+    Paid,
+}
+
+impl From<HouseholdSpendingBasis> for household::summary::Basis {
+    fn from(b: HouseholdSpendingBasis) -> Self {
+        match b {
+            HouseholdSpendingBasis::Spread => Self::Spread,
+            HouseholdSpendingBasis::Paid => Self::Paid,
+        }
+    }
+}
+
+/// What a spending report reads: the transactions dated `from..=to` and,
+/// on the spread basis, those dated outside it whose spread reaches into
+/// it (`instance_id-spread_end-index`) — oldest first, none superseded.
+async fn report_txns<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    account_id: Option<&str>,
+    from: &str,
+    to: &str,
+    basis: HouseholdSpendingBasis,
+) -> Result<Vec<db::HouseholdTxn>> {
+    let mut txns = live_txns_in_range(app, instance, account_id, from, to).await?;
+    if basis == HouseholdSpendingBasis::Paid {
+        return Ok(txns);
+    }
+    let have: std::collections::HashSet<String> = txns.iter().map(|t| t.id.clone()).collect();
+    let reaching_in = app
+        .db()
+        .list_household_txns_spread_until(&instance.id, from)
+        .await?
+        .into_iter()
+        .filter(|t| t.superseded_at.is_none() && !have.contains(&t.id))
+        .filter(|t| account_id.is_none_or(|a| t.account_id == a))
+        // The index says where each ends; this is where it starts.
+        .filter(|t| {
+            household::spread::bounds(&t.enrichment).is_some_and(|(start, _)| start.as_str() <= to)
+        });
+    txns.extend(reaching_in);
+    txns.sort_by(|a, b| a.posted_key.cmp(&b.posted_key));
+    Ok(txns)
+}
+
 // ── Conflicts and coverage ──────────────────────────────────────────────────
 
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
@@ -1463,6 +1515,8 @@ pub enum HouseholdEnrichmentField {
     Splits,
     /// The link to a finance instance's record (`financeLink`).
     Finance,
+    /// The days it covers (`spread`).
+    Spread,
 }
 
 impl From<household::enrich::Field> for HouseholdEnrichmentField {
@@ -1481,6 +1535,7 @@ impl From<household::enrich::Field> for HouseholdEnrichmentField {
             F::Refund => Self::Refund,
             F::Splits => Self::Splits,
             F::Finance => Self::Finance,
+            F::Spread => Self::Spread,
         }
     }
 }
@@ -1501,6 +1556,7 @@ impl From<HouseholdEnrichmentField> for household::enrich::Field {
             F::Refund => Self::Refund,
             F::Splits => Self::Splits,
             F::Finance => Self::Finance,
+            F::Spread => Self::Spread,
         }
     }
 }
@@ -1570,6 +1626,73 @@ pub struct HouseholdEnrichmentValues {
     /// The event it belongs to — a one-off such as a trip or a build
     /// (`householdEvents`).
     pub event_id: Option<ID>,
+    /// The days it covers, when that isn't just the day it was paid: its
+    /// spending is counted over them, pro rata by day.
+    pub spread: Option<HouseholdSpread>,
+    /// Only on a rule's `set`: the spread it gives each transaction, in
+    /// months from that transaction's date.
+    pub spread_months: Option<HouseholdSpreadMonths>,
+}
+
+/// The days a payment covers, both inclusive.
+#[derive(SimpleObject, Clone, Debug, PartialEq, Eq)]
+pub struct HouseholdSpread {
+    pub from: String,
+    pub to: String,
+}
+
+/// A rule's spread: a number of months from each transaction's posted
+/// date — forward from it, or back to it when `backward`.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdSpreadMonths {
+    pub months: i32,
+    pub backward: bool,
+}
+
+impl From<&db::TxnSpread> for HouseholdSpread {
+    fn from(s: &db::TxnSpread) -> Self {
+        Self {
+            from: s.from.clone(),
+            to: s.to.clone(),
+        }
+    }
+}
+
+/// The days a payment covers, given one of two ways: `from` and `to`
+/// (both inclusive, anywhere relative to the payment), or `months` from
+/// the transaction's posted date — forward from it (12 months paid on 14
+/// March cover to 13 March), or back to it with `backward` (a bill paid in
+/// arrears). Stored as dates. At most three years.
+#[derive(InputObject, Clone, Debug, Default)]
+pub struct HouseholdSpreadInput {
+    /// `YYYY-MM-DD`; with `to`, instead of `months`.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// 1–36; instead of `from` and `to`.
+    pub months: Option<i32>,
+    /// With `months`: the months end on the posted date instead of
+    /// starting on it. Default false.
+    pub backward: Option<bool>,
+}
+
+fn spread_spec(v: &HouseholdSpreadInput) -> std::result::Result<db::SpreadSpec, String> {
+    match (&v.from, &v.to, v.months) {
+        (Some(from), Some(to), None) if v.backward.is_none() => {
+            Ok(db::SpreadSpec::Dates(db::TxnSpread {
+                from: from.clone(),
+                to: to.clone(),
+            }))
+        }
+        (None, None, Some(months)) => Ok(db::SpreadSpec::Months {
+            months: u32::try_from(months)
+                .map_err(|_| "a spread's months can't be negative".to_string())?,
+            backward: v.backward.unwrap_or(false),
+        }),
+        _ => Err(
+            "a spread is either from and to, or months (with backward if it runs back from              the payment)"
+                .into(),
+        ),
+    }
 }
 
 /// What ties a transaction to others, and how it is divided up.
@@ -1627,6 +1750,9 @@ pub struct HouseholdTxnSplit {
     pub essential: Option<bool>,
     pub business: Option<bool>,
     pub event_id: Option<ID>,
+    /// The days this part covers; `null` is the transaction's own spread,
+    /// if it has one.
+    pub spread: Option<HouseholdSpread>,
 }
 
 impl From<&db::TxnSplit> for HouseholdTxnSplit {
@@ -1643,6 +1769,11 @@ impl From<&db::TxnSplit> for HouseholdTxnSplit {
             essential: v.essential,
             business: v.business,
             event_id: v.event_id.clone().map(ID),
+            spread: v
+                .spread
+                .as_ref()
+                .and_then(db::SpreadSpec::dates)
+                .map(Into::into),
         }
     }
 }
@@ -1658,6 +1789,8 @@ impl From<&db::TxnEnrichment> for HouseholdEnrichmentValues {
             essential: e.essential,
             business: e.business,
             event_id: e.event_id.clone().map(ID),
+            spread: e.spread.as_ref().map(Into::into),
+            spread_months: None,
         }
     }
 }
@@ -1698,6 +1831,10 @@ pub struct HouseholdEnrichmentInput {
     pub business: Option<bool>,
     /// An event of this household (`householdEvents`), not archived.
     pub event_id: Option<ID>,
+    /// The days it covers, so its spending is counted over them instead
+    /// of on the day it was paid. Not on a linked transfer; on a rule,
+    /// `months` only.
+    pub spread: Option<HouseholdSpreadInput>,
 }
 
 /// One transaction's proposed enrichment.
@@ -1973,8 +2110,11 @@ pub async fn update_event<A: App + HasDb>(
     Ok(updated.into())
 }
 
-fn raw_patch(v: &HouseholdEnrichmentInput) -> household::enrich::RawPatch<'_> {
-    household::enrich::RawPatch {
+fn raw_patch(
+    v: &HouseholdEnrichmentInput,
+) -> std::result::Result<household::enrich::RawPatch<'_>, String> {
+    Ok(household::enrich::RawPatch {
+        spread: v.spread.as_ref().map(spread_spec).transpose()?,
         kind: v.kind.map(Into::into),
         category: v.category.as_deref(),
         merchant_id: v.merchant_id.as_ref().map(|i| i.as_str()),
@@ -1983,7 +2123,7 @@ fn raw_patch(v: &HouseholdEnrichmentInput) -> household::enrich::RawPatch<'_> {
         essential: v.essential,
         business: v.business,
         event_id: v.event_id.as_ref().map(|i| i.as_str()),
-    }
+    })
 }
 
 /// Every merchant, person and event the patches refer to must be this
@@ -2054,14 +2194,22 @@ async fn check_enrichment_batch<A: App + HasDb>(
     }
     let patches = items
         .iter()
-        .map(|(id, v)| enrich::validate_patch(&raw_patch(v)).map_err(|e| anyhow!("{id}: {e}")))
+        .map(|(id, v)| {
+            raw_patch(v)
+                .and_then(|raw| enrich::validate_patch(&raw))
+                .map_err(|e| anyhow!("{id}: {e}"))
+        })
         .collect::<Result<Vec<_>>>()?;
     let txns = app.db().get_household_txns(&ids).await?;
     let mut out = Vec::with_capacity(items.len());
-    for ((id, patch), txn) in ids.iter().zip(patches).zip(txns) {
+    for ((id, mut patch), txn) in ids.iter().zip(patches).zip(txns) {
         let txn = txn
             .filter(|t| t.instance_id == instance.id)
             .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id))?;
+        // Months become the days they cover from this transaction's date.
+        patch
+            .resolve_spread(&txn.posted_date)
+            .map_err(|e| anyhow!("{id}: {e}"))?;
         if txn.superseded_at.is_some() {
             return Err(anyhow!(
                 "transaction {id} was superseded and can't be enriched"
@@ -2889,12 +3037,15 @@ pub async fn split_transaction<A: App + HasDb>(
     }
     let raw: Vec<links::RawSplit<'_>> = parts
         .iter()
-        .map(|p| links::RawSplit {
-            amount_cents: p.amount_cents,
-            note: p.note.as_deref(),
-            values: raw_patch(&p.values),
+        .enumerate()
+        .map(|(i, p)| {
+            Ok(links::RawSplit {
+                amount_cents: p.amount_cents,
+                note: p.note.as_deref(),
+                values: raw_patch(&p.values).map_err(|e| anyhow!("part {}: {e}", i + 1))?,
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let parts = links::validate_splits(&txn, &raw).map_err(|e| anyhow!(e))?;
     let patches: Vec<&enrich::Patch> = parts.iter().map(|p| &p.values).collect();
     check_patch_refs(app, &instance, &patches).await?;
@@ -3162,6 +3313,18 @@ pub struct HouseholdSpendingSummary {
     /// Transactions in the period still in the review queue: the figures
     /// may move once they are settled.
     pub needs_review_count: i32,
+    /// How payments with a spread were counted.
+    pub basis: HouseholdSpendingBasis,
+    /// The part of `spendCents` from payments made before the period,
+    /// spread into it. Zero on the `PAID` basis, like the next two.
+    pub spread_from_earlier_cents: i64,
+    /// The part of `spendCents` from payments made after the period,
+    /// spread back into it (bills in arrears) — so a recent month is short
+    /// until its bill is paid.
+    pub spread_from_later_cents: i64,
+    /// Spending paid in the period that its spread counts outside it, so
+    /// is not in `spendCents`. After the filters, like it.
+    pub spread_out_cents: i64,
 }
 
 /// Filters for `householdSpendingSummary`. Each narrows the spending
@@ -3185,6 +3348,7 @@ pub async fn spending_summary<A: App + HasDb>(
     to: &str,
     group_by: HouseholdSpendingGroupBy,
     filter: &HouseholdSpendingFilter,
+    basis: HouseholdSpendingBasis,
 ) -> Result<HouseholdSpendingSummary> {
     use household::{category, summary};
     let instance = household_instance(app, instance_id).await?;
@@ -3216,18 +3380,31 @@ pub async fn spending_summary<A: App + HasDb>(
     {
         return Err(anyhow!("eventId {id:?} is not an event of this household"));
     }
-    let txns = live_txns_in_range(
+    let txns = report_txns(
         app,
         &instance,
         filter.account_id.as_ref().map(|a| a.as_str()),
         from,
         to,
+        basis,
     )
     .await?;
 
     let (purchases, rates) = summary_inputs(app, &instance, &txns, from, to).await?;
 
-    let result = summary::summarize(&txns, &purchases, &rates, group_by.into(), &pure_filter);
+    let period = summary::Period {
+        from,
+        to,
+        basis: basis.into(),
+    };
+    let result = summary::summarize(
+        &txns,
+        &purchases,
+        &rates,
+        group_by.into(),
+        &pure_filter,
+        &period,
+    );
 
     // Names for the keys.
     let names: std::collections::HashMap<String, String> = match group_by {
@@ -3332,6 +3509,10 @@ pub async fn spending_summary<A: App + HasDb>(
             })
             .collect(),
         needs_review_count: result.needs_review_count as i32,
+        basis,
+        spread_from_earlier_cents: result.spread_from_earlier_cents,
+        spread_from_later_cents: result.spread_from_later_cents,
+        spread_out_cents: result.spread_out_cents,
     })
 }
 
@@ -3377,6 +3558,8 @@ async fn summary_inputs<A: App + HasDb>(
 
     // Rates only when something needs converting, from a little before the
     // period so its first days have a rate on or before them.
+    // A spread payment posted outside the period converts at its own date.
+    let last = txns.last().map_or(to, |t| t.posted_date.as_str()).max(to);
     let rates: Vec<(String, u64)> = if txns.iter().any(|t| t.currency != summary::REPORT_CURRENCY) {
         let first = txns.first().map_or(from, |t| t.posted_date.as_str());
         let start = chrono::NaiveDate::parse_from_str(first, "%Y-%m-%d")
@@ -3387,7 +3570,7 @@ async fn summary_inputs<A: App + HasDb>(
             })
             .unwrap_or_else(|_| first.to_string());
         app.db()
-            .list_household_fx_rates(&instance.id, fx::PAIR_AUDUSD, &start, to)
+            .list_household_fx_rates(&instance.id, fx::PAIR_AUDUSD, &start, last)
             .await?
             .into_iter()
             .map(|r| (r.date, r.rate_micros))
@@ -3404,6 +3587,13 @@ async fn summary_inputs<A: App + HasDb>(
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdSpendingLine {
     pub transaction: HouseholdTransaction,
+    /// The day the line is counted on: the transaction's posted date, or,
+    /// for a stretch of a spread payment, the first of its days. Its month
+    /// is the month the summary groups it under.
+    pub date: String,
+    /// Set when the line is one calendar month's stretch of a payment
+    /// with a spread; `amountCents` is then that stretch's share.
+    pub spread: Option<HouseholdLineSpread>,
     /// The part's position in the transaction's split; `null` when it
     /// isn't split.
     pub part: Option<i32>,
@@ -3424,11 +3614,28 @@ pub struct HouseholdSpendingLine {
     pub spending: bool,
 }
 
+/// What a spread line is a stretch of.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdLineSpread {
+    /// The whole spread, both inclusive.
+    pub from: String,
+    pub to: String,
+    /// The last of this line's days (its first is the line's `date`).
+    pub until: String,
+    /// The whole payment — or part of a split one — in AUD cents.
+    pub whole_amount_cents: i64,
+}
+
 /// `householdSpendingLines`'s result.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdSpendingLines {
-    /// Oldest first.
+    /// Oldest first, by the day each is counted on.
     pub lines: Vec<HouseholdSpendingLine>,
+    /// How payments with a spread were counted.
+    pub basis: HouseholdSpendingBasis,
+    /// Household spending paid in the period that its spread counts
+    /// outside it, so is in no line. Zero on the `PAID` basis.
+    pub spread_out_cents: i64,
     /// Lines left out for want of an exchange rate.
     pub unconverted: Vec<HouseholdUnconverted>,
 }
@@ -3442,17 +3649,37 @@ pub async fn spending_lines<A: App + HasDb>(
     from: &str,
     to: &str,
     account_id: Option<&str>,
+    basis: HouseholdSpendingBasis,
 ) -> Result<HouseholdSpendingLines> {
     let instance = household_instance(app, instance_id).await?;
-    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
+    let txns = report_txns(app, &instance, account_id, from, to, basis).await?;
     let (purchases, rates) = summary_inputs(app, &instance, &txns, from, to).await?;
-    let result = summary::spending_lines(&txns, &purchases, &rates);
+    let period = summary::Period {
+        from,
+        to,
+        basis: basis.into(),
+    };
+    let result = summary::spending_lines(&txns, &purchases, &rates, &period);
     Ok(HouseholdSpendingLines {
+        basis,
+        spread_out_cents: result
+            .outside
+            .iter()
+            .filter(|l| l.is_household_spending())
+            .map(|l| -l.cents)
+            .sum(),
         lines: result
             .lines
             .iter()
             .map(|l| HouseholdSpendingLine {
                 transaction: l.txn.clone().into(),
+                date: l.date.clone(),
+                spread: l.spread.as_ref().map(|s| HouseholdLineSpread {
+                    from: s.from.clone(),
+                    to: s.to.clone(),
+                    until: s.until.clone(),
+                    whole_amount_cents: s.whole_cents,
+                }),
                 part: l.part.map(|p| p as i32),
                 amount_cents: l.cents,
                 kind: l.kind.map(Into::into),
@@ -3561,6 +3788,16 @@ impl From<db::HouseholdRule> for HouseholdRule {
                 essential: f.set.essential,
                 business: f.set.business,
                 event_id: f.set.event_id.map(ID),
+                spread: None,
+                spread_months: match f.set.spread {
+                    Some(db::SpreadSpec::Months { months, backward }) => {
+                        Some(HouseholdSpreadMonths {
+                            months: months as i32,
+                            backward,
+                        })
+                    }
+                    _ => None,
+                },
             },
             created_at: r.created_at as i64,
             updated_at: r.updated_at as i64,
@@ -3618,7 +3855,9 @@ async fn checked_rule<A: App + HasDb>(
     input: &HouseholdRuleInput,
 ) -> Result<db::HouseholdRuleFields> {
     let matcher = checked_match(app, instance, &input.matcher).await?;
-    let set = household::enrich::validate_patch(&raw_patch(&input.set)).map_err(|e| anyhow!(e))?;
+    let set = raw_patch(&input.set)
+        .and_then(|raw| household::enrich::validate_patch(&raw))
+        .map_err(|e| anyhow!(e))?;
     check_patch_refs(app, instance, &[&set]).await?;
     household::rules::validate_rule(&input.name, input.priority, input.disabled, matcher, set)
         .map_err(|e| anyhow!(e))

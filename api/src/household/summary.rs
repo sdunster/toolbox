@@ -18,19 +18,52 @@
 //!   totalled apart, in no group.
 //! - A line with an `event` (a trip, a build) is spending, but not
 //!   *baseline* spending.
+//! - A `spend` or `refund` with a spread (`household::spread`) is counted
+//!   over the days it covers, pro rata by day, as one line per calendar
+//!   month — only the days inside the period, wherever the payment itself
+//!   is dated. A part of a split uses its own spread, else the
+//!   transaction's. The amount is converted once, at the posted date's
+//!   rate, before it is divided. [`Basis::Paid`] turns this off: every
+//!   payment on the day it was made. Other kinds are never spread.
 //!
 //! Nothing is dropped silently: transactions with no kind, spending with no
 //! category, lines that couldn't be converted and transactions still in the
 //! review queue are each reported, so a total can be read knowing how much
-//! of the period it rests on.
+//! of the period it rests on. Spreading moves spending across the period's
+//! edges, so that is reported too: what the period counts from payments
+//! made before or after it, and what was paid in it but counted outside.
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::enrich;
-use crate::db::{HouseholdTxn, TxnEnrichment, TxnKind};
+use super::{enrich, spread};
+use crate::db::{HouseholdTxn, SpreadSpec, TxnEnrichment, TxnKind, TxnSpread};
 
 /// The currency every figure is reported in.
 pub const REPORT_CURRENCY: &str = "AUD";
+
+/// When a payment's spending is counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Basis {
+    /// Over the days it covers, when it has a spread; else when paid.
+    #[default]
+    Spread,
+    /// On the day it was paid, spreads ignored.
+    Paid,
+}
+
+/// The days a report covers, both inclusive, and how it counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Period<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub basis: Basis,
+}
+
+impl Period<'_> {
+    fn holds(&self, date: &str) -> bool {
+        self.from <= date && date <= self.to
+    }
+}
 
 /// How spending is grouped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +76,8 @@ pub enum GroupBy {
     /// Who it was for; no key means the household.
     Beneficiary,
     Account,
-    /// `YYYY-MM` of the posted date.
+    /// `YYYY-MM` of the day the line is counted on: the posted date, or
+    /// a spread's month.
     Month,
     Event,
 }
@@ -131,6 +165,15 @@ pub struct Summary {
     /// Transactions in the range still in the review queue (no kind, or a
     /// low-confidence unconfirmed field), so the figures may yet move.
     pub needs_review_count: u32,
+    /// The part of `spend_cents` that comes from payments made before the
+    /// period, spread into it.
+    pub spread_from_earlier_cents: i64,
+    /// The same from payments made after it, spread back into it — so a
+    /// recent month is short until its bill in arrears is paid.
+    pub spread_from_later_cents: i64,
+    /// Household spending paid in the period that its spread counts
+    /// outside it, so is not in `spend_cents`. After the filter, like it.
+    pub spread_out_cents: i64,
 }
 
 /// AUD/USD rates, oldest first: `(date, USD per 1 AUD in millionths)`.
@@ -159,6 +202,7 @@ struct Values {
     beneficiary_person_id: Option<String>,
     event: Option<String>,
     business: Option<bool>,
+    spread: Option<TxnSpread>,
 }
 
 impl Values {
@@ -170,6 +214,7 @@ impl Values {
             beneficiary_person_id: e.beneficiary_person_id.clone(),
             event: e.event_id.clone(),
             business: e.business,
+            spread: e.spread.clone(),
         }
     }
 
@@ -185,6 +230,7 @@ impl Values {
                 .or_else(|| base.beneficiary_person_id.clone()),
             event: self.event.or_else(|| base.event.clone()),
             business: self.business.or(base.business),
+            spread: self.spread.or_else(|| base.spread.clone()),
         }
     }
 }
@@ -213,6 +259,7 @@ fn part_values(part: &crate::db::TxnSplit) -> Values {
         beneficiary_person_id: v.beneficiary_person_id.clone(),
         event: v.event_id.clone(),
         business: v.business,
+        spread: v.spread.as_ref().and_then(SpreadSpec::dates).cloned(),
     }
 }
 
@@ -224,7 +271,11 @@ fn lines(txn: &HouseholdTxn, purchase: Option<&HouseholdTxn>) -> Vec<(i64, Value
     if own.kind == Some(TxnKind::Refund)
         && let Some(p) = purchase
     {
-        own = own.over(&purchase_values(p));
+        // Everything but the spread: a refund is counted when it was paid
+        // unless it has a spread of its own.
+        let mut inherited = purchase_values(p);
+        inherited.spread = None;
+        own = own.over(&inherited);
     }
     if e.splits.is_empty() {
         return vec![(txn.amount_cents, own)];
@@ -258,13 +309,17 @@ fn passes(filter: &Filter, line: &Line<'_>) -> bool {
         && same(&filter.event_id, &line.event_id)
 }
 
-/// One line a report counts — a transaction, or one part of a split one —
-/// with the values it ends up with and its amount in AUD.
+/// One line a report counts — a transaction, one part of a split one, or
+/// one month's stretch of a spread one — with the values it ends up with
+/// and its amount in AUD.
 #[derive(Clone, Debug)]
 pub struct Line<'a> {
     pub txn: &'a HouseholdTxn,
     /// The part's position in the transaction's split, if it is split.
     pub part: Option<usize>,
+    /// The day it is counted on (`YYYY-MM-DD`): the posted date, or the
+    /// first of the stretch's days.
+    pub date: String,
     /// AUD cents, signed like the transaction (money out is negative).
     pub cents: i64,
     /// `None`: nobody has said what it is, so it is counted nowhere.
@@ -274,6 +329,20 @@ pub struct Line<'a> {
     pub beneficiary_person_id: Option<String>,
     pub event_id: Option<String>,
     pub business: bool,
+    /// Set when the line is a stretch of a spread payment.
+    pub spread: Option<LineSpread>,
+}
+
+/// What a spread line is a stretch of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineSpread {
+    /// The whole spread.
+    pub from: String,
+    pub to: String,
+    /// The last of this stretch's days (its first is the line's `date`).
+    pub until: String,
+    /// The whole payment (or part of a split), in AUD cents.
+    pub whole_cents: i64,
 }
 
 impl Line<'_> {
@@ -289,22 +358,30 @@ impl Line<'_> {
     }
 }
 
-/// Every line of `txns` that has an amount in AUD, in the transactions'
-/// order, and what was left out for want of a rate.
+/// Every line of `txns` counted in a period, oldest first, and what was
+/// left out.
 #[derive(Clone, Debug, Default)]
 pub struct Lines<'a> {
     pub lines: Vec<Line<'a>>,
+    /// What was paid in the period but is counted outside it: one line
+    /// for each spread payment, dated when it was paid, holding the rest
+    /// of its amount. In no total.
+    pub outside: Vec<Line<'a>>,
     pub unconverted: Vec<Unconverted>,
 }
 
-/// The lines of `txns` (the period's; superseded ones are skipped).
-/// `purchases` holds the purchase of every linked refund among them, by
-/// id — those outside the period included. A zero amount with no kind is a
-/// bank notice nobody has labelled: no money to account for, so no line.
+/// The lines of `txns` that `period` counts (superseded ones are skipped).
+/// `txns` holds the transactions posted in the period and, for
+/// [`Basis::Spread`], those posted outside it whose spread reaches into it;
+/// anything else posted outside is ignored. `purchases` holds the purchase
+/// of every linked refund among them, by id — those outside the period
+/// included. A zero amount with no kind is a bank notice nobody has
+/// labelled: no money to account for, so no line.
 pub fn spending_lines<'a>(
     txns: &'a [HouseholdTxn],
     purchases: &HashMap<String, HouseholdTxn>,
     rates: &Rates,
+    period: &Period<'_>,
 ) -> Lines<'a> {
     let mut out = Lines::default();
     let mut unconverted: BTreeMap<String, Unconverted> = BTreeMap::new();
@@ -315,8 +392,21 @@ pub fn spending_lines<'a>(
             .as_ref()
             .and_then(|id| purchases.get(id));
         let split = !txn.enrichment.splits.is_empty();
+        let paid_in_period = period.holds(&txn.posted_date);
         for (i, (native, v)) in lines(txn, purchase).into_iter().enumerate() {
             if v.kind.is_none() && native == 0 {
+                continue;
+            }
+            // Only spending is spread; anything else is counted when paid.
+            let spread = v.spread.filter(|_| {
+                period.basis == Basis::Spread
+                    && matches!(v.kind, Some(TxnKind::Spend | TxnKind::Refund))
+            });
+            let stretches = match &spread {
+                Some(s) => spread::stretches(s, period.from, period.to),
+                None => Vec::new(),
+            };
+            if !paid_in_period && stretches.is_empty() {
                 continue;
             }
             let Some(cents) = to_aud_cents(&txn.currency, native, &txn.posted_date, rates) else {
@@ -331,32 +421,58 @@ pub fn spending_lines<'a>(
                 u.amount_cents += native;
                 continue;
             };
-            out.lines.push(Line {
+            let line = |date: &str, cents: i64, spread: Option<LineSpread>| Line {
                 txn,
                 part: split.then_some(i),
+                date: date.to_string(),
                 cents,
                 kind: v.kind,
-                category: v.category,
-                merchant_id: v.merchant_id,
-                beneficiary_person_id: v.beneficiary_person_id,
-                event_id: v.event,
+                category: v.category.clone(),
+                merchant_id: v.merchant_id.clone(),
+                beneficiary_person_id: v.beneficiary_person_id.clone(),
+                event_id: v.event.clone(),
                 business: v.business == Some(true),
-            });
+                spread,
+            };
+            let Some(s) = &spread else {
+                out.lines.push(line(&txn.posted_date, cents, None));
+                continue;
+            };
+            let of = |until: &str| LineSpread {
+                from: s.from.clone(),
+                to: s.to.clone(),
+                until: until.to_string(),
+                whole_cents: cents,
+            };
+            let mut inside = 0;
+            for m in &stretches {
+                let part = spread::share(cents, s, &m.from, &m.to);
+                inside += part;
+                if part != 0 {
+                    out.lines.push(line(&m.from, part, Some(of(&m.to))));
+                }
+            }
+            if paid_in_period && inside != cents {
+                out.outside
+                    .push(line(&txn.posted_date, cents - inside, Some(of(&s.to))));
+            }
         }
     }
+    // Oldest first by the day each is counted on; a day's keep their order.
+    out.lines.sort_by(|a, b| a.date.cmp(&b.date));
     out.unconverted = unconverted.into_values().collect();
     out
 }
 
-/// Summarise `txns` (the period's, superseded ones already left out).
-/// `purchases` holds the purchase of every linked refund among them, by
-/// id — those outside the period included.
+/// Summarise `period` from `txns` — what [`spending_lines`] takes, with the
+/// same `purchases` and `rates`.
 pub fn summarize(
     txns: &[HouseholdTxn],
     purchases: &HashMap<String, HouseholdTxn>,
     rates: &Rates,
     group_by: GroupBy,
     filter: &Filter,
+    period: &Period<'_>,
 ) -> Summary {
     let mut out = Summary::default();
     let mut groups: BTreeMap<Option<String>, Group> = BTreeMap::new();
@@ -376,12 +492,19 @@ pub fn summarize(
         .iter()
         .filter(|t| {
             t.superseded_at.is_none()
+                && period.holds(&t.posted_date)
                 && t.amount_cents != 0
                 && enrich::needs_review(&t.enrichment, enrich::DEFAULT_REVIEW_BELOW).is_some()
         })
         .count() as u32;
-    let all = spending_lines(txns, purchases, rates);
+    let all = spending_lines(txns, purchases, rates, period);
     out.unconverted = all.unconverted;
+    out.spread_out_cents = all
+        .outside
+        .iter()
+        .filter(|l| l.is_household_spending() && passes(filter, l))
+        .map(|l| -l.cents)
+        .sum();
     for line in &all.lines {
         let cents = line.cents;
         let Some(kind) = line.kind else {
@@ -416,6 +539,11 @@ pub fn summarize(
         if line.category.is_none() {
             out.uncategorised_spend_cents += spend;
         }
+        if line.txn.posted_date.as_str() < period.from {
+            out.spread_from_earlier_cents += spend;
+        } else if line.txn.posted_date.as_str() > period.to {
+            out.spread_from_later_cents += spend;
+        }
         let key = match group_by {
             GroupBy::Category => line.category.clone(),
             GroupBy::CategoryGroup => line
@@ -425,7 +553,7 @@ pub fn summarize(
             GroupBy::Merchant => line.merchant_id.clone(),
             GroupBy::Beneficiary => line.beneficiary_person_id.clone(),
             GroupBy::Account => Some(line.txn.account_id.clone()),
-            GroupBy::Month => line.txn.posted_date.get(..7).map(str::to_string),
+            GroupBy::Month => line.date.get(..7).map(str::to_string),
             GroupBy::Event => line.event_id.clone(),
         };
         let g = groups.entry(key.clone()).or_insert(Group {
@@ -490,8 +618,22 @@ mod tests {
         }
     }
 
+    /// Every day there is, spreads counted.
+    const ALL: Period<'static> = Period {
+        from: "0001-01-01",
+        to: "9999-12-31",
+        basis: Basis::Spread,
+    };
+
     fn run(txns: &[HouseholdTxn], group_by: GroupBy) -> Summary {
-        summarize(txns, &HashMap::new(), &[], group_by, &Filter::default())
+        summarize(
+            txns,
+            &HashMap::new(),
+            &[],
+            group_by,
+            &Filter::default(),
+            &ALL,
+        )
     }
 
     fn keys(s: &Summary) -> Vec<(Option<&str>, i64)> {
@@ -627,6 +769,7 @@ mod tests {
             &[],
             GroupBy::Category,
             &Filter::default(),
+            &ALL,
         );
         assert_eq!(keys(&s), [(Some("shopping.other"), -2_000)]);
         assert_eq!(s.spend_cents, -2_000);
@@ -640,6 +783,7 @@ mod tests {
             &[],
             GroupBy::Merchant,
             &Filter::default(),
+            &ALL,
         );
         assert_eq!(keys(&by_merchant), [(None, 1_000), (Some("m1"), -3_000)]);
         // A refund with a category of its own keeps it.
@@ -651,6 +795,7 @@ mod tests {
             &[],
             GroupBy::Category,
             &Filter::default(),
+            &ALL,
         );
         assert_eq!(keys(&s), [(Some("food.groceries"), -3_000)]);
         // An unlinked refund with nothing set is uncategorised, still netted.
@@ -707,7 +852,7 @@ mod tests {
 
         // The lines behind the figures: one per part, each with the values
         // it ends up with, and they add up to the summary.
-        let all = spending_lines(&txns, &HashMap::new(), &[]);
+        let all = spending_lines(&txns, &HashMap::new(), &[], &ALL);
         let seen: Vec<_> = all
             .lines
             .iter()
@@ -801,7 +946,15 @@ mod tests {
 
         // Filters narrow the spending, by category group or exact id.
         let only = |filter: Filter| {
-            summarize(&txns, &HashMap::new(), &[], GroupBy::Category, &filter).spend_cents
+            summarize(
+                &txns,
+                &HashMap::new(),
+                &[],
+                GroupBy::Category,
+                &filter,
+                &ALL,
+            )
+            .spend_cents
         };
         assert_eq!(
             only(Filter {
@@ -867,6 +1020,7 @@ mod tests {
             &rates,
             GroupBy::Category,
             &Filter::default(),
+            &ALL,
         );
         assert_eq!(s.spend_cents, 2_000);
         assert_eq!(
@@ -877,5 +1031,259 @@ mod tests {
                 amount_cents: -4_000
             }]
         );
+    }
+
+    fn spread_e(category: &str, from: &str, to: &str) -> TxnEnrichment {
+        TxnEnrichment {
+            spread: Some(TxnSpread {
+                from: from.into(),
+                to: to.into(),
+            }),
+            ..e(TxnKind::Spend, Some(category))
+        }
+    }
+
+    fn period<'a>(from: &'a str, to: &'a str, basis: Basis) -> Period<'a> {
+        Period { from, to, basis }
+    }
+
+    fn summed(txns: &[HouseholdTxn], group_by: GroupBy, p: &Period<'_>) -> Summary {
+        summarize(txns, &HashMap::new(), &[], group_by, &Filter::default(), p)
+    }
+
+    #[test]
+    fn a_spread_payment_is_counted_over_its_days() {
+        // $1,825 for 365 days from 14 March: $5 a day.
+        let txns = vec![
+            txn(
+                "insurance",
+                "2026-03-14",
+                -182_500,
+                spread_e("insurance.home", "2026-03-14", "2027-03-13"),
+            ),
+            txn(
+                "groceries",
+                "2026-04-02",
+                -10_000,
+                e(TxnKind::Spend, Some("food.groceries")),
+            ),
+        ];
+        // The whole of it, month by month: a part month at each end.
+        let s = run(&txns, GroupBy::Month);
+        assert_eq!(s.spend_cents, 192_500);
+        assert_eq!(s.groups.len(), 13);
+        assert_eq!(keys(&s)[0], (Some("2026-03"), 9_000));
+        assert_eq!(keys(&s)[1], (Some("2026-04"), 25_000));
+        assert_eq!(keys(&s)[12], (Some("2027-03"), 6_500));
+        assert_eq!(s.spread_out_cents, 0);
+
+        // April alone: thirty days of it, and nothing said to be missing
+        // that isn't.
+        let april = period("2026-04-01", "2026-04-30", Basis::Spread);
+        let s = summed(&txns, GroupBy::Category, &april);
+        assert_eq!(
+            keys(&s),
+            [
+                (Some("insurance.home"), 15_000),
+                (Some("food.groceries"), 10_000)
+            ]
+        );
+        assert_eq!(s.spread_from_earlier_cents, 15_000);
+        assert_eq!(s.spread_from_later_cents, 0);
+        assert_eq!(s.spread_out_cents, 0);
+        // The kinds follow the spending.
+        assert_eq!(s.kinds[0].money_out_cents, 25_000);
+
+        // March: paid in it, mostly counted after it.
+        let march = period("2026-03-01", "2026-03-31", Basis::Spread);
+        let s = summed(&txns, GroupBy::Category, &march);
+        assert_eq!(s.spend_cents, 9_000);
+        assert_eq!(s.spread_out_cents, 173_500);
+        assert_eq!(s.spread_from_earlier_cents, 0);
+
+        // A period cut mid-month takes exactly its days.
+        let ten_days = period("2026-06-10", "2026-06-19", Basis::Spread);
+        assert_eq!(
+            summed(&txns, GroupBy::Category, &ten_days).spend_cents,
+            5_000
+        );
+
+        // As paid: all of it in March, none in April.
+        let s = summed(
+            &txns,
+            GroupBy::Month,
+            &period("2026-03-01", "2026-04-30", Basis::Paid),
+        );
+        assert_eq!(
+            keys(&s),
+            [(Some("2026-03"), 182_500), (Some("2026-04"), 10_000)]
+        );
+        assert_eq!(s.spread_out_cents, 0);
+        let s = summed(
+            &txns,
+            GroupBy::Month,
+            &period("2026-04-01", "2026-04-30", Basis::Paid),
+        );
+        assert_eq!(s.spend_cents, 10_000);
+    }
+
+    #[test]
+    fn a_bill_in_arrears_is_counted_before_it_was_paid() {
+        // Paid 5 July for April to June: 91 days, $910.
+        let txns = vec![txn(
+            "power",
+            "2026-07-05",
+            -91_000,
+            spread_e("utilities.electricity", "2026-04-01", "2026-06-30"),
+        )];
+        let quarter = period("2026-04-01", "2026-06-30", Basis::Spread);
+        let s = summed(&txns, GroupBy::Month, &quarter);
+        assert_eq!(
+            keys(&s),
+            [
+                (Some("2026-04"), 30_000),
+                (Some("2026-05"), 31_000),
+                (Some("2026-06"), 30_000)
+            ]
+        );
+        assert_eq!(s.spread_from_later_cents, 91_000);
+        assert_eq!(s.spread_from_earlier_cents, 0);
+        // July paid it and counts none of it.
+        let july = period("2026-07-01", "2026-07-31", Basis::Spread);
+        let s = summed(&txns, GroupBy::Month, &july);
+        assert_eq!(s.spend_cents, 0);
+        assert_eq!(s.spread_out_cents, 91_000);
+        // It is not in July's review count either way, and a transaction
+        // posted outside the period with no spread reaching in is ignored.
+        let may = period("2026-05-01", "2026-05-31", Basis::Paid);
+        assert_eq!(summed(&txns, GroupBy::Month, &may).spend_cents, 0);
+    }
+
+    #[test]
+    fn parts_spread_separately_and_only_spending_is_spread() {
+        // Two years' ASIC as two parts, a year each; and a part with no
+        // spread of its own in a transaction that has one.
+        let mut asic = e(TxnKind::Spend, Some("financial.professional_fees"));
+        let part = |amount: i64, from: &str, to: &str| TxnSplit {
+            amount_cents: amount,
+            note: None,
+            values: EnrichmentPatch {
+                spread: Some(SpreadSpec::Dates(TxnSpread {
+                    from: from.into(),
+                    to: to.into(),
+                })),
+                ..Default::default()
+            },
+        };
+        asic.splits = vec![
+            part(-36_500, "2026-01-01", "2026-12-31"),
+            part(-36_500, "2027-01-01", "2027-12-31"),
+        ];
+        let mut mixed = spread_e("insurance.home", "2026-01-01", "2026-12-31");
+        mixed.splits = vec![
+            TxnSplit {
+                amount_cents: -36_500,
+                note: None,
+                values: EnrichmentPatch::default(),
+            },
+            TxnSplit {
+                amount_cents: -1_000,
+                note: None,
+                values: EnrichmentPatch {
+                    kind: Some(TxnKind::Fee),
+                    ..Default::default()
+                },
+            },
+        ];
+        let txns = vec![
+            txn("asic", "2026-01-01", -73_000, asic),
+            txn("mixed", "2026-01-01", -37_500, mixed),
+        ];
+        let jan27 = period("2027-01-01", "2027-01-31", Basis::Spread);
+        let all = spending_lines(&txns, &HashMap::new(), &[], &jan27);
+        assert_eq!(all.lines.len(), 1);
+        assert_eq!((all.lines[0].part, all.lines[0].cents), (Some(1), -3_100));
+        let spread = all.lines[0].spread.as_ref().unwrap();
+        assert_eq!(
+            (
+                spread.from.as_str(),
+                spread.until.as_str(),
+                spread.whole_cents
+            ),
+            ("2027-01-01", "2027-01-31", -36_500)
+        );
+
+        // January 2026: a month of each spread part, and the fee whole —
+        // a fee is not spending, so it is counted when it was paid.
+        let jan26 = period("2026-01-01", "2026-01-31", Basis::Spread);
+        let s = summed(&txns, GroupBy::Category, &jan26);
+        assert_eq!(s.spend_cents, 6_200);
+        let fee = s.kinds.iter().find(|k| k.kind == TxnKind::Fee).unwrap();
+        assert_eq!(fee.money_out_cents, 1_000);
+        // Paid in the period, counted after it: eleven months of each
+        // 2026 part and all of 2027's.
+        assert_eq!(s.spread_out_cents, 73_000 + 36_500 - 6_200);
+    }
+
+    #[test]
+    fn a_refund_does_not_take_its_purchases_spread() {
+        let purchase = txn(
+            "policy",
+            "2026-01-01",
+            -36_500,
+            spread_e("insurance.home", "2026-01-01", "2026-12-31"),
+        );
+        let refund = txn(
+            "cancelled",
+            "2026-06-10",
+            10_000,
+            TxnEnrichment {
+                kind: Some(TxnKind::Refund),
+                refund_of_txn_id: Some("policy".into()),
+                ..Default::default()
+            },
+        );
+        let purchases = HashMap::from([("policy".to_string(), purchase.clone())]);
+        let june = period("2026-06-01", "2026-06-30", Basis::Spread);
+        let txns = [purchase, refund];
+        let s = summarize(
+            &txns,
+            &purchases,
+            &[],
+            GroupBy::Category,
+            &Filter::default(),
+            &june,
+        );
+        // Thirty days of the policy, less the whole refund, in its category.
+        assert_eq!(keys(&s), [(Some("insurance.home"), 3_000 - 10_000)]);
+    }
+
+    #[test]
+    fn a_spread_converts_once_at_the_posted_rate() {
+        let rates = vec![("2026-01-01".to_string(), 500_000_u64)];
+        let mut usd = txn(
+            "hosting",
+            "2026-01-01",
+            -36_500,
+            spread_e("utilities.subscriptions", "2026-01-01", "2026-12-31"),
+        );
+        usd.currency = "USD".into();
+        let mut no_rate = usd.clone();
+        no_rate.id = "early".into();
+        no_rate.posted_date = "2025-06-01".into();
+        let txns = [usd, no_rate];
+        let feb = period("2026-02-01", "2026-02-28", Basis::Spread);
+        let s = summarize(
+            &txns,
+            &HashMap::new(),
+            &rates,
+            GroupBy::Category,
+            &Filter::default(),
+            &feb,
+        );
+        // US$365 at 0.5 is A$730: $2 a day for 28 days.
+        assert_eq!(s.spend_cents, 5_600);
+        assert_eq!(s.unconverted.len(), 1);
+        assert_eq!(s.unconverted[0].amount_cents, -36_500);
     }
 }

@@ -1196,6 +1196,12 @@ input HouseholdEnrichmentConfirmation {
 	An event of this household (`householdEvents`), not archived.
 	"""
 	eventId: ID
+	"""
+	The days it covers, so its spending is counted over them instead
+	of on the day it was paid. Not on a linked transfer; on a rule,
+	`months` only.
+	"""
+	spread: HouseholdSpreadInput
 	clear: [HouseholdEnrichmentField!]! = []
 }
 
@@ -1253,6 +1259,10 @@ enum HouseholdEnrichmentField {
 	The link to a finance instance's record (`financeLink`).
 	"""
 	FINANCE
+	"""
+	The days it covers (`spread`).
+	"""
+	SPREAD
 }
 
 """
@@ -1283,6 +1293,12 @@ input HouseholdEnrichmentInput {
 	An event of this household (`householdEvents`), not archived.
 	"""
 	eventId: ID
+	"""
+	The days it covers, so its spending is counted over them instead
+	of on the day it was paid. Not on a linked transfer; on a rule,
+	`months` only.
+	"""
+	spread: HouseholdSpreadInput
 }
 
 """
@@ -1313,6 +1329,12 @@ input HouseholdEnrichmentProposal {
 	An event of this household (`householdEvents`), not archived.
 	"""
 	eventId: ID
+	"""
+	The days it covers, so its spending is counted over them instead
+	of on the day it was paid. Not on a linked transfer; on a rule,
+	`months` only.
+	"""
+	spread: HouseholdSpreadInput
 	"""
 	0–100: how sure the proposer is, across the fields given.
 	"""
@@ -1377,6 +1399,16 @@ type HouseholdEnrichmentValues {
 	(`householdEvents`).
 	"""
 	eventId: ID
+	"""
+	The days it covers, when that isn't just the day it was paid: its
+	spending is counted over them, pro rata by day.
+	"""
+	spread: HouseholdSpread
+	"""
+	Only on a rule's `set`: the spread it gives each transaction, in
+	months from that transaction's date.
+	"""
+	spreadMonths: HouseholdSpreadMonths
 }
 
 """
@@ -1586,6 +1618,25 @@ type HouseholdKindTotal {
 	"""
 	moneyOutCents: Int!
 	count: Int!
+}
+
+"""
+What a spread line is a stretch of.
+"""
+type HouseholdLineSpread {
+	"""
+	The whole spread, both inclusive.
+	"""
+	from: String!
+	to: String!
+	"""
+	The last of this line's days (its first is the line's `date`).
+	"""
+	until: String!
+	"""
+	The whole payment — or part of a split one — in AUD cents.
+	"""
+	wholeAmountCents: Int!
 }
 
 """
@@ -1800,6 +1851,21 @@ type HouseholdRulesApplied {
 }
 
 """
+When `householdSpendingSummary` and `householdSpendingLines` count a
+payment that has a spread.
+"""
+enum HouseholdSpendingBasis {
+	"""
+	Over the days it covers, pro rata by day.
+	"""
+	SPREAD
+	"""
+	On the day it was paid, as the bank shows it.
+	"""
+	PAID
+}
+
+"""
 Filters for `householdSpendingSummary`. Each narrows the spending
 (`spendCents`, the groups); `accountId` narrows everything.
 """
@@ -1879,6 +1945,17 @@ split one, with the values it ends up with and its amount in AUD.
 type HouseholdSpendingLine {
 	transaction: HouseholdTransaction!
 	"""
+	The day the line is counted on: the transaction's posted date, or,
+	for a stretch of a spread payment, the first of its days. Its month
+	is the month the summary groups it under.
+	"""
+	date: String!
+	"""
+	Set when the line is one calendar month's stretch of a payment
+	with a spread; `amountCents` is then that stretch's share.
+	"""
+	spread: HouseholdLineSpread
+	"""
 	The part's position in the transaction's split; `null` when it
 	isn't split.
 	"""
@@ -1915,9 +1992,18 @@ type HouseholdSpendingLine {
 """
 type HouseholdSpendingLines {
 	"""
-	Oldest first.
+	Oldest first, by the day each is counted on.
 	"""
 	lines: [HouseholdSpendingLine!]!
+	"""
+	How payments with a spread were counted.
+	"""
+	basis: HouseholdSpendingBasis!
+	"""
+	Household spending paid in the period that its spread counts
+	outside it, so is in no line. Zero on the `PAID` basis.
+	"""
+	spreadOutCents: Int!
 	"""
 	Lines left out for want of an exchange rate.
 	"""
@@ -1966,6 +2052,26 @@ type HouseholdSpendingSummary {
 	may move once they are settled.
 	"""
 	needsReviewCount: Int!
+	"""
+	How payments with a spread were counted.
+	"""
+	basis: HouseholdSpendingBasis!
+	"""
+	The part of `spendCents` from payments made before the period,
+	spread into it. Zero on the `PAID` basis, like the next two.
+	"""
+	spreadFromEarlierCents: Int!
+	"""
+	The part of `spendCents` from payments made after the period,
+	spread back into it (bills in arrears) — so a recent month is short
+	until its bill is paid.
+	"""
+	spreadFromLaterCents: Int!
+	"""
+	Spending paid in the period that its spread counts outside it, so
+	is not in `spendCents`. After the filters, like it.
+	"""
+	spreadOutCents: Int!
 }
 
 """
@@ -2004,6 +2110,53 @@ input HouseholdSplitInput {
 	An event of this household (`householdEvents`), not archived.
 	"""
 	eventId: ID
+	"""
+	The days it covers, so its spending is counted over them instead
+	of on the day it was paid. Not on a linked transfer; on a rule,
+	`months` only.
+	"""
+	spread: HouseholdSpreadInput
+}
+
+"""
+The days a payment covers, both inclusive.
+"""
+type HouseholdSpread {
+	from: String!
+	to: String!
+}
+
+"""
+The days a payment covers, given one of two ways: `from` and `to`
+(both inclusive, anywhere relative to the payment), or `months` from
+the transaction's posted date — forward from it (12 months paid on 14
+March cover to 13 March), or back to it with `backward` (a bill paid in
+arrears). Stored as dates. At most three years.
+"""
+input HouseholdSpreadInput {
+	"""
+	`YYYY-MM-DD`; with `to`, instead of `months`.
+	"""
+	from: String
+	to: String
+	"""
+	1–36; instead of `from` and `to`.
+	"""
+	months: Int
+	"""
+	With `months`: the months end on the posted date instead of
+	starting on it. Default false.
+	"""
+	backward: Boolean
+}
+
+"""
+A rule's spread: a number of months from each transaction's posted
+date — forward from it, or back to it when `backward`.
+"""
+type HouseholdSpreadMonths {
+	months: Int!
+	backward: Boolean!
 }
 
 """
@@ -2060,6 +2213,16 @@ type HouseholdTransaction {
 	(`householdEvents`).
 	"""
 	eventId: ID
+	"""
+	The days it covers, when that isn't just the day it was paid: its
+	spending is counted over them, pro rata by day.
+	"""
+	spread: HouseholdSpread
+	"""
+	Only on a rule's `set`: the spread it gives each transaction, in
+	months from that transaction's date.
+	"""
+	spreadMonths: HouseholdSpreadMonths
 	"""
 	The other side of a transfer between two of the household's
 	accounts (`linkHouseholdTransfer`); that transaction names this one.
@@ -2207,6 +2370,11 @@ type HouseholdTxnSplit {
 	essential: Boolean
 	business: Boolean
 	eventId: ID
+	"""
+	The days this part covers; `null` is the transaction's own spread,
+	if it has one.
+	"""
+	spread: HouseholdSpread
 }
 
 """
@@ -4103,22 +4271,30 @@ type QueryRoot {
 	without values of its own takes its purchase's; other currencies
 	convert at the rate on or before the posted date; `business`
 	spending is totalled apart; spending with an `event` is left out of
-	the baseline figures. Nothing is dropped silently: `unclassified`,
-	`uncategorisedSpendCents`, `unconverted` and `needsReviewCount` say
-	what the totals don't yet rest on. Member; refuses another kind.
+	the baseline figures. A `SPEND` or `REFUND` with a spread is counted
+	over the days it covers, pro rata by day — only the days inside the
+	period, wherever the payment itself is dated; `basis: PAID` counts
+	every payment on the day it was made instead. Nothing is dropped
+	silently: `unclassified`, `uncategorisedSpendCents`, `unconverted`
+	and `needsReviewCount` say what the totals don't yet rest on, and
+	`spreadFromEarlierCents`, `spreadFromLaterCents` and
+	`spreadOutCents` what spreading moved across the period's edges.
+	Member; refuses another kind.
 	"""
-	householdSpendingSummary(instanceId: ID!, from: String!, to: String!, groupBy: HouseholdSpendingGroupBy! = CATEGORY, filter: HouseholdSpendingFilter! = {accountId: null, category: null, merchantId: null, beneficiaryPersonId: null, eventId: null}): HouseholdSpendingSummary!
+	householdSpendingSummary(instanceId: ID!, from: String!, to: String!, groupBy: HouseholdSpendingGroupBy! = CATEGORY, filter: HouseholdSpendingFilter! = {accountId: null, category: null, merchantId: null, beneficiaryPersonId: null, eventId: null}, basis: HouseholdSpendingBasis! = SPREAD): HouseholdSpendingSummary!
 	"""
 	The lines `householdSpendingSummary` adds up, one by one, for
 	`from..=to` (at most two years), oldest first: each transaction, or
 	each part of a split one, with the kind, category, merchant,
 	beneficiary and event it ends up with (a refund takes its
-	purchase's where it has none) and its amount in AUD. `spending`
-	marks the ones household spending counts. Lines with no exchange
+	purchase's where it has none) and its amount in AUD. A payment with
+	a spread is one line for each calendar month of its days inside the
+	period (`date`, `spread`), whenever it was paid — unless `basis` is
+	`PAID`. `spending` marks the ones household spending counts. Lines with no exchange
 	rate are left out and reported in `unconverted`. Member; refuses
 	another kind.
 	"""
-	householdSpendingLines(instanceId: ID!, from: String!, to: String!, accountId: ID): HouseholdSpendingLines!
+	householdSpendingLines(instanceId: ID!, from: String!, to: String!, accountId: ID, basis: HouseholdSpendingBasis! = SPREAD): HouseholdSpendingLines!
 	"""
 	The review queue: transactions with no kind yet, or with a field
 	proposed below `belowConfidence` that nobody has confirmed — oldest

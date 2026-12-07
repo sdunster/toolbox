@@ -29,8 +29,9 @@ use super::household::{
     HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdEvent,
     HouseholdFxRate, HouseholdImportBatch, HouseholdMerchant, HouseholdPerson,
     HouseholdReviewQueue, HouseholdRule, HouseholdRuleMatchInput, HouseholdRuleMatches,
-    HouseholdSpendingFilter, HouseholdSpendingGroupBy, HouseholdSpendingLines,
-    HouseholdSpendingSummary, HouseholdTransaction, HouseholdTransferSuggestions,
+    HouseholdSpendingBasis, HouseholdSpendingFilter, HouseholdSpendingGroupBy,
+    HouseholdSpendingLines, HouseholdSpendingSummary, HouseholdTransaction,
+    HouseholdTransferSuggestions,
 };
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3944,10 +3945,17 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// without values of its own takes its purchase's; other currencies
     /// convert at the rate on or before the posted date; `business`
     /// spending is totalled apart; spending with an `event` is left out of
-    /// the baseline figures. Nothing is dropped silently: `unclassified`,
-    /// `uncategorisedSpendCents`, `unconverted` and `needsReviewCount` say
-    /// what the totals don't yet rest on. Member; refuses another kind.
+    /// the baseline figures. A `SPEND` or `REFUND` with a spread is counted
+    /// over the days it covers, pro rata by day — only the days inside the
+    /// period, wherever the payment itself is dated; `basis: PAID` counts
+    /// every payment on the day it was made instead. Nothing is dropped
+    /// silently: `unclassified`, `uncategorisedSpendCents`, `unconverted`
+    /// and `needsReviewCount` say what the totals don't yet rest on, and
+    /// `spreadFromEarlierCents`, `spreadFromLaterCents` and
+    /// `spreadOutCents` what spreading moved across the period's edges.
+    /// Member; refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    #[allow(clippy::too_many_arguments)]
     async fn household_spending_summary(
         &self,
         ctx: &Context<'_>,
@@ -3957,17 +3965,29 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default_with = "HouseholdSpendingGroupBy::Category")]
         group_by: HouseholdSpendingGroupBy,
         #[graphql(default)] filter: HouseholdSpendingFilter,
+        #[graphql(default)] basis: HouseholdSpendingBasis,
     ) -> Result<HouseholdSpendingSummary> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::spending_summary(&**app, instance_id.as_str(), &from, &to, group_by, &filter).await
+        hh::spending_summary(
+            &**app,
+            instance_id.as_str(),
+            &from,
+            &to,
+            group_by,
+            &filter,
+            basis,
+        )
+        .await
     }
 
     /// The lines `householdSpendingSummary` adds up, one by one, for
     /// `from..=to` (at most two years), oldest first: each transaction, or
     /// each part of a split one, with the kind, category, merchant,
     /// beneficiary and event it ends up with (a refund takes its
-    /// purchase's where it has none) and its amount in AUD. `spending`
-    /// marks the ones household spending counts. Lines with no exchange
+    /// purchase's where it has none) and its amount in AUD. A payment with
+    /// a spread is one line for each calendar month of its days inside the
+    /// period (`date`, `spread`), whenever it was paid — unless `basis` is
+    /// `PAID`. `spending` marks the ones household spending counts. Lines with no exchange
     /// rate are left out and reported in `unconverted`. Member; refuses
     /// another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
@@ -3978,6 +3998,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         from: String,
         to: String,
         account_id: Option<ID>,
+        #[graphql(default)] basis: HouseholdSpendingBasis,
     ) -> Result<HouseholdSpendingLines> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::spending_lines(
@@ -3986,6 +4007,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             &from,
             &to,
             account_id.as_ref().map(|a| a.as_str()),
+            basis,
         )
         .await
     }

@@ -16,6 +16,7 @@ pub mod links;
 pub mod nab;
 pub mod ofx;
 pub mod rules;
+pub mod spread;
 pub mod statement;
 pub mod summary;
 

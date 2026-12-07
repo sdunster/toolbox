@@ -16,7 +16,7 @@
 //! The server never guesses a value: enrichment comes from deterministic
 //! rules or is proposed by the MCP client (CLAUDE.md's "Household" entry).
 
-use crate::db::{EnrichmentSource, FieldProvenance, TxnEnrichment, TxnKind};
+use crate::db::{EnrichmentSource, FieldProvenance, SpreadSpec, TxnEnrichment, TxnKind};
 
 /// Most tags on one transaction.
 pub const MAX_TAGS: usize = 10;
@@ -49,10 +49,12 @@ pub enum Field {
     Splits,
     /// The link to a finance instance's invoice or expense.
     Finance,
+    /// The days it covers (`household::spread`).
+    Spread,
 }
 
 impl Field {
-    pub const ALL: [Field; 12] = [
+    pub const ALL: [Field; 13] = [
         Field::Kind,
         Field::Category,
         Field::Merchant,
@@ -65,6 +67,7 @@ impl Field {
         Field::Refund,
         Field::Splits,
         Field::Finance,
+        Field::Spread,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -81,6 +84,7 @@ impl Field {
             Field::Refund => "refund",
             Field::Splits => "splits",
             Field::Finance => "finance",
+            Field::Spread => "spread",
         }
     }
 
@@ -106,6 +110,7 @@ impl Patch {
                 Field::Essential => self.essential.is_some(),
                 Field::Business => self.business.is_some(),
                 Field::Event => self.event_id.is_some(),
+                Field::Spread => self.spread.is_some(),
                 // Links and splits are never part of a patch.
                 Field::Transfer | Field::Refund | Field::Splits | Field::Finance => false,
             })
@@ -123,8 +128,20 @@ impl Patch {
             Field::Essential => self.essential = from.essential,
             Field::Business => self.business = from.business,
             Field::Event => self.event_id = from.event_id.clone(),
+            Field::Spread => self.spread = from.spread.clone(),
             Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
         }
+    }
+
+    /// Turn a spread given in months into the days it covers for a
+    /// transaction posted on `posted_date`. Every patch is resolved before
+    /// it is applied or stored on a transaction; only a rule keeps months.
+    pub fn resolve_spread(&mut self, posted_date: &str) -> Result<(), String> {
+        if let Some(spec) = &self.spread {
+            let dates = super::spread::resolve(spec, posted_date)?;
+            self.spread = Some(SpreadSpec::Dates(dates));
+        }
+        Ok(())
     }
 }
 
@@ -139,6 +156,7 @@ pub struct RawPatch<'a> {
     pub essential: Option<bool>,
     pub business: Option<bool>,
     pub event_id: Option<&'a str>,
+    pub spread: Option<SpreadSpec>,
 }
 
 /// Trim, lowercase and de-duplicate tags (order kept).
@@ -210,6 +228,11 @@ pub fn validate_patch(raw: &RawPatch<'_>) -> Result<Patch, String> {
         business: raw.business,
         event_id: text(raw.event_id, "eventId")?,
         legacy_event_name: None,
+        spread: raw
+            .spread
+            .as_ref()
+            .map(super::spread::validate_spec)
+            .transpose()?,
     })
 }
 
@@ -228,6 +251,7 @@ pub fn is_set(e: &TxnEnrichment, field: Field) -> bool {
         Field::Refund => e.refund_of_txn_id.is_some(),
         Field::Splits => !e.splits.is_empty(),
         Field::Finance => e.finance_link.is_some(),
+        Field::Spread => e.spread.is_some(),
     }
 }
 
@@ -253,6 +277,8 @@ fn set(e: &mut TxnEnrichment, field: Field, p: &Patch) {
         Field::Essential => e.essential = p.essential,
         Field::Business => e.business = p.business,
         Field::Event => e.event_id = p.event_id.clone(),
+        // Dates only: a caller resolves months first (`Patch::resolve_spread`).
+        Field::Spread => e.spread = p.spread.as_ref().and_then(SpreadSpec::dates).cloned(),
         // Set by `household::links` only; a patch never carries them.
         Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
     }
@@ -293,7 +319,8 @@ fn rank(source: EnrichmentSource) -> u8 {
 /// Apply values that didn't come from a person. Each field of `patch` is
 /// set with the provenance `prov_for` gives it (unconfirmed), unless the
 /// field is locked: confirmed, set by a source that outranks the new one,
-/// or a kind that a link pins ([`pinned_kind`]). A field already holding the same value and provenance is neither
+/// a kind that a link pins ([`pinned_kind`]), or a spread on a linked
+/// transfer. A field already holding the same value and provenance is neither
 /// applied nor skipped, so applying the same thing twice changes nothing.
 pub fn apply_sourced(
     current: &TxnEnrichment,
@@ -312,7 +339,12 @@ pub fn apply_sourced(
         // A link pins the kind: nothing but unlinking changes it.
         let pinned =
             field == Field::Kind && pinned_kind(current).is_some_and(|k| patch.kind != Some(k));
-        if locked || pinned {
+        // A transfer is never spending, so it has nothing to spread; and a
+        // spread still in months was never resolved for this transaction.
+        let unspreadable = field == Field::Spread
+            && (current.transfer_txn_id.is_some()
+                || patch.spread.as_ref().is_some_and(|s| s.dates().is_none()));
+        if locked || pinned || unspreadable {
             skipped.push(field);
             continue;
         }
@@ -372,6 +404,14 @@ pub fn apply_confirmation(
                     "refund"
                 }
             ));
+        }
+    }
+    if let Some(spread) = &patch.spread {
+        if current.transfer_txn_id.is_some() {
+            return Err("a linked transfer can't be spread; unlink it first".into());
+        }
+        if spread.dates().is_none() {
+            return Err("the spread's months were not resolved to dates".into());
         }
     }
     let human = FieldProvenance {
@@ -903,5 +943,146 @@ mod tests {
         );
         let long = "x".repeat(MAX_FOLLOW_UP_NOTE_LEN + 1);
         assert!(validate_follow_up_note(Some(&long)).is_err());
+    }
+
+    fn spread_patch(spec: SpreadSpec) -> Patch {
+        Patch {
+            spread: Some(spec),
+            ..Default::default()
+        }
+    }
+
+    fn year() -> crate::db::TxnSpread {
+        crate::db::TxnSpread {
+            from: "2026-03-14".into(),
+            to: "2027-03-13".into(),
+        }
+    }
+
+    #[test]
+    fn a_spread_is_a_field_like_any_other() {
+        // Months are resolved against the posted date before applying.
+        let mut p = spread_patch(SpreadSpec::Months {
+            months: 12,
+            backward: false,
+        });
+        p.resolve_spread("2026-03-14").unwrap();
+        assert_eq!(p.spread, Some(SpreadSpec::Dates(year())));
+        let proposed = apply_proposal(&TxnEnrichment::default(), &p, 70);
+        assert_eq!(proposed.applied, [Field::Spread]);
+        assert_eq!(proposed.enrichment.spread, Some(year()));
+        assert_eq!(proposed.enrichment.prov["spread"].confidence, 70);
+        // The same again changes nothing.
+        let again = apply_proposal(&proposed.enrichment, &p, 70);
+        assert!(again.applied.is_empty() && again.skipped.is_empty());
+
+        // A person confirms it; a later proposal is then skipped.
+        let (confirmed, changed) =
+            apply_confirmation(&proposed.enrichment, &Patch::default(), &[]).unwrap();
+        assert_eq!(changed, [Field::Spread]);
+        let other = spread_patch(SpreadSpec::Dates(crate::db::TxnSpread {
+            from: "2026-01-01".into(),
+            to: "2026-06-30".into(),
+        }));
+        let skipped = apply_proposal(&confirmed, &other, 99);
+        assert_eq!(skipped.skipped, [Field::Spread]);
+        assert_eq!(skipped.enrichment.spread, Some(year()));
+
+        // A person can change it, or clear it.
+        let (theirs, _) = apply_confirmation(&confirmed, &other, &[]).unwrap();
+        assert_eq!(theirs.spread.as_ref().unwrap().to, "2026-06-30");
+        let (cleared, changed) =
+            apply_confirmation(&theirs, &Patch::default(), &[Field::Spread]).unwrap();
+        assert_eq!(changed, [Field::Spread]);
+        assert_eq!(cleared.spread, None);
+        assert!(!cleared.prov.contains_key("spread"));
+    }
+
+    #[test]
+    fn a_spread_needs_dates_and_not_a_transfer() {
+        // Months nobody resolved are never stored.
+        let months = spread_patch(SpreadSpec::Months {
+            months: 12,
+            backward: false,
+        });
+        let p = apply_proposal(&TxnEnrichment::default(), &months, 90);
+        assert_eq!(p.skipped, [Field::Spread]);
+        assert_eq!(p.enrichment, TxnEnrichment::default());
+        assert!(apply_confirmation(&TxnEnrichment::default(), &months, &[]).is_err());
+
+        // A linked transfer is never spending, so it has nothing to spread.
+        let transfer = TxnEnrichment {
+            kind: Some(TxnKind::Transfer),
+            transfer_txn_id: Some("other".into()),
+            ..Default::default()
+        };
+        let dates = spread_patch(SpreadSpec::Dates(year()));
+        assert_eq!(
+            apply_proposal(&transfer, &dates, 90).skipped,
+            [Field::Spread]
+        );
+        assert!(apply_confirmation(&transfer, &dates, &[]).is_err());
+
+        // A bad spread is refused when the patch is validated.
+        let bad = validate_patch(&RawPatch {
+            spread: Some(SpreadSpec::Months {
+                months: 0,
+                backward: false,
+            }),
+            ..Default::default()
+        });
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn a_spread_round_trips_as_json() {
+        // On a transaction it is dates; in a rule's patch, months.
+        let e = TxnEnrichment {
+            spread: Some(year()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(
+            json,
+            r#"{"spread":{"from":"2026-03-14","to":"2027-03-13"}}"#
+        );
+        assert_eq!(serde_json::from_str::<TxnEnrichment>(&json).unwrap(), e);
+
+        for (spec, json) in [
+            (
+                SpreadSpec::Months {
+                    months: 12,
+                    backward: false,
+                },
+                r#"{"spread":{"months":12}}"#,
+            ),
+            (
+                SpreadSpec::Months {
+                    months: 3,
+                    backward: true,
+                },
+                r#"{"spread":{"months":3,"backward":true}}"#,
+            ),
+            (
+                SpreadSpec::Dates(year()),
+                r#"{"spread":{"from":"2026-03-14","to":"2027-03-13"}}"#,
+            ),
+        ] {
+            let p = spread_patch(spec);
+            assert_eq!(serde_json::to_string(&p).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Patch>(json).unwrap(), p);
+        }
+
+        // A split part flattens its patch, spread included.
+        let part = crate::db::TxnSplit {
+            amount_cents: -100,
+            note: None,
+            values: spread_patch(SpreadSpec::Dates(year())),
+        };
+        let json = serde_json::to_string(&part).unwrap();
+        assert_eq!(
+            serde_json::from_str::<crate::db::TxnSplit>(&json).unwrap(),
+            part
+        );
     }
 }
