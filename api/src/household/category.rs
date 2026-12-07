@@ -36,6 +36,11 @@ pub const CATEGORIES: &[Category] = &[
     c("income.interest", "Income", "Interest earned"),
     c("income.government", "Income", "Government payments"),
     c("income.rewards", "Income", "Cashback and rewards"),
+    c(
+        "income.container_deposit",
+        "Income",
+        "Container deposit refunds",
+    ),
     c("income.other", "Income", "Other income"),
     c("housing.mortgage_interest", "Housing", "Mortgage interest"),
     c("housing.rent", "Housing", "Rent"),
