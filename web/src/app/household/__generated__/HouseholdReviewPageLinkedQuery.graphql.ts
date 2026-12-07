@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<f888f8d70770e5c170424a31449adb08>>
+ * @generated SignedSource<<18c09193e55f54b3bdca8fe5e542788c>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -31,7 +31,7 @@ export type HouseholdReviewPageLinkedQuery$data = {
     readonly currency: string;
     readonly description: string;
     readonly essential: boolean | null | undefined;
-    readonly event: string | null | undefined;
+    readonly eventId: string | null | undefined;
     readonly financeLink: {
       readonly kind: HouseholdFinanceLinkKind;
       readonly recordId: string;
@@ -232,7 +232,7 @@ v7 = [
         "alias": null,
         "args": null,
         "kind": "ScalarField",
-        "name": "event",
+        "name": "eventId",
         "storageKey": null
       },
       {
@@ -376,12 +376,12 @@ return {
     "selections": (v7/*: any*/)
   },
   "params": {
-    "cacheID": "7bc48f21a1d8bb0e37a114aec1ec57e1",
+    "cacheID": "93fdbc2e9a35ea07ab5ea06df75732a7",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageLinkedQuery",
     "operationKind": "query",
-    "text": "query HouseholdReviewPageLinkedQuery(\n  $instanceId: ID!\n  $ids: [ID!]!\n) {\n  householdTransactionsById(instanceId: $instanceId, ids: $ids) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
+    "text": "query HouseholdReviewPageLinkedQuery(\n  $instanceId: ID!\n  $ids: [ID!]!\n) {\n  householdTransactionsById(instanceId: $instanceId, ids: $ids) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
   }
 };
 })();

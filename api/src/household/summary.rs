@@ -55,7 +55,8 @@ pub struct Filter {
     pub category: Option<String>,
     pub merchant_id: Option<String>,
     pub beneficiary_person_id: Option<String>,
-    pub event: Option<String>,
+    /// A household event's id.
+    pub event_id: Option<String>,
 }
 
 /// One group's spending. `key` is `None` for lines with no value for the
@@ -167,7 +168,7 @@ impl Values {
             category: e.category.clone(),
             merchant_id: e.merchant_id.clone(),
             beneficiary_person_id: e.beneficiary_person_id.clone(),
-            event: e.event.clone(),
+            event: e.event_id.clone(),
             business: e.business,
         }
     }
@@ -210,7 +211,7 @@ fn part_values(part: &crate::db::TxnSplit) -> Values {
         category: v.category.clone(),
         merchant_id: v.merchant_id.clone(),
         beneficiary_person_id: v.beneficiary_person_id.clone(),
-        event: v.event.clone(),
+        event: v.event_id.clone(),
         business: v.business,
     }
 }
@@ -254,7 +255,7 @@ fn passes(filter: &Filter, v: &Values) -> bool {
     category
         && same(&filter.merchant_id, &v.merchant_id)
         && same(&filter.beneficiary_person_id, &v.beneficiary_person_id)
-        && same(&filter.event, &v.event)
+        && same(&filter.event_id, &v.event)
 }
 
 /// Summarise `txns` (the period's, superseded ones already left out).
@@ -535,7 +536,7 @@ mod tests {
             -8_000,
             TxnEnrichment {
                 merchant_id: Some("m1".into()),
-                event: Some("Party".into()),
+                event_id: Some("Party".into()),
                 ..e(TxnKind::Spend, Some("shopping.other"))
             },
         );
@@ -622,7 +623,7 @@ mod tests {
                 -2_000,
                 "shopping.gifts",
                 EnrichmentPatch {
-                    event: Some("Birthday".into()),
+                    event_id: Some("Birthday".into()),
                     ..Default::default()
                 },
             ),
@@ -690,7 +691,7 @@ mod tests {
         );
         assert_eq!(
             only(Filter {
-                event: Some("Birthday".into()),
+                event_id: Some("Birthday".into()),
                 ..Default::default()
             }),
             2_000

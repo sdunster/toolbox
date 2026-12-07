@@ -1192,7 +1192,10 @@ input HouseholdEnrichmentConfirmation {
 	beneficiaryPersonId: ID
 	essential: Boolean
 	business: Boolean
-	event: String
+	"""
+	An event of this household (`householdEvents`), not archived.
+	"""
+	eventId: ID
 	clear: [HouseholdEnrichmentField!]! = []
 }
 
@@ -1276,7 +1279,10 @@ input HouseholdEnrichmentInput {
 	beneficiaryPersonId: ID
 	essential: Boolean
 	business: Boolean
-	event: String
+	"""
+	An event of this household (`householdEvents`), not archived.
+	"""
+	eventId: ID
 }
 
 """
@@ -1303,7 +1309,10 @@ input HouseholdEnrichmentProposal {
 	beneficiaryPersonId: ID
 	essential: Boolean
 	business: Boolean
-	event: String
+	"""
+	An event of this household (`householdEvents`), not archived.
+	"""
+	eventId: ID
 	"""
 	0–100: how sure the proposer is, across the fields given.
 	"""
@@ -1364,20 +1373,20 @@ type HouseholdEnrichmentValues {
 	"""
 	business: Boolean
 	"""
-	A one-off it belongs to (a trip, a build).
+	The event it belongs to — a one-off such as a trip or a build
+	(`householdEvents`).
 	"""
-	event: String
+	eventId: ID
 }
 
 """
 A one-off a household's transactions can belong to — a trip, a build
-(`householdEvents`). A transaction's `event` is one of these, by `name`.
+(`householdEvents`). A transaction's `eventId` is one of these.
 """
 type HouseholdEvent {
 	id: ID!
 	"""
-	What a transaction's `event` holds. Unique in the household ignoring
-	case, and never changed.
+	Unique in the household, ignoring case.
 	"""
 	name: String!
 	"""
@@ -1802,7 +1811,10 @@ input HouseholdSpendingFilter {
 	category: String
 	merchantId: ID
 	beneficiaryPersonId: ID
-	event: String
+	"""
+	An event of this household; an id it doesn't have is refused.
+	"""
+	eventId: ID
 }
 
 """
@@ -1936,7 +1948,10 @@ input HouseholdSplitInput {
 	beneficiaryPersonId: ID
 	essential: Boolean
 	business: Boolean
-	event: String
+	"""
+	An event of this household (`householdEvents`), not archived.
+	"""
+	eventId: ID
 }
 
 """
@@ -1989,9 +2004,10 @@ type HouseholdTransaction {
 	"""
 	business: Boolean
 	"""
-	A one-off it belongs to (a trip, a build).
+	The event it belongs to — a one-off such as a trip or a build
+	(`householdEvents`).
 	"""
-	event: String
+	eventId: ID
 	"""
 	The other side of a transfer between two of the household's
 	accounts (`linkHouseholdTransfer`); that transaction names this one.
@@ -2138,7 +2154,7 @@ type HouseholdTxnSplit {
 	beneficiaryPersonId: ID
 	essential: Boolean
 	business: Boolean
-	event: String
+	eventId: ID
 }
 
 """
@@ -3238,20 +3254,19 @@ type MutationRoot {
 	"""
 	Add an event — a one-off (a trip, a build) transactions can belong
 	to, so it can be left out of baseline spending. A transaction's
-	`event` must name one. Names are unique in the household, ignoring
-	case, and can't be changed afterwards; `description` says what
-	belongs (dates, places, kinds of transaction). Member; refuses
-	another kind.
+	`eventId` names one. Names are unique in the household, ignoring
+	case; `description` says what belongs (dates, places, kinds of
+	transaction). Member; refuses another kind.
 	"""
 	createHouseholdEvent(instanceId: ID!, name: String!, description: String): HouseholdEvent!
 	"""
-	Change an event's description and whether it is archived. Only
-	what is given changes; a blank `description` removes it. An
+	Change an event's name, description and whether it is archived.
+	Only what is given changes; a blank `description` removes it. An
 	archived event is hidden and can't be given to a transaction; those
-	that have it keep it. There is no rename and no delete. Member;
-	`NOT_FOUND` for an id the household doesn't have.
+	that have it keep it. There is no delete. Member; `NOT_FOUND` for
+	an id the household doesn't have.
 	"""
-	updateHouseholdEvent(instanceId: ID!, id: ID!, description: String, archived: Boolean): HouseholdEvent!
+	updateHouseholdEvent(instanceId: ID!, id: ID!, name: String, description: String, archived: Boolean): HouseholdEvent!
 	"""
 	Add a rule: transactions matching `match` get the values in `set`,
 	as source `RULE`. New imports are enriched by the rules as they
@@ -4040,7 +4055,7 @@ type QueryRoot {
 	`uncategorisedSpendCents`, `unconverted` and `needsReviewCount` say
 	what the totals don't yet rest on. Member; refuses another kind.
 	"""
-	householdSpendingSummary(instanceId: ID!, from: String!, to: String!, groupBy: HouseholdSpendingGroupBy! = CATEGORY, filter: HouseholdSpendingFilter! = {accountId: null, category: null, merchantId: null, beneficiaryPersonId: null, event: null}): HouseholdSpendingSummary!
+	householdSpendingSummary(instanceId: ID!, from: String!, to: String!, groupBy: HouseholdSpendingGroupBy! = CATEGORY, filter: HouseholdSpendingFilter! = {accountId: null, category: null, merchantId: null, beneficiaryPersonId: null, eventId: null}): HouseholdSpendingSummary!
 	"""
 	The review queue: transactions with no kind yet, or with a field
 	proposed below `belowConfidence` that nobody has confirmed — oldest

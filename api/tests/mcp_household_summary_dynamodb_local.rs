@@ -48,6 +48,8 @@ struct World {
     instance: String,
     token: String,
     outsider_token: String,
+    /// Event name → id.
+    events: std::collections::HashMap<String, String>,
     everyday: String,
     txns: Vec<Value>,
 }
@@ -74,9 +76,10 @@ async fn world(slug: &str) -> Option<World> {
     let outsider = make_user(&f, &format!("{slug}-outsider"), false).await;
     add_member(&f, &member, &instance, false).await;
     let token = access_token_for(&f, &member).await;
-    // A transaction's event must be one of the household's.
+    // A transaction's event is one of the household's, by id.
+    let mut events = std::collections::HashMap::new();
     for name in ["Japan 2026"] {
-        call_tool(
+        let created = call_tool(
             &f,
             &token,
             "create_household_event",
@@ -84,6 +87,10 @@ async fn world(slug: &str) -> Option<World> {
         )
         .await
         .unwrap();
+        events.insert(
+            name.to_string(),
+            created["event"]["id"].as_str().unwrap().to_string(),
+        );
     }
     let mut everyday = String::new();
     for (name, number, rows) in [
@@ -133,6 +140,7 @@ async fn world(slug: &str) -> Option<World> {
         instance,
         token,
         everyday,
+        events,
         txns,
     })
 }
@@ -213,7 +221,7 @@ async fn spending_is_summarised_and_the_remainder_reported() {
         "propose_household_enrichment",
         json!({"instanceId": w.instance, "proposals": [
             {"txnId": flights, "kind": "SPEND", "category": "travel.flights",
-             "event": "Japan 2026", "confidence": 95},
+             "eventId": w.events["Japan 2026"], "confidence": 95},
             {"txnId": shop, "kind": "SPEND", "category": "food.groceries", "confidence": 95},
             {"txnId": shop_feb, "kind": "SPEND", "category": "food.groceries", "confidence": 95},
             {"txnId": kmart, "kind": "SPEND", "category": "shopping.other",
@@ -316,8 +324,10 @@ async fn spending_is_summarised_and_the_remainder_reported() {
     let by_event = summary(&w, json!({"groupBy": "EVENT"})).await.unwrap();
     assert_eq!(
         groups(&by_event),
-        [key("Japan 2026", 50_000), (None, 19_000)]
+        [key(&w.events["Japan 2026"], 50_000), (None, 19_000)]
     );
+    assert_eq!(by_event["groups"][0]["label"], "Japan 2026");
+    assert_eq!(by_event["groups"][1]["label"], "No event");
 
     // Filters narrow the spending; a shorter range leaves February out.
     let food = summary(&w, json!({"category": "food"})).await.unwrap();
@@ -328,7 +338,9 @@ async fn spending_is_summarised_and_the_remainder_reported() {
     );
     let kmart_only = summary(&w, json!({"merchantId": merchant})).await.unwrap();
     assert_eq!(kmart_only["spendCents"], 5_000);
-    let trip = summary(&w, json!({"event": "Japan 2026"})).await.unwrap();
+    let trip = summary(&w, json!({"eventId": w.events["Japan 2026"]}))
+        .await
+        .unwrap();
     assert_eq!(
         (
             trip["spendCents"].clone(),

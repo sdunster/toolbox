@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<1a45a59c7b92c28f09e0f650d5b70d04>>
+ * @generated SignedSource<<e11fffb8cabb15c9ce84a4b170e8d1ec>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -31,7 +31,7 @@ export type HouseholdReviewPageClearMutation$data = {
     readonly currency: string;
     readonly description: string;
     readonly essential: boolean | null | undefined;
-    readonly event: string | null | undefined;
+    readonly eventId: string | null | undefined;
     readonly financeLink: {
       readonly kind: HouseholdFinanceLinkKind;
       readonly recordId: string;
@@ -234,7 +234,7 @@ v6 = [
         "alias": null,
         "args": null,
         "kind": "ScalarField",
-        "name": "event",
+        "name": "eventId",
         "storageKey": null
       },
       {
@@ -372,12 +372,12 @@ return {
     "selections": (v6/*: any*/)
   },
   "params": {
-    "cacheID": "c1b38680dbf9a1979a225369d122bdb4",
+    "cacheID": "b7862368d779f503a3481f7f1ca70fc3",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageClearMutation",
     "operationKind": "mutation",
-    "text": "mutation HouseholdReviewPageClearMutation(\n  $instanceId: ID!\n  $txnIds: [ID!]!\n) {\n  clearHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
+    "text": "mutation HouseholdReviewPageClearMutation(\n  $instanceId: ID!\n  $txnIds: [ID!]!\n) {\n  clearHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
   }
 };
 })();

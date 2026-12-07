@@ -485,6 +485,15 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn rewrite_household_txn_enrichment(
+        &self,
+        _txn_id: &str,
+        _expected_version: u32,
+        _enrichment: &db::TxnEnrichment,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
     async fn update_household_txn_enrichments(
         &self,
         _writes: &[db::TxnEnrichmentWrite],

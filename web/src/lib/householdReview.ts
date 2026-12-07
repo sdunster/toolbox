@@ -22,7 +22,7 @@ export interface ReviewTxn {
   readonly beneficiaryPersonId: string | null | undefined;
   readonly essential: boolean | null | undefined;
   readonly business: boolean | null | undefined;
-  readonly event: string | null | undefined;
+  readonly eventId: string | null | undefined;
   readonly transferTxnId: string | null | undefined;
   readonly refundOfTxnId: string | null | undefined;
   readonly splits: readonly unknown[];
@@ -57,7 +57,7 @@ export function reviewGroupKey(t: ReviewTxn): string {
     t.beneficiaryPersonId ?? null,
     t.essential ?? null,
     t.business ?? null,
-    t.event ?? null,
+    t.eventId ?? null,
     t.transferTxnId ? "transfer" : null,
     t.refundOfTxnId ? "refund" : null,
     t.financeLink?.kind ?? null,

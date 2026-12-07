@@ -1567,8 +1567,9 @@ pub struct HouseholdEnrichmentValues {
     pub essential: Option<bool>,
     /// For the sole-trader business, not the household.
     pub business: Option<bool>,
-    /// A one-off it belongs to (a trip, a build).
-    pub event: Option<String>,
+    /// The event it belongs to — a one-off such as a trip or a build
+    /// (`householdEvents`).
+    pub event_id: Option<ID>,
 }
 
 /// What ties a transaction to others, and how it is divided up.
@@ -1625,7 +1626,7 @@ pub struct HouseholdTxnSplit {
     pub beneficiary_person_id: Option<ID>,
     pub essential: Option<bool>,
     pub business: Option<bool>,
-    pub event: Option<String>,
+    pub event_id: Option<ID>,
 }
 
 impl From<&db::TxnSplit> for HouseholdTxnSplit {
@@ -1641,7 +1642,7 @@ impl From<&db::TxnSplit> for HouseholdTxnSplit {
             beneficiary_person_id: v.beneficiary_person_id.clone().map(ID),
             essential: v.essential,
             business: v.business,
-            event: v.event.clone(),
+            event_id: v.event_id.clone().map(ID),
         }
     }
 }
@@ -1656,7 +1657,7 @@ impl From<&db::TxnEnrichment> for HouseholdEnrichmentValues {
             beneficiary_person_id: e.beneficiary_person_id.clone().map(ID),
             essential: e.essential,
             business: e.business,
-            event: e.event.clone(),
+            event_id: e.event_id.clone().map(ID),
         }
     }
 }
@@ -1695,7 +1696,8 @@ pub struct HouseholdEnrichmentInput {
     pub beneficiary_person_id: Option<ID>,
     pub essential: Option<bool>,
     pub business: Option<bool>,
-    pub event: Option<String>,
+    /// An event of this household (`householdEvents`), not archived.
+    pub event_id: Option<ID>,
 }
 
 /// One transaction's proposed enrichment.
@@ -1839,12 +1841,11 @@ pub async fn update_merchant<A: App + HasDb>(
 }
 
 /// A one-off a household's transactions can belong to — a trip, a build
-/// (`householdEvents`). A transaction's `event` is one of these, by `name`.
+/// (`householdEvents`). A transaction's `eventId` is one of these.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdEvent {
     pub id: ID,
-    /// What a transaction's `event` holds. Unique in the household ignoring
-    /// case, and never changed.
+    /// Unique in the household, ignoring case.
     pub name: String,
     /// What belongs to it: dates, places, the kinds of transaction.
     pub description: Option<String>,
@@ -1913,8 +1914,9 @@ pub async fn create_event<A: App + HasDb>(
 ) -> Result<HouseholdEvent> {
     use household::event;
     let instance = household_instance(app, instance_id).await?;
+    event::check_room(&instance.household_events).map_err(|e| anyhow!(e))?;
     let name =
-        event::validate_new_name(name, &instance.household_events).map_err(|e| anyhow!(e))?;
+        event::validate_name(name, None, &instance.household_events).map_err(|e| anyhow!(e))?;
     let description = event::validate_description(description).map_err(|e| anyhow!(e))?;
     let now = crate::clock::now_sec();
     let created = db::HouseholdEvent {
@@ -1931,30 +1933,38 @@ pub async fn create_event<A: App + HasDb>(
     Ok(created.into())
 }
 
-/// `updateHouseholdEvent`: only what is given changes — the description (a
-/// blank one removes it) and `archived`. The name can't change:
-/// transactions carry it. `NOT_FOUND` for an id the household doesn't have.
+/// `updateHouseholdEvent`: only what is given changes — the name, the
+/// description (a blank one removes it) and `archived`. Transactions carry
+/// the event's id, so a rename shows on all of them. `NOT_FOUND` for an id
+/// the household doesn't have.
 pub async fn update_event<A: App + HasDb>(
     app: &A,
     instance_id: &str,
     id: &str,
+    name: Option<&str>,
     description: Option<&str>,
     archived: Option<bool>,
 ) -> Result<HouseholdEvent> {
     let instance = household_instance(app, instance_id).await?;
+    let new_name = name
+        .map(|n| household::event::validate_name(n, Some(id), &instance.household_events))
+        .transpose()
+        .map_err(|e| anyhow!(e))?;
     let mut events = instance.household_events.clone();
     let event = events
         .iter_mut()
         .find(|e| e.id == id)
         .ok_or_else(|| ApiError::not_found("HouseholdEvent", id))?;
+    let new_name = new_name.unwrap_or_else(|| event.name.clone());
     let description = match description {
         Some(d) => household::event::validate_description(Some(d)).map_err(|e| anyhow!(e))?,
         None => event.description.clone(),
     };
     let archived = archived.unwrap_or(event.archived);
-    if event.description == description && event.archived == archived {
+    if event.name == new_name && event.description == description && event.archived == archived {
         return Ok(event.clone().into());
     }
+    event.name = new_name;
     event.description = description;
     event.archived = archived;
     event.updated_at = crate::clock::now_sec();
@@ -1972,7 +1982,7 @@ fn raw_patch(v: &HouseholdEnrichmentInput) -> household::enrich::RawPatch<'_> {
         beneficiary_person_id: v.beneficiary_person_id.as_ref().map(|i| i.as_str()),
         essential: v.essential,
         business: v.business,
-        event: v.event.as_deref(),
+        event_id: v.event_id.as_ref().map(|i| i.as_str()),
     }
 }
 
@@ -1989,8 +1999,8 @@ async fn check_patch_refs<A: App + HasDb>(
         v.dedup();
         v
     };
-    for name in wanted(|p| p.event.as_ref()) {
-        household::event::check_assignable(&name, &instance.household_events)
+    for id in wanted(|p| p.event_id.as_ref()) {
+        household::event::check_assignable(&id, &instance.household_events)
             .map_err(|e| anyhow!(e))?;
     }
     let merchant_ids = wanted(|p| p.merchant_id.as_ref());
@@ -3163,7 +3173,8 @@ pub struct HouseholdSpendingFilter {
     pub category: Option<String>,
     pub merchant_id: Option<ID>,
     pub beneficiary_person_id: Option<ID>,
-    pub event: Option<String>,
+    /// An event of this household; an id it doesn't have is refused.
+    pub event_id: Option<ID>,
 }
 
 /// `householdSpendingSummary`: a period's spending, grouped one way.
@@ -3198,8 +3209,13 @@ pub async fn spending_summary<A: App + HasDb>(
         category: category_filter,
         merchant_id: filter.merchant_id.as_ref().map(|i| i.to_string()),
         beneficiary_person_id: filter.beneficiary_person_id.as_ref().map(|i| i.to_string()),
-        event: text(&filter.event).map(str::to_string),
+        event_id: filter.event_id.as_ref().map(|i| i.to_string()),
     };
+    if let Some(id) = &pure_filter.event_id
+        && !instance.household_events.iter().any(|e| &e.id == id)
+    {
+        return Err(anyhow!("eventId {id:?} is not an event of this household"));
+    }
     let txns = live_txns_in_range(
         app,
         &instance,
@@ -3282,6 +3298,11 @@ pub async fn spending_summary<A: App + HasDb>(
             .into_iter()
             .map(|a| (a.id, a.fields.name))
             .collect(),
+        HouseholdSpendingGroupBy::Event => instance
+            .household_events
+            .iter()
+            .map(|e| (e.id.clone(), e.name.clone()))
+            .collect(),
         _ => Default::default(),
     };
     let label = |key: &Option<String>| -> String {
@@ -3308,10 +3329,9 @@ pub async fn spending_summary<A: App + HasDb>(
                 .unwrap_or_else(|| k.clone()),
             HouseholdSpendingGroupBy::Merchant
             | HouseholdSpendingGroupBy::Beneficiary
-            | HouseholdSpendingGroupBy::Account => {
-                names.get(k).cloned().unwrap_or_else(|| k.clone())
-            }
-            HouseholdSpendingGroupBy::Month | HouseholdSpendingGroupBy::Event => k.clone(),
+            | HouseholdSpendingGroupBy::Account
+            | HouseholdSpendingGroupBy::Event => names.get(k).cloned().unwrap_or_else(|| k.clone()),
+            HouseholdSpendingGroupBy::Month => k.clone(),
         }
     };
     Ok(HouseholdSpendingSummary {
@@ -3445,7 +3465,7 @@ impl From<db::HouseholdRule> for HouseholdRule {
                 beneficiary_person_id: f.set.beneficiary_person_id.map(ID),
                 essential: f.set.essential,
                 business: f.set.business,
-                event: f.set.event,
+                event_id: f.set.event_id.map(ID),
             },
             created_at: r.created_at as i64,
             updated_at: r.updated_at as i64,

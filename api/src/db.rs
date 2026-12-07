@@ -1196,8 +1196,12 @@ pub struct EnrichmentPatch {
     pub essential: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub business: Option<bool>,
+    /// A [`HouseholdEvent`]'s id.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
+    pub event_id: Option<String>,
+    /// See [`TxnEnrichment::legacy_event_name`].
+    #[serde(rename = "event", skip_serializing_if = "Option::is_none")]
+    pub legacy_event_name: Option<String>,
 }
 
 /// Which transactions a [`HouseholdRule`] applies to: every condition
@@ -1274,10 +1278,16 @@ pub struct TxnEnrichment {
     pub essential: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub business: Option<bool>,
-    /// A one-off it belongs to (a trip, a build), so it can be left out of
-    /// baseline spending.
+    /// The [`HouseholdEvent`] (by id) it belongs to — a one-off such as a
+    /// trip or a build — so it can be left out of baseline spending.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
+    pub event_id: Option<String>,
+    /// Before events had ids, a transaction stored its event's *name* under
+    /// `event`. Read (and written back unchanged) so rows and history from
+    /// then still load; nothing but `household::event::migrate_names` —
+    /// `cli household migrate-events` — looks at it, and no write sets it.
+    #[serde(rename = "event", skip_serializing_if = "Option::is_none")]
+    pub legacy_event_name: Option<String>,
     /// The other side of a transfer between two of the household's accounts
     /// (`household::links`): each side names the other.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1376,13 +1386,13 @@ pub const MAX_HOUSEHOLD_EVENTS: usize = 200;
 pub const MAX_HOUSEHOLD_EVENT_DESCRIPTION_LEN: usize = 500;
 
 /// A one-off a household's transactions can belong to (a trip, a build), so
-/// it can be left out of baseline spending. **A transaction names its event
-/// by `name`** (the `event` string in its enrichment), so the name is the
-/// key: unique in the household ignoring case, and never changed. The
-/// `description` is free text saying what belongs — dates, places, the kinds
-/// of transaction. There is no delete: `archived` (only ever `true` in the
-/// JSON) hides it and stops new transactions being given it. `id` is a
-/// nanoid, unique within the instance. See CLAUDE.md's "Household" entry.
+/// it can be left out of baseline spending. A transaction names its event
+/// by `id` (`event_id` in its enrichment) — a nanoid, unique within the
+/// instance — so the `name` can change; names are unique in the household
+/// ignoring case. The `description` is free text saying what belongs —
+/// dates, places, the kinds of transaction. There is no delete: `archived`
+/// (only ever `true` in the JSON) hides it and stops new transactions being
+/// given it. See CLAUDE.md's "Household" entry.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HouseholdEvent {
     pub id: String,
@@ -3953,7 +3963,16 @@ pub trait Handler: Sync {
         enrichment: &TxnEnrichment,
         event: &HouseholdEnrichmentEvent,
     ) -> impl Future<Output = Result<bool>> + Send;
-    /// A transaction's enrichment history, newest first.
+    /// Replace a transaction's enrichment **without a history row**,
+    /// conditioned on `expected_version` like the above. For a data
+    /// migration that changes how values are stored, not what they are
+    /// (`cli household migrate-events`) — never for a change of meaning.
+    fn rewrite_household_txn_enrichment(
+        &self,
+        txn_id: &str,
+        expected_version: u32,
+        enrichment: &TxnEnrichment,
+    ) -> impl Future<Output = Result<bool>> + Send;
     /// The same for several transactions at once, all or nothing — what a
     /// link between two transactions needs. `false` when any has moved on.
     fn update_household_txn_enrichments(

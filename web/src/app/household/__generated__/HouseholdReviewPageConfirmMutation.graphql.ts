@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<ac312cf468c0ef0af53e8aca0ad0969c>>
+ * @generated SignedSource<<3311c5c3703e87f883e49cd0c8c3db46>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -19,7 +19,7 @@ export type HouseholdEnrichmentConfirmation = {
   category?: string | null | undefined;
   clear?: ReadonlyArray<HouseholdEnrichmentField>;
   essential?: boolean | null | undefined;
-  event?: string | null | undefined;
+  eventId?: string | null | undefined;
   kind?: HouseholdTxnKind | null | undefined;
   merchantId?: string | null | undefined;
   tags?: ReadonlyArray<string> | null | undefined;
@@ -44,7 +44,7 @@ export type HouseholdReviewPageConfirmMutation$data = {
       readonly currency: string;
       readonly description: string;
       readonly essential: boolean | null | undefined;
-      readonly event: string | null | undefined;
+      readonly eventId: string | null | undefined;
       readonly financeLink: {
         readonly kind: HouseholdFinanceLinkKind;
         readonly recordId: string;
@@ -254,7 +254,7 @@ v7 = [
             "alias": null,
             "args": null,
             "kind": "ScalarField",
-            "name": "event",
+            "name": "eventId",
             "storageKey": null
           },
           {
@@ -401,12 +401,12 @@ return {
     "selections": (v7/*: any*/)
   },
   "params": {
-    "cacheID": "225f04004e5c71ff9d7f193399b3bc13",
+    "cacheID": "90c2c68b19003348135f184fa51c4b8e",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageConfirmMutation",
     "operationKind": "mutation",
-    "text": "mutation HouseholdReviewPageConfirmMutation(\n  $instanceId: ID!\n  $confirmations: [HouseholdEnrichmentConfirmation!]!\n) {\n  confirmHouseholdEnrichment(instanceId: $instanceId, confirmations: $confirmations) {\n    transaction {\n      id\n      accountId\n      postedDate\n      amountCents\n      currency\n      description\n      balanceAfterCents\n      bankTxnType\n      bankCategory\n      bankMerchant\n      kind\n      category\n      merchantId\n      tags\n      beneficiaryPersonId\n      essential\n      business\n      event\n      transferTxnId\n      refundOfTxnId\n      refundedByTxnIds\n      splits {\n        amountCents\n        note\n        category\n        business\n      }\n      financeLink {\n        kind\n        recordId\n      }\n      provenance {\n        field\n        source\n        confidence\n        confirmed\n      }\n      followUp {\n        note\n        flaggedAt\n      }\n    }\n  }\n}\n"
+    "text": "mutation HouseholdReviewPageConfirmMutation(\n  $instanceId: ID!\n  $confirmations: [HouseholdEnrichmentConfirmation!]!\n) {\n  confirmHouseholdEnrichment(instanceId: $instanceId, confirmations: $confirmations) {\n    transaction {\n      id\n      accountId\n      postedDate\n      amountCents\n      currency\n      description\n      balanceAfterCents\n      bankTxnType\n      bankCategory\n      bankMerchant\n      kind\n      category\n      merchantId\n      tags\n      beneficiaryPersonId\n      essential\n      business\n      eventId\n      transferTxnId\n      refundOfTxnId\n      refundedByTxnIds\n      splits {\n        amountCents\n        note\n        category\n        business\n      }\n      financeLink {\n        kind\n        recordId\n      }\n      provenance {\n        field\n        source\n        confidence\n        confirmed\n      }\n      followUp {\n        note\n        flaggedAt\n      }\n    }\n  }\n}\n"
   }
 };
 })();

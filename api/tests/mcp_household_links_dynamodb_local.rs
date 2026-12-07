@@ -48,6 +48,8 @@ struct World {
     instance: String,
     token: String,
     outsider_token: String,
+    /// Event name → id.
+    events: std::collections::HashMap<String, String>,
     txns: Vec<Value>,
 }
 
@@ -76,9 +78,10 @@ async fn world(slug: &str) -> Option<World> {
     let outsider = make_user(&f, &format!("{slug}-outsider"), false).await;
     add_member(&f, &member, &instance, false).await;
     let token = access_token_for(&f, &member).await;
-    // A transaction's event must be one of the household's.
+    // A transaction's event is one of the household's, by id.
+    let mut events = std::collections::HashMap::new();
     for name in ["Trip"] {
-        call_tool(
+        let created = call_tool(
             &f,
             &token,
             "create_household_event",
@@ -86,6 +89,10 @@ async fn world(slug: &str) -> Option<World> {
         )
         .await
         .unwrap();
+        events.insert(
+            name.to_string(),
+            created["event"]["id"].as_str().unwrap().to_string(),
+        );
     }
     for (name, number, rows) in [
         ("Everyday", "111111111", EVERYDAY),
@@ -130,6 +137,7 @@ async fn world(slug: &str) -> Option<World> {
         f,
         instance,
         token,
+        events,
         txns,
     })
 }
@@ -255,7 +263,7 @@ async fn transfers_are_suggested_linked_and_unlinked() {
         &w,
         "propose_household_enrichment",
         json!({"instanceId": w.instance, "proposals": [
-            {"txnId": out, "kind": "SPEND", "event": "Trip", "confidence": 99}]}),
+            {"txnId": out, "kind": "SPEND", "eventId": w.events["Trip"], "confidence": 99}]}),
     )
     .await
     .unwrap()["results"][0]

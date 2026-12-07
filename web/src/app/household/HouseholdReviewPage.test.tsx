@@ -46,7 +46,7 @@ function txn(id: string, over: Record<string, unknown> = {}) {
     beneficiaryPersonId: null,
     essential: null,
     business: null,
-    event: null,
+    eventId: null,
     transferTxnId: null,
     refundOfTxnId: null,
     refundedByTxnIds: [],
@@ -90,6 +90,7 @@ function pageData(over: Record<string, unknown> = {}) {
     householdMerchants: [
       { __typename: "HouseholdMerchant", id: "m-acme", name: "Acme" },
     ],
+    householdEvents: [],
     householdCategories: [
       { id: "food.groceries", label: "Groceries" },
       { id: "income.salary", label: "Salary" },

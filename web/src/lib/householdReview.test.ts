@@ -20,7 +20,7 @@ function txn(over: Partial<ReviewTxn> & { id: string }): ReviewTxn {
     beneficiaryPersonId: null,
     essential: null,
     business: null,
-    event: null,
+    eventId: null,
     transferTxnId: null,
     refundOfTxnId: null,
     splits: [],
@@ -71,7 +71,7 @@ describe("reviewGroupKey", () => {
     for (const other of [
       txn({ id: "b", category: "food.eating_out" }),
       txn({ id: "b", merchantId: "m1" }),
-      txn({ id: "b", event: "Build" }),
+      txn({ id: "b", eventId: "ev1" }),
       txn({ id: "b", essential: false }),
       txn({ id: "b", transferTxnId: "t9" }),
       txn({ id: "b", financeLink: { kind: "EXPENSE" } }),

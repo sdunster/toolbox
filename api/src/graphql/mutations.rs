@@ -4699,10 +4699,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
 
     /// Add an event — a one-off (a trip, a build) transactions can belong
     /// to, so it can be left out of baseline spending. A transaction's
-    /// `event` must name one. Names are unique in the household, ignoring
-    /// case, and can't be changed afterwards; `description` says what
-    /// belongs (dates, places, kinds of transaction). Member; refuses
-    /// another kind.
+    /// `eventId` names one. Names are unique in the household, ignoring
+    /// case; `description` says what belongs (dates, places, kinds of
+    /// transaction). Member; refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_event(
         &self,
@@ -4719,16 +4718,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         .await
     }
 
-    /// Change an event's description and whether it is archived. Only
-    /// what is given changes; a blank `description` removes it. An
+    /// Change an event's name, description and whether it is archived.
+    /// Only what is given changes; a blank `description` removes it. An
     /// archived event is hidden and can't be given to a transaction; those
-    /// that have it keep it. There is no rename and no delete. Member;
-    /// `NOT_FOUND` for an id the household doesn't have.
+    /// that have it keep it. There is no delete. Member; `NOT_FOUND` for
+    /// an id the household doesn't have.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn update_household_event(
         &self,
         instance_id: ID,
         id: ID,
+        name: Option<String>,
         description: Option<String>,
         archived: Option<bool>,
     ) -> Result<HouseholdEvent> {
@@ -4736,6 +4736,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             &*self.app,
             instance_id.as_str(),
             id.as_str(),
+            name.as_deref(),
             description.as_deref(),
             archived,
         )

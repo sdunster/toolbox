@@ -22,7 +22,7 @@ use crate::db::{EnrichmentSource, FieldProvenance, TxnEnrichment, TxnKind};
 pub const MAX_TAGS: usize = 10;
 /// Longest tag.
 pub const MAX_TAG_LEN: usize = 40;
-/// Longest event name.
+/// Longest event name (`household::event`).
 pub const MAX_EVENT_LEN: usize = 60;
 /// Most transactions in one propose/confirm call.
 pub const MAX_BATCH: usize = 50;
@@ -105,7 +105,7 @@ impl Patch {
                 Field::Beneficiary => self.beneficiary_person_id.is_some(),
                 Field::Essential => self.essential.is_some(),
                 Field::Business => self.business.is_some(),
-                Field::Event => self.event.is_some(),
+                Field::Event => self.event_id.is_some(),
                 // Links and splits are never part of a patch.
                 Field::Transfer | Field::Refund | Field::Splits | Field::Finance => false,
             })
@@ -122,7 +122,7 @@ impl Patch {
             Field::Beneficiary => self.beneficiary_person_id = from.beneficiary_person_id.clone(),
             Field::Essential => self.essential = from.essential,
             Field::Business => self.business = from.business,
-            Field::Event => self.event = from.event.clone(),
+            Field::Event => self.event_id = from.event_id.clone(),
             Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
         }
     }
@@ -138,7 +138,7 @@ pub struct RawPatch<'a> {
     pub beneficiary_person_id: Option<&'a str>,
     pub essential: Option<bool>,
     pub business: Option<bool>,
-    pub event: Option<&'a str>,
+    pub event_id: Option<&'a str>,
 }
 
 /// Trim, lowercase and de-duplicate tags (order kept).
@@ -200,15 +200,6 @@ pub fn validate_patch(raw: &RawPatch<'_>) -> Result<Patch, String> {
             Some(t)
         }
     };
-    let event = text(raw.event, "event")?;
-    if event
-        .as_ref()
-        .is_some_and(|e| e.chars().count() > MAX_EVENT_LEN)
-    {
-        return Err(format!(
-            "event cannot be longer than {MAX_EVENT_LEN} characters"
-        ));
-    }
     Ok(Patch {
         kind: raw.kind,
         category,
@@ -217,7 +208,8 @@ pub fn validate_patch(raw: &RawPatch<'_>) -> Result<Patch, String> {
         beneficiary_person_id: text(raw.beneficiary_person_id, "beneficiaryPersonId")?,
         essential: raw.essential,
         business: raw.business,
-        event,
+        event_id: text(raw.event_id, "eventId")?,
+        legacy_event_name: None,
     })
 }
 
@@ -231,7 +223,7 @@ pub fn is_set(e: &TxnEnrichment, field: Field) -> bool {
         Field::Beneficiary => e.beneficiary_person_id.is_some(),
         Field::Essential => e.essential.is_some(),
         Field::Business => e.business.is_some(),
-        Field::Event => e.event.is_some(),
+        Field::Event => e.event_id.is_some(),
         Field::Transfer => e.transfer_txn_id.is_some(),
         Field::Refund => e.refund_of_txn_id.is_some(),
         Field::Splits => !e.splits.is_empty(),
@@ -260,7 +252,7 @@ fn set(e: &mut TxnEnrichment, field: Field, p: &Patch) {
         Field::Beneficiary => e.beneficiary_person_id = p.beneficiary_person_id.clone(),
         Field::Essential => e.essential = p.essential,
         Field::Business => e.business = p.business,
-        Field::Event => e.event = p.event.clone(),
+        Field::Event => e.event_id = p.event_id.clone(),
         // Set by `household::links` only; a patch never carries them.
         Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
     }
@@ -526,14 +518,14 @@ mod tests {
         let p = validate_patch(&RawPatch {
             category: Some(" Food.Groceries "),
             tags: Some(&tags),
-            event: Some("  Japan 2026 "),
+            event_id: Some("  Japan 2026 "),
             merchant_id: Some(" m1 "),
             ..Default::default()
         })
         .unwrap();
         assert_eq!(p.category.as_deref(), Some("food.groceries"));
         assert_eq!(p.tags, Some(vec!["jetty build".to_string()]));
-        assert_eq!(p.event.as_deref(), Some("Japan 2026"));
+        assert_eq!(p.event_id.as_deref(), Some("Japan 2026"));
         assert_eq!(p.merchant_id.as_deref(), Some("m1"));
         assert_eq!(
             p.fields(),
@@ -550,7 +542,7 @@ mod tests {
             ..Default::default()
         }));
         assert!(bad(RawPatch {
-            event: Some(""),
+            event_id: Some(""),
             ..Default::default()
         }));
         assert!(bad(RawPatch {
@@ -565,11 +557,6 @@ mod tests {
         let many: Vec<String> = (0..=MAX_TAGS).map(|i| format!("t{i}")).collect();
         assert!(bad(RawPatch {
             tags: Some(&many),
-            ..Default::default()
-        }));
-        let long_event = "e".repeat(MAX_EVENT_LEN + 1);
-        assert!(bad(RawPatch {
-            event: Some(&long_event),
             ..Default::default()
         }));
     }
@@ -637,7 +624,7 @@ mod tests {
             &ruled.enrichment,
             &Patch {
                 kind: Some(TxnKind::Spend),
-                event: Some("Trip".into()),
+                event_id: Some("Trip".into()),
                 ..Default::default()
             },
             99,
@@ -699,7 +686,7 @@ mod tests {
             &Patch {
                 kind: Some(TxnKind::Spend),
                 category: Some("food.groceries".into()),
-                event: Some("Trip".into()),
+                event_id: Some("Trip".into()),
                 tags: Some(vec!["a".into()]),
                 ..Default::default()
             },
@@ -728,7 +715,7 @@ mod tests {
                 Field::Event
             ]
         );
-        assert_eq!(e.event, None);
+        assert_eq!(e.event_id, None);
         assert!(!e.prov.contains_key("event"));
         assert_eq!(e.category.as_deref(), Some("food.alcohol"));
         assert_eq!(e.prov["category"].source, S::Human);
@@ -745,7 +732,7 @@ mod tests {
             apply_confirmation(
                 &e,
                 &Patch {
-                    event: Some("x".into()),
+                    event_id: Some("x".into()),
                     ..Default::default()
                 },
                 &[Field::Event]

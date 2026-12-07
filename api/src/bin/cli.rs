@@ -146,6 +146,15 @@ enum HouseholdCmd {
         #[arg(long = "file", required = true)]
         files: Vec<PathBuf>,
     },
+    /// Move a household's transactions from naming their event to carrying
+    /// its id — for rows written before events were records with ids. An
+    /// event record is created for any name that has none (matched ignoring
+    /// case). Safe to repeat. `--dry-run` reports what it would do.
+    MigrateEvents {
+        /// The household instance (id or slug).
+        #[arg(long)]
+        instance: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -896,6 +905,31 @@ async fn run_household(db: &impl Handler, cmd: HouseholdCmd, dry_run: bool) -> R
                 let storage = toolbox::mockstorage::Storage::from_env();
                 import_statements(db, &storage, &instance, account.as_deref(), &files, dry_run)
                     .await?;
+            }
+        }
+        HouseholdCmd::MigrateEvents { instance } => {
+            let instance_id = db::resolve_instance_id(db, &instance).await?;
+            let instance_rec = db
+                .get_instances(&[&instance_id])
+                .await?
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(|| anyhow!("no instance with id {instance_id}"))?;
+            db::require_instance_kind(&instance_rec, InstanceKind::Household)
+                .map_err(|e| anyhow!(e))?;
+            let out =
+                toolbox::household::event::migrate_stored_names(db, &instance_rec, dry_run).await?;
+            let tag = if dry_run { "[dry-run] " } else { "" };
+            for (name, id, created, count) in &out.names {
+                println!(
+                    "{tag}{name:?} → event {id}{}: {count} transactions",
+                    if *created { " (created)" } else { "" }
+                );
+            }
+            println!("{tag}{} transactions rewritten", out.rewritten);
+            for id in &out.rules_with_names {
+                println!("warning: rule {id} still names an event; set its eventId by hand");
             }
         }
         HouseholdCmd::FxImport { instance, file } => {

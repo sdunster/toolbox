@@ -191,10 +191,10 @@ fn balance_check_schema() -> Value {
 /// The fields every transaction tool returns.
 const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
     balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo \
-    kind category merchantId tags beneficiaryPersonId essential business event \
+    kind category merchantId tags beneficiaryPersonId essential business eventId \
     transferTxnId refundOfTxnId refundedByTxnIds \
     splits { amountCents note kind category merchantId tags beneficiaryPersonId essential \
-    business event } \
+    business eventId } \
     financeLink { instanceId kind recordId } \
     provenance { field source confidence confirmed ruleId } \
     followUp { note flaggedAt }";
@@ -236,7 +236,7 @@ const EVENT_FIELDS: &str = "id name description archived createdAt updatedAt";
 const RULE_FIELDS: &str = "id name priority disabled createdAt updatedAt \
     match { descriptionContains bankTxnType bankCategory accountId amountMinCents \
     amountMaxCents } \
-    set { kind category merchantId tags beneficiaryPersonId essential business event }";
+    set { kind category merchantId tags beneficiaryPersonId essential business eventId }";
 
 /// A rule's `match`, as input and (with nulls) as output.
 fn rule_match_schema() -> Value {
@@ -354,7 +354,7 @@ const SPENDING_FILTERS: [&str; 5] = [
     "category",
     "merchantId",
     "beneficiaryPersonId",
-    "event",
+    "eventId",
 ];
 
 /// What a link tool returns.
@@ -390,10 +390,9 @@ fn enrichment_props() -> serde_json::Map<String, Value> {
             (false) spending." },
         "business": { "type": "boolean", "description": "For the sole-trader business \
             rather than the household." },
-        "event": { "type": "string", "description": "A one-off it belongs to (a trip, a \
-            build), so it can be left out of baseline spending: the exact `name` of one of \
-            list_household_events (create_household_event adds one). Any other value is \
-            refused." },
+        "eventId": { "type": "string", "description": "The one-off it belongs to (a trip, \
+            a build), so it can be left out of baseline spending: an id from \
+            list_household_events (create_household_event adds one)." },
     });
     match props {
         Value::Object(m) => m,
@@ -491,7 +490,8 @@ fn txn_schema() -> Value {
             "beneficiaryPersonId": opt_str,
             "essential": { "type": ["boolean", "null"] },
             "business": { "type": ["boolean", "null"] },
-            "event": opt_str,
+            "eventId": { "type": ["string", "null"], "description": "An id from \
+                list_household_events." },
             "transferTxnId": { "type": ["string", "null"], "description": "The other side of \
                 a linked transfer between two household accounts." },
             "refundOfTxnId": { "type": ["string", "null"], "description": "On a refund: the \
@@ -925,8 +925,8 @@ pub fn catalogue() -> Vec<Value> {
                 a build, a funeral) a transaction can belong to so it is left out of baseline \
                 spending. Each has a `description` saying what belongs to it - dates, places, \
                 the kinds of transaction - READ IT before giving a transaction an event. A \
-                transaction's `event` is an event's exact `name`. Archived events are listed \
-                only when `includeArchived` is true. Any member can read.",
+                transaction's `eventId` is an event's `id`. Archived events are listed only \
+                when `includeArchived` is true. Any member can read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -944,8 +944,7 @@ pub fn catalogue() -> Vec<Value> {
             "description": "Add an event to a HOUSEHOLD instance: a one-off (a trip, a build) \
                 whose spending is left out of the baseline. Only at the user's request or with \
                 their agreement - call list_household_events first and reuse one that exists. \
-                The name is what transactions carry: unique in the household ignoring case, and \
-                it CANNOT be changed afterwards. Put what belongs to the event in \
+                Names are unique in the household, ignoring case. Put what belongs to the event in \
                 `description` (dates, places, who, the kinds of transaction), so transactions \
                 can be matched to it later. Any member. Sends no email.",
             "inputSchema": {
@@ -964,15 +963,17 @@ pub fn catalogue() -> Vec<Value> {
         json!({
             "name": "update_household_event",
             "title": "Change an event",
-            "description": "Change a household event's description, or archive it. Only the \
-                fields you pass change; an empty `description` removes it. An archived event \
-                is hidden and can no longer be given to a transaction, but those that have it \
-                keep it. An event can't be renamed or deleted. Any member. Sends no email.",
+            "description": "Rename a household event, change its description, or archive it. \
+                Only the fields you pass change; an empty `description` removes it. Every \
+                transaction in the event shows the new name. An archived event is hidden and \
+                can no longer be given to a transaction, but those that have it keep it. An \
+                event can't be deleted. Any member. Sends no email.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "instanceId": { "type": "string" },
                     "id": { "type": "string" },
+                    "name": { "type": "string", "description": "At most 60 characters." },
                     "description": { "type": "string", "description": "At most 500 \
                         characters; replaces the whole description." },
                     "archived": { "type": "boolean" },
@@ -1582,7 +1583,8 @@ pub fn catalogue() -> Vec<Value> {
                         (food.groceries) or a group (food)." },
                     "merchantId": { "type": "string" },
                     "beneficiaryPersonId": { "type": "string" },
-                    "event": { "type": "string" },
+                    "eventId": { "type": "string", "description": "An id from \
+                        list_household_events." },
                 },
                 "required": ["instanceId", "from", "to"],
             },
@@ -2024,9 +2026,10 @@ where
                 return Some(missing_argument("instanceId/id"));
             };
             let doc = format!(
-                "mutation McpUpdateEvent($instanceId: ID!, $id: ID!, $description: String, \
-                 $archived: Boolean) {{ updateHouseholdEvent(instanceId: $instanceId, id: $id, \
-                 description: $description, archived: $archived) {{ {EVENT_FIELDS} }} }}"
+                "mutation McpUpdateEvent($instanceId: ID!, $id: ID!, $name: String, \
+                 $description: String, $archived: Boolean) {{ updateHouseholdEvent(instanceId: \
+                 $instanceId, id: $id, name: $name, description: $description, archived: \
+                 $archived) {{ {EVENT_FIELDS} }} }}"
             );
             rename(
                 ctx.run(
@@ -2034,6 +2037,7 @@ where
                     json!({
                         "instanceId": instance_id,
                         "id": id,
+                        "name": arguments.get("name"),
                         "description": arguments.get("description"),
                         "archived": arguments.get("archived"),
                     }),
@@ -2181,7 +2185,7 @@ where
             let doc = "query McpEnrichmentHistory($txnId: ID!) { \
                 householdEnrichmentHistory(txnId: $txnId) { id createdAt action source \
                 confidence fields after { kind category merchantId tags beneficiaryPersonId \
-                essential business event } linksAfter { transferTxnId refundOfTxnId \
+                essential business eventId } linksAfter { transferTxnId refundOfTxnId \
                 refundedByTxnIds splits { amountCents note category } } } }";
             rename(
                 ctx.run(doc, json!({ "txnId": txn_id })).await,

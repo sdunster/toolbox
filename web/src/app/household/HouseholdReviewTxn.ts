@@ -29,7 +29,7 @@ export const householdReviewTxnFragment = graphql`
     beneficiaryPersonId
     essential
     business
-    event
+    eventId
     transferTxnId
     refundOfTxnId
     refundedByTxnIds

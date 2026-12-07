@@ -770,7 +770,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     is one JSON attribute (`enrichment`, absent while empty, `db::TxnEnrichment`) — `kind`
     (`db::TxnKind`: only `spend`, net of `refund`, is spending; a `transfer` never is),
     `category`, `merchant_id`, `tags`, `beneficiary_person_id` (absent = the household),
-    `essential`, `business`, `event` — plus **provenance per field** (`prov`: source `rule` |
+    `essential`, `business`, `event_id` — plus **provenance per field** (`prov`: source `rule` |
     `llm` | `human`, confidence 0–100, `confirmed`). Two writes, both pure functions over the
     row: `proposeHouseholdEnrichment` (`apply_proposal`, source `llm`, what an MCP client
     suggests) and `confirmHouseholdEnrichment` (`apply_confirmation`, a person's decision: the
@@ -787,26 +787,32 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     or removing one needs a `RENAMED` entry so `category::canonical` keeps reading stored ids.
     Merchants (`household_merchant`) are per instance, names unique ignoring case, renamed but
     never deleted.
-  - **Events (`household/event.rs`): the one-offs a transaction's `event` can name, as records.**
+  - **Events (`household/event.rs`): the one-offs a transaction can belong to, as records.**
     A trip, a build, a funeral — spending left out of the baseline. An event is an entry in a
     JSON list on the instance row (`household_events`, `db::HouseholdEvent`, at most
     `db::MAX_HOUSEHOLD_EVENTS`), written by `set_household_events` conditioned on the list the
-    caller read (`CONFLICT` otherwise, the brands pattern — no table). It has a `name` and a
-    free-text `description` (≤ 500 characters) saying what belongs to it — dates, places, the
-    kinds of transaction — which is what an AI client reads to allocate transactions.
-    **A transaction still stores the event's name, not an id**, so the name is the key: unique
-    in the household ignoring case, **never renamed**, and there is no delete — `archived`
-    hides an event and stops it being given out, while rows that have it keep it.
-    **Every value given must be an existing, unarchived event spelled exactly**
+    caller read (`CONFLICT` otherwise, the brands pattern — no table). It has a `name` (unique
+    in the household ignoring case) and a free-text `description` (≤ 500 characters) saying
+    what belongs to it — dates, places, the kinds of transaction — which is what an AI client
+    reads to allocate transactions. **A transaction carries the event's id** (`event_id` in
+    its enrichment, a split part and a rule's `set` likewise), so an event can be renamed;
+    there is no delete — `archived` hides one and stops it being given out, while rows that
+    have it keep it. **Every id given must be an unarchived event of the household**
     (`event::check_assignable`, called from `check_patch_refs`, which proposals,
-    confirmations, split parts and rules all pass through); a near-miss in case is refused
-    with the right name, never corrected, because totals group by the string. A confirmation
-    that gives no event doesn't re-check the one already there. `createHouseholdEvent`/
-    `updateHouseholdEvent` (only what is passed changes; a blank description removes it) and
-    `householdEvents` are any member's; MCP `list_household_events`,
-    `create_household_event` (only with the user's agreement), `update_household_event`.
-    Transactions enriched before events were records keep whatever string they had: create
-    the event under that exact name to keep using it.
+    confirmations, split parts and rules all pass through); a confirmation that gives no
+    event doesn't re-check the one already there. The summary groups and filters by id and
+    labels a group with the event's name. `createHouseholdEvent`/`updateHouseholdEvent` (only
+    what is passed changes; a blank description removes it) and `householdEvents` are any
+    member's; MCP `list_household_events`, `create_household_event` (only with the user's
+    agreement), `update_household_event`.
+    **Before events had ids a transaction stored its event's name** under `event` in the
+    enrichment JSON. `TxnEnrichment::legacy_event_name` still reads that key (and writes it
+    back unchanged) so old rows and the append-only history load; nothing else looks at it.
+    `cli household migrate-events --instance …` (`event::migrate_stored_names`) moves every
+    such row onto the id, creating an event for a name with no record, through
+    `rewrite_household_txn_enrichment` — a versioned write with **no history row**, for
+    exactly this kind of change of representation and nothing else. Don't reuse the JSON key
+    `event` for anything new.
   - **Rules (`household/rules.rs`, `{prefix}_household_rule`): "transactions like this mean
     that", applied by code.** A rule is a matcher (`db::RuleMatch` — description contains, the
     bank's own type or category, account, amount bounds; every condition given must hold, and

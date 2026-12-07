@@ -88,10 +88,10 @@ instance record, so projecting more into the index would just be wasted storage.
   at most `db::MAX_BRANDS` (20), absent when empty. The finance settings above are the default
   brand and are not in it. Written whole by `set_brands`, conditioned exactly like
   `broadcast_senders`. See CLAUDE.md's "Brands" entry.
-- `household_events` (S) — household instances only: JSON list of the one-offs a transaction's
-  `event` can name (`db::HouseholdEvent` — `id`, `name`, optional `description`, `archived` only
+- `household_events` (S) — household instances only: JSON list of the one-offs a transaction
+  can belong to (`db::HouseholdEvent` — `id`, `name`, optional `description`, `archived` only
   ever `true`, `created_at`, `updated_at`), absent when empty. A transaction's enrichment holds
-  an event's `name`, so names are unique ignoring case and never change. Written whole by
+  an event's `id` (`event_id`); names are unique ignoring case. Written whole by
   `set_household_events`, conditioned exactly like `brands`.
 - `deleted` (Bool) — soft-delete marker, same omit convention: only ever
   written `true`; absent means active. Set/cleared only via
@@ -754,7 +754,7 @@ date, and an account's nearest transaction before/after a date (reconciliation).
   the fingerprint (identical same-day rows).
 - `batch_id` (S), `line_no` (N) — the import that first wrote it, and where.
 - `enrichment` (S, JSON, absent while empty) — what the transaction means: `kind`, `category`,
-  `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `event`, and `prov`
+  `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `event_id` (a `household_events` id; a row written before events had ids has the event's name under `event` instead, until `cli household migrate-events` moves it), and `prov`
   (per field: `source` `rule`|`llm`|`human`, `confidence` 0–100, `confirmed`, and `rule_id` when a
   rule set it). It also holds the row's links (`household::links`), each absent when unset:
   `transfer_txn_id` (the other side of a transfer; that row names this one), `refund_of_txn_id`

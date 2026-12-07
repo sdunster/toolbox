@@ -50,6 +50,10 @@ const householdReviewPageQuery = graphql`
       id
       name
     }
+    householdEvents(instanceId: $instanceId, includeArchived: true) {
+      id
+      name
+    }
     householdCategories {
       id
       label
@@ -83,6 +87,7 @@ interface Names {
   account: ReadonlyMap<string, string>;
   person: ReadonlyMap<string, string>;
   merchant: ReadonlyMap<string, string>;
+  event: ReadonlyMap<string, string>;
   category: ReadonlyMap<string, string>;
 }
 
@@ -105,7 +110,7 @@ function Meaning({ t, names }: { t: Txn; names: Names }) {
     t.beneficiaryPersonId
       ? `For ${names.person.get(t.beneficiaryPersonId) ?? t.beneficiaryPersonId}`
       : null,
-    t.event ? `Event: ${t.event}` : null,
+    t.eventId ? `Event: ${names.event.get(t.eventId) ?? t.eventId}` : null,
     t.business ? "Business" : null,
     t.essential === true ? "Essential" : null,
     t.essential === false ? "Discretionary" : null,
@@ -495,6 +500,7 @@ function Content({ instanceId }: { instanceId: string }) {
       account: new Map(data.householdAccounts.map((a) => [a.id, a.name])),
       person: new Map(data.householdPeople.map((p) => [p.id, p.name])),
       merchant: new Map(data.householdMerchants.map((m) => [m.id, m.name])),
+      event: new Map(data.householdEvents.map((e) => [e.id, e.name])),
       category: new Map(data.householdCategories.map((c) => [c.id, c.label])),
     }),
     [data],

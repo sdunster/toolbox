@@ -4906,6 +4906,49 @@ impl db::Handler for Handler {
         .await
     }
 
+    async fn rewrite_household_txn_enrichment(
+        &self,
+        txn_id: &str,
+        expected_version: u32,
+        enrichment: &db::TxnEnrichment,
+    ) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let mut req = self
+            .client
+            .update_item()
+            .table_name(self.table_name("household_txn"))
+            .key("id", AttributeValue::S(txn_id.to_string()))
+            .expression_attribute_values(
+                ":next",
+                AttributeValue::N((expected_version + 1).to_string()),
+            );
+        // Omit-optional-attributes house rule: an empty enrichment is absent.
+        req = if enrichment.is_empty() {
+            req.update_expression("SET enrichment_version = :next REMOVE enrichment")
+        } else {
+            let json = serde_json::to_string(enrichment)
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            req.update_expression("SET enrichment = :e, enrichment_version = :next")
+                .expression_attribute_values(":e", AttributeValue::S(json))
+        };
+        req = if expected_version == 0 {
+            req.condition_expression(
+                "attribute_exists(id) AND attribute_not_exists(enrichment_version)",
+            )
+        } else {
+            req.condition_expression("enrichment_version = :cur")
+                .expression_attribute_values(
+                    ":cur",
+                    AttributeValue::N(expected_version.to_string()),
+                )
+        };
+        let resp = req
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await;
+        conditional_write_result("rewrite_household_txn_enrichment", resp)
+    }
+
     async fn update_household_txn_enrichments(
         &self,
         writes: &[db::TxnEnrichmentWrite],

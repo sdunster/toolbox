@@ -38,6 +38,8 @@ struct World {
     instance: String,
     token: String,
     outsider_token: String,
+    /// Event name → id.
+    events: std::collections::HashMap<String, String>,
     /// Oldest first: salary, transfer, groceries, notice.
     txns: Vec<String>,
 }
@@ -50,9 +52,10 @@ async fn world() -> Option<World> {
     let outsider = make_user(&f, "mcp-hh-enrich-outsider", false).await;
     add_member(&f, &member, &instance, false).await;
     let token = access_token_for(&f, &member).await;
-    // A transaction's event must be one of the household's.
+    // A transaction's event is one of the household's, by id.
+    let mut events = std::collections::HashMap::new();
     for name in ["Party", "Trip"] {
-        call_tool(
+        let created = call_tool(
             &f,
             &token,
             "create_household_event",
@@ -60,6 +63,10 @@ async fn world() -> Option<World> {
         )
         .await
         .unwrap();
+        events.insert(
+            name.to_string(),
+            created["event"]["id"].as_str().unwrap().to_string(),
+        );
     }
     let account = call_tool(
         &f,
@@ -100,6 +107,7 @@ async fn world() -> Option<World> {
         f,
         instance,
         token,
+        events,
         txns,
     })
 }
@@ -154,9 +162,9 @@ fn prov<'a>(txn: &'a Value, field: &str) -> &'a Value {
 }
 
 #[tokio::test]
-async fn events_are_records_a_transaction_must_name() {
+async fn events_are_records_a_transaction_names_by_id() {
     let Some(w) = world().await else { return };
-    let groceries = w.txns[0].clone();
+    let groceries = w.txns[2].clone();
 
     let created = call(
         &w,
@@ -173,6 +181,7 @@ async fn events_are_records_a_transaction_must_name() {
         "3-17 May 2026: flights, hotels, anything in yen"
     );
     assert_eq!(created["archived"], false);
+    let id = created["id"].clone();
     let dup = call(
         &w,
         "create_household_event",
@@ -182,41 +191,61 @@ async fn events_are_records_a_transaction_must_name() {
     .unwrap_err();
     assert!(dup.contains("already an event"), "{dup}");
 
-    // Only an event that exists, spelled exactly, can be given to a
-    // transaction — by a proposal, a confirmation or a rule.
-    for (name, needle) in [("Bali", "create it first"), ("japan 2026", "did you mean")] {
+    // Only an event of the household can be given to a transaction — by a
+    // proposal, a confirmation or a rule. A name is not an id.
+    for bad in ["nope", "Japan 2026"] {
         let err = propose(
             &w,
-            json!([{"txnId": groceries, "event": name, "confidence": 90}]),
+            json!([{"txnId": groceries, "eventId": bad, "confidence": 90}]),
         )
         .await
         .unwrap_err();
-        assert!(err.contains(needle), "{name}: {err}");
-        let err = confirm(&w, json!([{"txnId": groceries, "event": name}]))
+        assert!(err.contains("not an event of this household"), "{err}");
+        let err = confirm(&w, json!([{"txnId": groceries, "eventId": bad}]))
             .await
             .unwrap_err();
-        assert!(err.contains(needle), "{name}: {err}");
+        assert!(err.contains("not an event of this household"), "{err}");
     }
     let err = call(
         &w,
         "create_household_rule",
         json!({"instanceId": w.instance, "name": "Trips", "priority": 100,
                "match": {"descriptionContains": "woolworths"},
-               "set": {"event": "Bali"}}),
+               "set": {"eventId": "nope"}}),
     )
     .await
     .unwrap_err();
-    assert!(err.contains("create it first"), "{err}");
+    assert!(err.contains("not an event of this household"), "{err}");
     let ok = propose(
         &w,
-        json!([{"txnId": groceries, "event": "Japan 2026", "confidence": 90}]),
+        json!([{"txnId": groceries, "eventId": id, "confidence": 90}]),
     )
     .await
     .unwrap();
     assert_eq!(ok[0]["applied"], json!(["EVENT"]));
+    assert_eq!(ok[0]["transaction"]["eventId"], id);
+
+    // A rename changes the event, not the transactions that carry its id.
+    let renamed = call(
+        &w,
+        "update_household_event",
+        json!({"instanceId": w.instance, "id": id, "name": "Japan trip"}),
+    )
+    .await
+    .unwrap()["event"]
+        .clone();
+    assert_eq!(renamed["name"], "Japan trip");
+    assert_eq!(renamed["description"], created["description"]);
+    let taken = call(
+        &w,
+        "update_household_event",
+        json!({"instanceId": w.instance, "id": id, "name": "party"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(taken.contains("already an event"), "{taken}");
 
     // Only what is passed changes; a blank description removes it.
-    let id = created["id"].clone();
     let archived = call(
         &w,
         "update_household_event",
@@ -226,6 +255,7 @@ async fn events_are_records_a_transaction_must_name() {
     .unwrap()["event"]
         .clone();
     assert_eq!(archived["archived"], true);
+    assert_eq!(archived["name"], "Japan trip");
     assert_eq!(archived["description"], created["description"]);
     let cleared = call(
         &w,
@@ -238,8 +268,8 @@ async fn events_are_records_a_transaction_must_name() {
     assert_eq!(cleared["description"], Value::Null);
     assert_eq!(cleared["archived"], true);
 
-    // Archived: hidden, no longer given out, but its name stays taken and
-    // the transaction that has it keeps it.
+    // Archived: hidden and no longer given out, but the transaction that
+    // has it keeps it.
     let names = |v: &Value| -> Vec<String> {
         v["events"]
             .as_array()
@@ -263,17 +293,17 @@ async fn events_are_records_a_transaction_must_name() {
     )
     .await
     .unwrap();
-    assert_eq!(names(&all), ["Japan 2026", "Party", "Trip"]);
-    let other = w.txns[1].clone();
+    assert_eq!(names(&all), ["Japan trip", "Party", "Trip"]);
+    let other = w.txns[0].clone();
     let err = propose(
         &w,
-        json!([{"txnId": other, "event": "Japan 2026", "confidence": 90}]),
+        json!([{"txnId": other, "eventId": id, "confidence": 90}]),
     )
     .await
     .unwrap_err();
     assert!(err.contains("archived"), "{err}");
     let kept = confirm(&w, json!([{"txnId": groceries}])).await.unwrap();
-    assert_eq!(kept[0]["transaction"]["event"], "Japan 2026");
+    assert_eq!(kept[0]["transaction"]["eventId"], id);
 
     let missing = call(
         &w,
@@ -303,6 +333,96 @@ async fn events_are_records_a_transaction_must_name() {
             "{tool}"
         );
     }
+}
+
+/// Rows written before events had ids named their event; `cli household
+/// migrate-events` moves them onto the event's id.
+#[tokio::test]
+async fn names_stored_before_events_had_ids_are_migrated() {
+    use toolbox::db::Handler as _;
+    use toolbox::household::event::migrate_stored_names;
+    let Some(w) = world().await else { return };
+    let [salary, transfer, groceries, _notice] = &w.txns[..] else {
+        panic!("expected four transactions, got {:?}", w.txns);
+    };
+    let db = w.f.db();
+    // As they were stored: a known event under another case, one with no
+    // record yet, and a confirmed one whose provenance must survive.
+    for (id, json) in [
+        (salary, r#"{"kind":"income","event":"PARTY"}"#),
+        (transfer, r#"{"kind":"spend","event":"38 Hay Ave build"}"#),
+        (
+            groceries,
+            r#"{"kind":"spend","event":"38 hay ave build",
+                "prov":{"event":{"source":"human","confidence":100,"confirmed":true}}}"#,
+        ),
+    ] {
+        let e: db::TxnEnrichment = serde_json::from_str(json).unwrap();
+        assert!(
+            db.rewrite_household_txn_enrichment(id, 0, &e)
+                .await
+                .unwrap()
+        );
+    }
+    let instance = || async {
+        db.get_instances(&[w.instance.as_str()])
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .flatten()
+            .unwrap()
+    };
+
+    let dry = migrate_stored_names(db, &instance().await, true)
+        .await
+        .unwrap();
+    assert_eq!(dry.rewritten, 3);
+    assert_eq!(instance().await.household_events.len(), 2);
+
+    let done = migrate_stored_names(db, &instance().await, false)
+        .await
+        .unwrap();
+    assert_eq!(done.rewritten, 3);
+    let created: Vec<_> = done.names.iter().filter(|n| n.2).collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].0, "38 Hay Ave build");
+    assert_eq!(created[0].3, 2);
+    let build = created[0].1.clone();
+
+    let read = call(
+        &w,
+        "get_household_transactions",
+        json!({"instanceId": w.instance, "ids": [salary, transfer, groceries]}),
+    )
+    .await
+    .unwrap();
+    let by_id = |id: &String| {
+        read["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == **id)
+            .unwrap()
+    };
+    assert_eq!(by_id(salary)["eventId"], w.events["Party"]);
+    assert_eq!(by_id(transfer)["eventId"], build);
+    assert_eq!(by_id(groceries)["eventId"], build);
+    assert_eq!(prov(by_id(groceries), "EVENT")["confirmed"], true);
+    let listed = call(
+        &w,
+        "list_household_events",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["events"].as_array().unwrap().len(), 3);
+
+    // Again: nothing left to do.
+    let again = migrate_stored_names(db, &instance().await, false)
+        .await
+        .unwrap();
+    assert_eq!(again, Default::default());
 }
 
 #[tokio::test]
@@ -466,7 +586,7 @@ async fn propose_review_and_confirm() {
     let again = propose(
         &w,
         json!([{"txnId": groceries, "kind": "FEE", "category": "other.misc",
-                "event": "Party", "confidence": 99}]),
+                "eventId": w.events["Party"], "confidence": 99}]),
     )
     .await
     .unwrap();
@@ -474,7 +594,7 @@ async fn propose_review_and_confirm() {
     assert_eq!(again[0]["applied"], json!(["EVENT"]));
     assert_eq!(again[0]["transaction"]["kind"], "SPEND");
     assert_eq!(again[0]["transaction"]["category"], "food.alcohol");
-    assert_eq!(again[0]["transaction"]["event"], "Party");
+    assert_eq!(again[0]["transaction"]["eventId"], w.events["Party"]);
 
     // Confirming with nothing new to confirm writes no history.
     confirm(&w, json!([{"txnId": transfer}])).await.unwrap();
@@ -568,7 +688,7 @@ async fn refusals_write_nothing() {
     }
     let err = confirm(
         &w,
-        json!([{"txnId": salary, "event": "Trip", "clear": ["EVENT"]}]),
+        json!([{"txnId": salary, "eventId": w.events["Trip"], "clear": ["EVENT"]}]),
     )
     .await
     .unwrap_err();
@@ -919,7 +1039,7 @@ async fn rules_apply_on_demand_and_at_import() {
     // An AI client can't overwrite a rule's value.
     let later = propose(
         &w,
-        json!([{"txnId": groceries, "kind": "FEE", "event": "Party", "confidence": 99}]),
+        json!([{"txnId": groceries, "kind": "FEE", "eventId": w.events["Party"], "confidence": 99}]),
     )
     .await
     .unwrap();

@@ -122,7 +122,7 @@ const householdPageQuery = graphql`
         beneficiaryPersonId
         essential
         business
-        event
+        eventId
       }
     }
     householdBalanceChecks(instanceId: $instanceId) {
@@ -264,6 +264,7 @@ function Content({ instanceId }: { instanceId: string }) {
     { fetchPolicy: "store-and-network" },
   );
 
+  const eventName = new Map(data.householdEvents.map((e) => [e.id, e.name]));
   const accountName = new Map(
     data.householdAccounts.map((a) => [a.id, a.name] as const),
   );
@@ -482,7 +483,8 @@ function Content({ instanceId }: { instanceId: string }) {
                       r.set.essential != null &&
                         (r.set.essential ? "essential" : "discretionary"),
                       r.set.business && "business",
-                      r.set.event && `event ${r.set.event}`,
+                      r.set.eventId &&
+                        `event ${eventName.get(r.set.eventId) ?? r.set.eventId}`,
                     ]
                       .filter(Boolean)
                       .join(", ")}

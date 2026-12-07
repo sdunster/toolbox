@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<70bf44445b4c98e48dd1ead3c3935a05>>
+ * @generated SignedSource<<107dc8a83dfc418b958fe2d6df2b1f9d>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -27,7 +27,7 @@ export type HouseholdReviewTxn_txn$data = {
   readonly currency: string;
   readonly description: string;
   readonly essential: boolean | null | undefined;
-  readonly event: string | null | undefined;
+  readonly eventId: string | null | undefined;
   readonly financeLink: {
     readonly kind: HouseholdFinanceLinkKind;
     readonly recordId: string;
@@ -204,7 +204,7 @@ return {
       "alias": null,
       "args": null,
       "kind": "ScalarField",
-      "name": "event",
+      "name": "eventId",
       "storageKey": null
     },
     {
@@ -326,6 +326,6 @@ return {
 };
 })();
 
-(node as any).hash = "1248af6a0f4fa4cad2b40648e07b9dec";
+(node as any).hash = "8b9291a4814189d59b5b43ffd70b1bd5";
 
 export default node;

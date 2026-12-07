@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<d589dc3c3c2090d0ed80b641b90b5098>>
+ * @generated SignedSource<<6d932e74e8c2e90333776dbceb06babb>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -32,7 +32,7 @@ export type HouseholdReviewPageFlagMutation$data = {
     readonly currency: string;
     readonly description: string;
     readonly essential: boolean | null | undefined;
-    readonly event: string | null | undefined;
+    readonly eventId: string | null | undefined;
     readonly financeLink: {
       readonly kind: HouseholdFinanceLinkKind;
       readonly recordId: string;
@@ -243,7 +243,7 @@ v8 = [
         "alias": null,
         "args": null,
         "kind": "ScalarField",
-        "name": "event",
+        "name": "eventId",
         "storageKey": null
       },
       {
@@ -389,12 +389,12 @@ return {
     "selections": (v8/*: any*/)
   },
   "params": {
-    "cacheID": "d943a5e3412900a224b38646b97e7565",
+    "cacheID": "bd66e90b29bfe11a9ed3fa66c5765fd3",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageFlagMutation",
     "operationKind": "mutation",
-    "text": "mutation HouseholdReviewPageFlagMutation(\n  $instanceId: ID!\n  $txnIds: [ID!]!\n  $note: String\n) {\n  flagHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds, note: $note) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
+    "text": "mutation HouseholdReviewPageFlagMutation(\n  $instanceId: ID!\n  $txnIds: [ID!]!\n  $note: String\n) {\n  flagHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds, note: $note) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
   }
 };
 })();
