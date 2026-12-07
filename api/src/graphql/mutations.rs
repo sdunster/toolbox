@@ -4836,10 +4836,11 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     }
 
     /// Link a refund (money in) to the purchase it gives money back for
-    /// (money out, the same currency, dated on or before it), so a report
-    /// can net one against the other. The refund becomes kind `REFUND`;
-    /// the purchase lists it in `refundedByTxnIds`. A purchase's refunds
-    /// can't add up to more than it. A proposal (source `LLM`, unconfirmed,
+    /// (money out, dated on or before it), so a report can net one against
+    /// the other. The refund becomes kind `REFUND`; the purchase lists it
+    /// in `refundedByTxnIds`. A purchase's refunds in its own currency
+    /// can't add up to more than it; one in another currency keeps both
+    /// amounts, unchecked. A proposal (source `LLM`, unconfirmed,
     /// with a 0–100 confidence), like `linkHouseholdTransfer`. Member;
     /// refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]

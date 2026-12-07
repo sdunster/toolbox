@@ -1212,10 +1212,13 @@ pub fn catalogue() -> Vec<Value> {
             "name": "link_household_refund",
             "title": "Link a refund to its purchase",
             "description": "Link a refund (money in) to the purchase it gives money back for \
-                (money out, the same currency, dated on or before the refund) in a HOUSEHOLD \
+                (money out, dated on or before the refund) in a HOUSEHOLD \
                 instance, so a report can net one against the other. The refund becomes kind \
                 REFUND and the purchase lists it in refundedByTxnIds; a purchase's refunds \
-                can't add up to more than it. A proposal: give an honest `confidence` \
+                in its own currency can't add up to more than it. A refund in another \
+                currency (a USD card purchase reimbursed in AUD) may be linked too: both \
+                amounts are kept and that limit isn't checked, so check the amounts are \
+                plausible yourself. A proposal: give an honest `confidence` \
                 (0-100), and the user confirms it with confirm_household_enrichment. Any \
                 member. Sends no email.",
             "inputSchema": {

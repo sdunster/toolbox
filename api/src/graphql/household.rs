@@ -2631,7 +2631,8 @@ pub async fn link_refund<A: App + HasDb>(
     for _ in 0..3 {
         let refund = instance_txn(app, &instance, refund_txn_id).await?;
         let purchase = instance_txn(app, &instance, purchase_txn_id).await?;
-        // What the purchase's other refunds already add up to.
+        // What the purchase's other refunds in its own currency already add
+        // up to (one in another currency can't be counted against it).
         let others: Vec<&str> = purchase
             .enrichment
             .refunded_by_txn_ids
@@ -2647,6 +2648,7 @@ pub async fn link_refund<A: App + HasDb>(
                 .await?
                 .into_iter()
                 .flatten()
+                .filter(|t| t.currency == purchase.currency)
                 .map(|t| t.amount_cents)
                 .sum()
         };

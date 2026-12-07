@@ -808,7 +808,9 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     A transfer between two of the household's accounts is two transactions; linking them
     (`linkHouseholdTransfer`) has each name the other (`transfer_txn_id`) and makes both
     `transfer`. A refund is linked to its purchase (`linkHouseholdRefund`: `refund_of_txn_id` on
-    the refund, `refunded_by_txn_ids` on the purchase, never adding up to more than it). A split
+    the refund, `refunded_by_txn_ids` on the purchase, never adding up to more than it — a refund
+    in another currency may be linked too, keeping both amounts, and isn't counted against that
+    limit). A split
     (`splitHouseholdTransaction`) is 2–20 parts on the row that sum to its amount exactly, each
     carrying only the values that differ from the transaction's own. No new table: all three are
     fields of the `enrichment` JSON (`enrich::Field::{Transfer, Refund, Splits}`), so they have

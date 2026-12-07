@@ -194,8 +194,14 @@ pub fn unlink_transfer(
 }
 
 /// Link a refund to the purchase it gives money back for.
-/// `already_refunded_cents` is what the purchase's other linked refunds add
-/// up to. `Ok(None)` when they are already linked.
+/// `already_refunded_cents` is what the purchase's other linked refunds *in
+/// the purchase's currency* add up to. `Ok(None)` when they are already
+/// linked.
+///
+/// A refund may be in another currency (a card purchase in USD, reimbursed
+/// in AUD): both amounts are kept, as with a transfer, and the "no more than
+/// the purchase" cap then doesn't apply — the two amounts can't be compared
+/// without a rate, and a missing rate must not be why a link is refused.
 pub fn link_refund(
     refund: &HouseholdTxn,
     purchase: &HouseholdTxn,
@@ -216,9 +222,6 @@ pub fn link_refund(
     }
     if purchase.amount_cents >= 0 {
         return Err("the purchase a refund is for is money out".into());
-    }
-    if refund.currency != purchase.currency {
-        return Err("a refund is in the purchase's currency".into());
     }
     if refund.posted_date < purchase.posted_date {
         return Err("a refund can't be dated before its purchase".into());
@@ -243,7 +246,9 @@ pub fn link_refund(
     if purchase.enrichment.refunded_by_txn_ids.len() >= MAX_REFUNDS {
         return Err(format!("at most {MAX_REFUNDS} refunds on one purchase"));
     }
-    if already_refunded_cents + refund.amount_cents > -purchase.amount_cents {
+    if refund.currency == purchase.currency
+        && already_refunded_cents + refund.amount_cents > -purchase.amount_cents
+    {
         return Err("the refunds would add up to more than the purchase".into());
     }
 
@@ -725,6 +730,15 @@ mod tests {
         assert!(err(&txn("x", "acc1", "2026-03-01", 5, "x"), &purchase).contains("before"));
         let other = txn("q", "acc1", "2026-03-01", -10_000, "Other shop");
         assert!(err(&r1, &other).contains("already a refund"));
+
+        // Another currency keeps both amounts: the cap can't be checked.
+        let mut aud = txn("r4", "acc2", "2026-03-10", 50_000, "Reimbursed");
+        aud.currency = "AUD".into();
+        let mut usd = purchase.clone();
+        usd.currency = "USD".into();
+        let (cr, cp) = link_refund(&aud, &usd, 4_000, 70).unwrap().unwrap();
+        assert_eq!(cr.enrichment.refund_of_txn_id.as_deref(), Some("p"));
+        assert_eq!(cp.enrichment.refunded_by_txn_ids, ["r1", "r4"]);
 
         // Unlinking takes it off both.
         let (ur, up) = unlink_refund(&r1, Some(&purchase)).unwrap();
