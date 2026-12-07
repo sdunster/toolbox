@@ -739,12 +739,14 @@ will live beside these fields).
 | `instance_id` | S    | GSI hash key                            |
 | `posted_key`  | S    | GSI sort key — `{posted_date}#{seq:04}` |
 | `spread_end`  | S    | Sparse GSI sort key — see below         |
+| `provisional_key` | S | Sparse GSI sort key — see below        |
 
 **GSIs:** `account_id-posted_key-index` and `instance_id-posted_key-index` (both ALL) — listings by
 date, and an account's nearest transaction before/after a date (reconciliation).
 `instance_id-spread_end-index` (ALL, **sparse**) — only transactions with a spread: a spending
 report reads the ones whose spread reaches into its period (`spread_end >= from`), wherever they
 were posted, and checks where each starts from the row itself.
+`instance_id-provisional_key-index` (ALL, **sparse**) — only open provisional transactions (below).
 
 **Non-obvious attributes:**
 
@@ -781,6 +783,25 @@ were posted, and checks where each starts from the row itself.
 - `superseded_at` (N), `superseded_by` (S, a conflict id) — set when a conflict's resolution
   replaced or removed it. Kept forever, but filtered out of every listing, overlap comparison and
   reconciliation neighbour.
+- `provisional_match` (S, JSON, absent unless matched) — on an imported row: the provisional
+  transaction matched to it (`{provisional_txn_id, confidence, matched_at, matched_by_user_id?,
+  before}`), `before` being the row's enrichment as it was, which an unmatch puts back.
+
+**A manual ("provisional") row** — a purchase entered from its receipt before any export has it
+(`household::provisional`) — is a row of this table with a different shape:
+
+- `origin` (S) = `manual`; absent on an imported row.
+- `expected_account_id` (S) **instead of `account_id`**, so the row is in no account's index and
+  nothing that reasons about what a bank said (overlap, reconciliation neighbours, balance checks)
+  can see it. Hydration reads either into the same field.
+- No `fingerprint`, `fingerprint_version`, `occurrence_idx`, `batch_id`, `line_no` or
+  `balance_after_cents`. `posted_key` is `{date}#m{id}` (after the day's imported rows).
+- `provisional_key` (S) = `posted_key`, present **only while it is open**; `REMOVE`d by a match or
+  a void and put back by an unmatch.
+- `source_ref` (S), `created_by_user_id` (S) — both optional.
+- Matched: `superseded_at` (N) and `matched_txn_id` (S, the imported row that took its place).
+  Voided: `superseded_at`, `voided_at` (N) and optionally `void_reason` (S). Either way the
+  existing `superseded_at` filters keep it out of every listing and total.
 
 ---
 
@@ -795,6 +816,9 @@ Uniqueness reservations, each written in one transaction with what it reserves
 
 - `{account_id}#file#{sha256}` → `batch_id` (S): the same file again finds its batch.
 - `{account_id}#fp#{fingerprint}#{occurrence_idx}` → `txn_id` (S): an overlapping file skips it.
+- `{instance_id}#manual#{sha256(source_ref)[..32]}` → `txn_id` (S): a provisional transaction
+  entered from the same source again finds the first. One with no `source_ref` reserves
+  `{instance_id}#manual#id#{txn_id}`.
 
 ---
 

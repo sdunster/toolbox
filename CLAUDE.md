@@ -1003,6 +1003,61 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       a match is joined to its receipt for that, so nothing needs rewriting when a receipt
       moves — and a line of a removed receipt, or one numbered past its receipt's
       `item_count` (a replace is not one transaction), is left out.
+  - **Provisional transactions (`household/provisional.rs`, `graphql/household_provisional.rs`,
+    `mcp/household_provisional.rs`): a purchase entered from its receipt before the bank's
+    export has it.** `createHouseholdProvisionalTransaction` writes a row of `household_txn`
+    like any other, so enrichment, a split, a spread, receipts, the review queue and every
+    report treat it the same and **it counts as spending straight away** — but it is not a
+    fact from a bank (`HouseholdTxn::manual`), and three things keep it from being mistaken
+    for one:
+    - **It is in no account's index.** Its account is stored as `expected_account_id`, not
+      `account_id`, so import overlap, reconciliation neighbours and balance checks — everything
+      that reads `account_id-posted_key-index` — can't see it, structurally. A read that wants
+      an account's transactions _with_ its provisional ones adds them from the sparse
+      `instance_id-provisional_key-index` (`graphql::household::open_provisionals`), as
+      `live_txns_in_range` and the review queue do. Rules don't match one
+      (`rules::matches`: a rule is about how a bank words things), transfer suggestions leave
+      it out, and it can't be linked as a transfer or a refund — match it first.
+    - **The server never matches by itself.** `provisional::suggest`/`candidates` only list
+      pairs — the same amount in the same currency within `MATCH_WINDOW_DAYS` (7), the named
+      account first — in `householdProvisionalTransactions`, in
+      `importHouseholdStatement`'s `provisionalSuggestions`, and at creation: when a
+      candidate already exists **nothing is created** unless `createAnyway`, because the
+      usual reason is that the purchase was already imported.
+    - **It is said, not hidden.** `provisionalSpendCents`/`provisionalCount` on the summary,
+      `provisional`/`staleProvisional` on the review queue, `HouseholdTransaction.provisional`.
+      One is `stale` once its account's imports reach `STALE_AFTER_DAYS` (7) past it: its bank
+      side is probably there unmatched, and the purchase counted twice.
+    - **Matching (`matchHouseholdProvisionalTransaction`) keeps the imported row** — the
+      bank's fact, with the identity later imports compare against, and **its posted date and
+      amount**. One `TransactWriteItems` (`match_household_provisional`): the imported row's
+      enrichment (conditioned on its version, and on not being matched, superseded or manual)
+      with a history row (`EnrichmentAction::Match`) and `provisional_match`; the provisional
+      row superseded (`matched_txn_id`, `provisional_key` removed, conditioned on its still
+      being open); every receipt's `txn_id` moved across (`origin_txn_id` kept). So a pair
+      never half-matches and the purchase is counted once.
+    - **The provisional one's values win, except over a person** (`provisional::merge`): they
+      were made with the receipt in hand, so they replace an AI client's guess _and a rule's
+      value_ on the imported row — the one place a rule gives way — but never a field a
+      person set or confirmed there, nor a kind a refund link pins (`kept`). Each field keeps
+      its own provenance, so what was unconfirmed is still in the review queue.
+    - **A different amount only when asked** (`allowAmountDifference`: a tip, a surcharge,
+      another currency), never a different direction; the imported amount stays and a split
+      is scaled to it pro rata (cumulative rounding, like a spread's shares), or left behind
+      if a part would round to nothing.
+    - **`unmatchHouseholdProvisionalTransaction` and `voidHouseholdProvisionalTransaction`
+      are a person's decisions**, and the MCP tools say so. An unmatch puts the imported
+      row's enrichment back to `provisional_match.before` (what was set on it since goes with
+      it; a follow-up flag stays), reopens the provisional one and returns the receipts that
+      came from it. A void keeps the row and its receipts, out of every total; **there is no
+      un-void**, and no permanent manual (cash) transaction — a provisional one ends matched
+      or voided.
+    - **Idempotent by `sourceRef`**: the reservation `{instance_id}#manual#{sha256(source_ref)}`
+      in `household_import_key` is written with the row, so the same email read twice is one
+      transaction (`alreadyExists`).
+    - Known gaps: a receipt attached in the moment before a match can stay on the provisional
+      row (the receipt list is a GSI read); a conflict resolved with `supersede` doesn't move
+      a `provisional_match` off the superseded row, like a link.
   - **Balance checks (`household/balance.rs`, `{prefix}_household_balance_check`): a balance read
     off a statement, compared on every read.** `recordHouseholdBalance` (any member) stores one
     account's closing balance for one day — id `{account_id}#{date}`, so recording the day again
@@ -1076,7 +1131,8 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   `setNumberFormat` are deliberately not tools — `finalize_invoice`'s and `issue_credit_note`'s
   optional owner-only `number` (plus a past date) is what importing an existing document under its
   original number and date needs, in the one irreversible call.
-  The household tools (`mcp/household.rs`) never send email. `unlink_household_transaction`,
+  The household tools (`mcp/household.rs`) never send email. `unlink_household_transaction`
+  (and `unmatch_household_provisional_transaction`, `void_household_provisional_transaction`),
   like `confirm_household_enrichment`, records the user's decision and says to call it only on
   the user's word; the link and split tools are proposals with a confidence.
   **A household tool that changes transactions returns only each one's `id`** (with

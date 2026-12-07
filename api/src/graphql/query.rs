@@ -4124,6 +4124,21 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         hr::receipt_file(&**app, instance_id.as_str(), receipt_id.as_str(), inline).await
     }
 
+    /// Provisional transactions still waiting for their bank transaction
+    /// (entered from a receipt by `createHouseholdProvisionalTransaction`,
+    /// not yet matched or voided), oldest first — each with whether it is
+    /// `stale` and the imported transactions that could be its bank side.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_provisional_transactions(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<Vec<super::household_provisional::HouseholdProvisionalItem>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        super::household_provisional::list(&**app, instance_id.as_str()).await
+    }
+
     /// Search the lines of every attached receipt by name: a line matches
     /// when its name contains every word of `query` (ignoring case), dated
     /// `from..=to` — at most two years, by default the two years to today —

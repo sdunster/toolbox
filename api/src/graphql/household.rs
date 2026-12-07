@@ -709,6 +709,11 @@ pub struct HouseholdImportResult {
     /// The same file had already been imported into this account: nothing
     /// was written, and `batch` is that earlier import.
     pub already_imported: bool,
+    /// Provisional transactions (entered from a receipt) that one of this
+    /// account's imported transactions could be the bank side of — for
+    /// `matchHouseholdProvisionalTransaction`. Suggestions only; nothing
+    /// is matched by an import.
+    pub provisional_suggestions: Vec<super::household_provisional::HouseholdProvisionalSuggestion>,
 }
 
 /// One transaction (`household_txn`) — what the bank's export says, never
@@ -730,9 +735,27 @@ pub struct HouseholdTransaction {
     pub bank_txn_type: Option<String>,
     pub bank_category: Option<String>,
     pub bank_merchant: Option<String>,
-    /// The import that added it, and its line in that file.
-    pub batch_id: ID,
-    pub line_no: i32,
+    /// The import that added it, and its line in that file; `null` for a
+    /// transaction entered by hand (`manual`).
+    pub batch_id: Option<ID>,
+    pub line_no: Option<i32>,
+    /// Entered from a receipt and still waiting for its bank transaction
+    /// (`createHouseholdProvisionalTransaction`): counted as spending like
+    /// any other, but nothing a bank has said yet.
+    pub provisional: bool,
+    /// Entered by hand rather than imported — still `true` once it has
+    /// been matched or voided (when `provisional` is `false`).
+    pub manual: bool,
+    /// What a manual transaction was entered from, as its creator gave it.
+    pub source_ref: Option<String>,
+    /// On a manual transaction that was matched: the imported transaction
+    /// that took its place, with its values and receipts.
+    pub matched_txn_id: Option<ID>,
+    /// Unix seconds; set on a manual transaction that was voided.
+    pub voided_at: Option<i64>,
+    pub void_reason: Option<String>,
+    /// On an imported transaction: the provisional one matched to it.
+    pub provisional_match: Option<HouseholdProvisionalMatchInfo>,
     /// What it means — see `proposeHouseholdEnrichment`. Every field is
     /// `null`/empty until something sets it.
     #[graphql(flatten)]
@@ -747,6 +770,16 @@ pub struct HouseholdTransaction {
     pub follow_up: Option<HouseholdFollowUp>,
 }
 
+/// The provisional transaction an imported one took over from.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdProvisionalMatchInfo {
+    pub provisional_txn_id: ID,
+    /// 0–100: how sure whoever matched them was.
+    pub confidence: i32,
+    /// Unix seconds.
+    pub matched_at: i64,
+}
+
 /// A person's "ask me about this one" mark on a transaction.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdFollowUp {
@@ -759,6 +792,7 @@ pub struct HouseholdFollowUp {
 
 impl From<db::HouseholdTxn> for HouseholdTransaction {
     fn from(t: db::HouseholdTxn) -> Self {
+        let provisional = t.is_provisional();
         Self {
             id: ID(t.id),
             account_id: ID(t.account_id),
@@ -770,8 +804,27 @@ impl From<db::HouseholdTxn> for HouseholdTransaction {
             bank_txn_type: t.bank_txn_type,
             bank_category: t.bank_category,
             bank_merchant: t.bank_merchant,
-            batch_id: ID(t.batch_id),
-            line_no: t.line_no as i32,
+            provisional,
+            manual: t.manual.is_some(),
+            batch_id: t.manual.is_none().then(|| ID(t.batch_id.clone())),
+            line_no: t.manual.is_none().then_some(t.line_no as i32),
+            source_ref: t.manual.as_ref().and_then(|m| m.source_ref.clone()),
+            matched_txn_id: t
+                .manual
+                .as_ref()
+                .and_then(|m| m.matched_txn_id.clone())
+                .map(ID),
+            voided_at: t
+                .manual
+                .as_ref()
+                .and_then(|m| m.voided_at)
+                .map(|v| v as i64),
+            void_reason: t.manual.as_ref().and_then(|m| m.void_reason.clone()),
+            provisional_match: t.matched.as_ref().map(|m| HouseholdProvisionalMatchInfo {
+                provisional_txn_id: ID(m.provisional_txn_id.clone()),
+                confidence: m.confidence.into(),
+                matched_at: m.matched_at as i64,
+            }),
             provenance: provenance_of(&t.enrichment),
             follow_up: t.enrichment.follow_up.as_ref().map(|f| HouseholdFollowUp {
                 note: f.note.clone(),
@@ -813,14 +866,17 @@ pub async fn import_statement<A: App + HasDb + HasStorage>(
         user_id,
     )
     .await?;
+    let provisional_suggestions =
+        super::household_provisional::suggestions_for_account(app, &account).await?;
     Ok(HouseholdImportResult {
         batch: outcome.batch.into(),
         already_imported: outcome.already_imported,
+        provisional_suggestions,
     })
 }
 
 /// An account of `instance_id`, refused (`NOT_FOUND`) if it's another's.
-async fn instance_account<A: App + HasDb>(
+pub(super) async fn instance_account<A: App + HasDb>(
     app: &A,
     instance_id: &str,
     account_id: &str,
@@ -874,7 +930,7 @@ pub async fn list_transactions<A: App + HasDb>(
 
 /// An instance's transactions dated `from..=to` (at most two years), oldest
 /// first, without the superseded ones — every account's or one's.
-async fn live_txns_in_range<A: App + HasDb>(
+pub(super) async fn live_txns_in_range<A: App + HasDb>(
     app: &A,
     instance: &db::Instance,
     account_id: Option<&str>,
@@ -893,9 +949,19 @@ async fn live_txns_in_range<A: App + HasDb>(
     let txns = match account_id {
         Some(a) => {
             let account = instance_account(app, &instance.id, a).await?;
-            app.db()
+            let mut txns = app
+                .db()
                 .list_household_txns_by_account(&account.id, Some(&from), Some(&to))
-                .await?
+                .await?;
+            // A provisional transaction is in no account's index.
+            let provisional = open_provisionals(app, &instance.id, Some(&account.id)).await?;
+            if !provisional.is_empty() {
+                txns.extend(provisional.into_iter().filter(|t| {
+                    t.posted_date.as_str() >= from.as_str() && t.posted_date.as_str() <= to.as_str()
+                }));
+                txns.sort_by(|a, b| a.posted_key.cmp(&b.posted_key));
+            }
+            txns
         }
         None => {
             app.db()
@@ -906,6 +972,22 @@ async fn live_txns_in_range<A: App + HasDb>(
     Ok(txns
         .into_iter()
         .filter(|t| t.superseded_at.is_none())
+        .collect())
+}
+
+/// The instance's open provisional transactions, every account's or one's.
+/// The index is eventually consistent, so each is checked again.
+pub(super) async fn open_provisionals<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: Option<&str>,
+) -> Result<Vec<db::HouseholdTxn>> {
+    Ok(app
+        .db()
+        .list_household_provisional_txns(instance_id)
+        .await?
+        .into_iter()
+        .filter(|t| t.is_provisional() && account_id.is_none_or(|a| t.account_id == a))
         .collect())
 }
 
@@ -2113,7 +2195,7 @@ pub async fn update_event<A: App + HasDb>(
     Ok(updated.into())
 }
 
-fn raw_patch(
+pub(super) fn raw_patch(
     v: &HouseholdEnrichmentInput,
 ) -> std::result::Result<household::enrich::RawPatch<'_>, String> {
     Ok(household::enrich::RawPatch {
@@ -2131,7 +2213,7 @@ fn raw_patch(
 
 /// Every merchant, person and event the patches refer to must be this
 /// household's.
-async fn check_patch_refs<A: App + HasDb>(
+pub(super) async fn check_patch_refs<A: App + HasDb>(
     app: &A,
     instance: &db::Instance,
     patches: &[&household::enrich::Patch],
@@ -2418,6 +2500,12 @@ pub struct HouseholdReviewQueue {
     /// Transactions a person flagged for follow-up (`householdFollowUps`):
     /// they are waiting to be asked about those.
     pub follow_ups: i32,
+    /// Provisional transactions still waiting for their bank transaction
+    /// (`householdProvisionalTransactions`).
+    pub provisional: i32,
+    /// Those of them whose account's imports have gone a week past them:
+    /// each wants matching to its bank transaction, or voiding.
+    pub stale_provisional: i32,
 }
 
 /// The most `householdNeedsReview` returns in one call.
@@ -2440,7 +2528,7 @@ pub async fn needs_review<A: App + HasDb>(
     if !(1..=MAX_REVIEW_LIMIT).contains(&limit) {
         return Err(anyhow!("limit must be 1 to {MAX_REVIEW_LIMIT}"));
     }
-    let txns = match account_id {
+    let mut txns = match account_id {
         Some(a) => {
             let account = instance_account(app, &instance.id, a).await?;
             app.db()
@@ -2453,6 +2541,14 @@ pub async fn needs_review<A: App + HasDb>(
                 .await?
         }
     };
+    let waiting = super::household_provisional::waiting(app, &instance, account_id).await?;
+    if account_id.is_some() {
+        // A provisional transaction is in no account's index.
+        txns.extend(waiting.iter().map(|(t, _)| t.clone()));
+        txns.sort_by(|a, b| a.posted_key.cmp(&b.posted_key));
+    }
+    let provisional = waiting.len() as i32;
+    let stale_provisional = waiting.iter().filter(|(_, stale)| *stale).count() as i32;
     let mut total = 0;
     let mut follow_ups = 0;
     let mut items = Vec::new();
@@ -2486,6 +2582,8 @@ pub async fn needs_review<A: App + HasDb>(
         items,
         open_conflicts,
         follow_ups,
+        provisional,
+        stale_provisional,
     })
 }
 
@@ -2662,6 +2760,11 @@ pub enum HouseholdEnrichmentAction {
     /// A follow-up flag was set or cleared; `fields` is empty and the
     /// values didn't change.
     FollowUp,
+    /// A provisional transaction was matched to this one and its values
+    /// merged in (`matchHouseholdProvisionalTransaction`).
+    Match,
+    /// That match was undone and the values put back as they were.
+    Unmatch,
 }
 
 /// One change to a transaction's enrichment (`household_enrichment_event`).
@@ -2710,6 +2813,8 @@ pub async fn enrichment_history<A: App + HasDb>(
                 db::EnrichmentAction::Propose => HouseholdEnrichmentAction::Propose,
                 db::EnrichmentAction::Confirm => HouseholdEnrichmentAction::Confirm,
                 db::EnrichmentAction::FollowUp => HouseholdEnrichmentAction::FollowUp,
+                db::EnrichmentAction::Match => HouseholdEnrichmentAction::Match,
+                db::EnrichmentAction::Unmatch => HouseholdEnrichmentAction::Unmatch,
             },
             source: e.source.into(),
             confidence: e.confidence.map(Into::into),
@@ -2803,7 +2908,7 @@ pub(super) async fn instance_txn<A: App + HasDb>(
         .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id).into())
 }
 
-fn checked_confidence(confidence: i32) -> Result<u8> {
+pub(super) fn checked_confidence(confidence: i32) -> Result<u8> {
     if !(0..=100).contains(&confidence) {
         return Err(anyhow!("confidence must be 0 to 100"));
     }
@@ -3328,6 +3433,13 @@ pub struct HouseholdSpendingSummary {
     /// Spending paid in the period that its spread counts outside it, so
     /// is not in `spendCents`. After the filters, like it.
     pub spread_out_cents: i64,
+    /// The part of `spendCents` from provisional transactions: entered
+    /// from a receipt and not yet seen in a bank's export. One whose bank
+    /// transaction has since been imported without the two being matched
+    /// is counted twice.
+    pub provisional_spend_cents: i64,
+    /// Provisional transactions dated in the period, whatever the filters.
+    pub provisional_count: i32,
 }
 
 /// Filters for `householdSpendingSummary`. Each narrows the spending
@@ -3516,6 +3628,8 @@ pub async fn spending_summary<A: App + HasDb>(
         spread_from_earlier_cents: result.spread_from_earlier_cents,
         spread_from_later_cents: result.spread_from_later_cents,
         spread_out_cents: result.spread_out_cents,
+        provisional_spend_cents: result.provisional_spend_cents,
+        provisional_count: result.provisional_count as i32,
     })
 }
 

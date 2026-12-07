@@ -1282,6 +1282,10 @@ resource "aws_dynamodb_table" "household_txn" {
     name = "spread_end"
     type = "S"
   }
+  attribute {
+    name = "provisional_key"
+    type = "S"
+  }
 
   # One account's transactions by date (listings, reconciliation neighbours).
   global_secondary_index {
@@ -1322,6 +1326,23 @@ resource "aws_dynamodb_table" "household_txn" {
     }
     key_schema {
       attribute_name = "spread_end"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+
+  # Sparse: only an open provisional transaction (entered from a receipt, not
+  # yet matched to its bank transaction or voided) carries `provisional_key`,
+  # its `posted_key`. Such a row has `expected_account_id`, not `account_id`,
+  # so it is in no account's index above.
+  global_secondary_index {
+    name = "instance_id-provisional_key-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "provisional_key"
       key_type       = "RANGE"
     }
     projection_type = "ALL"

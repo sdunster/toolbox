@@ -445,6 +445,36 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn list_household_provisional_txns(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        Self::unsupported()
+    }
+
+    async fn void_household_provisional(
+        &self,
+        _id: &str,
+        _at: u64,
+        _reason: Option<&str>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn match_household_provisional(
+        &self,
+        _write: &db::ProvisionalMatchWrite,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn unmatch_household_provisional(
+        &self,
+        _write: &db::ProvisionalMatchWrite,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
     async fn household_txn_neighbour(
         &self,
         _account_id: &str,

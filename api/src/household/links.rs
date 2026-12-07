@@ -71,6 +71,19 @@ fn live(t: &HouseholdTxn) -> Result<(), String> {
     Ok(())
 }
 
+/// A link ties two of the bank's transactions together. A provisional one
+/// (entered from a receipt, `HouseholdTxn::manual`) is matched to its bank
+/// transaction first, which then carries the link.
+fn imported(t: &HouseholdTxn) -> Result<(), String> {
+    if t.manual.is_some() {
+        return Err(format!(
+            "transaction {} is provisional: match it to its bank transaction and link that",
+            t.id
+        ));
+    }
+    Ok(())
+}
+
 /// Set `kind` (and, when given, a category) as a proposal. A kind someone
 /// or something that outranks a proposal set to anything else refuses the
 /// link; a category that can't be set is simply left.
@@ -108,6 +121,8 @@ pub fn link_transfer(
     }
     live(a)?;
     live(b)?;
+    imported(a)?;
+    imported(b)?;
     if a.enrichment.transfer_txn_id.as_deref() == Some(b.id.as_str())
         && b.enrichment.transfer_txn_id.as_deref() == Some(a.id.as_str())
     {
@@ -219,6 +234,8 @@ pub fn link_refund(
     }
     live(refund)?;
     live(purchase)?;
+    imported(refund)?;
+    imported(purchase)?;
     let listed = purchase.enrichment.refunded_by_txn_ids.contains(&refund.id);
     if refund.enrichment.refund_of_txn_id.as_deref() == Some(purchase.id.as_str()) && listed {
         return Ok(None);
@@ -489,6 +506,7 @@ fn references(description_norm: &str) -> HashSet<&str> {
 fn linkable(t: &HouseholdTxn) -> bool {
     let e = &t.enrichment;
     t.superseded_at.is_none()
+        && t.manual.is_none()
         && t.amount_cents != 0
         && e.transfer_txn_id.is_none()
         && e.refund_of_txn_id.is_none()
@@ -611,6 +629,8 @@ mod tests {
             created_at: 0,
             superseded_at: None,
             superseded_by: None,
+            manual: None,
+            matched: None,
             enrichment: TxnEnrichment::default(),
             enrichment_version: 0,
         }

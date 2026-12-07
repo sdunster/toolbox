@@ -554,7 +554,12 @@ impl TryInto<db::HouseholdTxn> for Item {
         Ok(db::HouseholdTxn {
             id: self.id()?,
             instance_id: s("instance_id")?,
-            account_id: s("account_id")?,
+            // A manual transaction keeps its account out of the account
+            // index, under another name (`db::ManualTxn`).
+            account_id: match self.string_field("account_id")? {
+                Some(a) => a,
+                None => s("expected_account_id")?,
+            },
             posted_date: s("posted_date")?,
             posted_key: s("posted_key")?,
             amount_cents: n("amount_cents")?,
@@ -565,14 +570,33 @@ impl TryInto<db::HouseholdTxn> for Item {
             bank_txn_type: self.string_field("bank_txn_type")?,
             bank_category: self.string_field("bank_category")?,
             bank_merchant: self.string_field("bank_merchant")?,
-            fingerprint: s("fingerprint")?,
-            fingerprint_version: n("fingerprint_version")? as u32,
-            occurrence_idx: n("occurrence_idx")? as u32,
-            batch_id: s("batch_id")?,
-            line_no: n("line_no")? as u32,
+            // Absent on a manual transaction: it came from no file.
+            fingerprint: self.string_field("fingerprint")?.unwrap_or_default(),
+            fingerprint_version: self.i64_field("fingerprint_version")?.unwrap_or(0) as u32,
+            occurrence_idx: self.i64_field("occurrence_idx")?.unwrap_or(0) as u32,
+            batch_id: self.string_field("batch_id")?.unwrap_or_default(),
+            line_no: self.i64_field("line_no")?.unwrap_or(0) as u32,
             created_at: n("created_at")? as u64,
             superseded_at: self.i64_field("superseded_at")?.map(|v| v as u64),
             superseded_by: self.string_field("superseded_by")?,
+            manual: match self.string_field("origin")?.as_deref() {
+                Some("manual") => Some(db::ManualTxn {
+                    source_ref: self.string_field("source_ref")?,
+                    created_by_user_id: self.string_field("created_by_user_id")?,
+                    matched_txn_id: self.string_field("matched_txn_id")?,
+                    voided_at: self.i64_field("voided_at")?.map(|v| v as u64),
+                    void_reason: self.string_field("void_reason")?,
+                }),
+                Some(other) => return Err(anyhow!("unrecognized txn origin: {other}").into()),
+                None => None,
+            },
+            matched: match self.string_field("provisional_match")? {
+                Some(j) => Some(
+                    serde_json::from_str(&j)
+                        .map_err(|e| anyhow!("bad provisional_match JSON: {e}"))?,
+                ),
+                None => None,
+            },
             enrichment: match self.string_field("enrichment")? {
                 Some(j) => {
                     serde_json::from_str(&j).map_err(|e| anyhow!("bad enrichment JSON: {e}"))?
@@ -1908,21 +1932,52 @@ fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
     let mut item = HashMap::from([
         ("id".to_string(), str_(&t.id)),
         ("instance_id".to_string(), str_(&t.instance_id)),
-        ("account_id".to_string(), str_(&t.account_id)),
         ("posted_date".to_string(), str_(&t.posted_date)),
         ("posted_key".to_string(), str_(&t.posted_key)),
         ("amount_cents".to_string(), num(t.amount_cents)),
         ("currency".to_string(), str_(&t.currency)),
-        ("fingerprint".to_string(), str_(&t.fingerprint)),
-        (
-            "fingerprint_version".to_string(),
-            num(t.fingerprint_version.into()),
-        ),
-        ("occurrence_idx".to_string(), num(t.occurrence_idx.into())),
-        ("batch_id".to_string(), str_(&t.batch_id)),
-        ("line_no".to_string(), num(t.line_no.into())),
         ("created_at".to_string(), num(t.created_at as i64)),
     ]);
+    match &t.manual {
+        // An imported transaction: the bank's facts and where they came from.
+        None => {
+            item.insert("account_id".to_string(), str_(&t.account_id));
+            item.insert("fingerprint".to_string(), str_(&t.fingerprint));
+            item.insert(
+                "fingerprint_version".to_string(),
+                num(t.fingerprint_version.into()),
+            );
+            item.insert("occurrence_idx".to_string(), num(t.occurrence_idx.into()));
+            item.insert("batch_id".to_string(), str_(&t.batch_id));
+            item.insert("line_no".to_string(), num(t.line_no.into()));
+        }
+        // A manual one: its account under `expected_account_id`, so it is in
+        // no account's index, and `provisional_key` while it is open.
+        Some(m) => {
+            item.insert("origin".to_string(), str_("manual"));
+            item.insert("expected_account_id".to_string(), str_(&t.account_id));
+            if t.superseded_at.is_none() {
+                item.insert("provisional_key".to_string(), str_(&t.posted_key));
+            }
+            let optional = [
+                ("source_ref", m.source_ref.as_deref()),
+                ("created_by_user_id", m.created_by_user_id.as_deref()),
+                ("matched_txn_id", m.matched_txn_id.as_deref()),
+                ("void_reason", m.void_reason.as_deref()),
+            ];
+            for (name, value) in optional {
+                if let Some(v) = value {
+                    item.insert(name.to_string(), str_(v));
+                }
+            }
+            if let Some(at) = m.voided_at {
+                item.insert("voided_at".to_string(), num(at as i64));
+            }
+        }
+    }
+    if let Some(at) = t.superseded_at {
+        item.insert("superseded_at".to_string(), num(at as i64));
+    }
     let optional = [
         ("raw_description", Some(t.raw_description.as_str())),
         ("description_norm", Some(t.description_norm.as_str())),
@@ -2011,8 +2066,19 @@ fn spread_end(e: &db::TxnEnrichment) -> Option<String> {
 fn enrichment_update(
     e: &db::TxnEnrichment,
 ) -> db::Result<(String, Vec<(&'static str, AttributeValue)>)> {
+    enrichment_update_with(e, &[], &[])
+}
+
+/// The same, with further `SET` assignments and `REMOVE`d attributes in the
+/// one expression (their values are the caller's to bind).
+fn enrichment_update_with(
+    e: &db::TxnEnrichment,
+    extra_sets: &[&'static str],
+    extra_removes: &[&'static str],
+) -> db::Result<(String, Vec<(&'static str, AttributeValue)>)> {
     let mut sets = vec!["enrichment_version = :next"];
-    let mut removes = Vec::new();
+    sets.extend_from_slice(extra_sets);
+    let mut removes: Vec<&'static str> = extra_removes.to_vec();
     let mut values = Vec::new();
     if e.is_empty() {
         removes.push("enrichment");
@@ -3134,6 +3200,125 @@ fn page_scan_direction(has_after: bool, has_before: bool, descending: bool) -> (
         (false, false) => !descending,
     };
     (scan_forward, has_before && !has_after)
+}
+
+/// What a transactional enrichment write does to the row beside the
+/// enrichment itself (a provisional match sets or removes its record).
+#[derive(Default)]
+struct EnrichmentExtras {
+    sets: Vec<&'static str>,
+    removes: Vec<&'static str>,
+    values: Vec<(&'static str, AttributeValue)>,
+    /// `AND`ed onto the version condition.
+    condition: Option<&'static str>,
+}
+
+impl Handler {
+    /// The two items of one transaction's enrichment write inside a
+    /// `TransactWriteItems`: the row, conditioned on the version the caller
+    /// read, and its history row.
+    fn enrichment_write_items(
+        &self,
+        w: &db::TxnEnrichmentWrite,
+        extras: &EnrichmentExtras,
+    ) -> db::Result<[TransactWriteItem; 2]> {
+        let json = |e: &db::TxnEnrichment| {
+            serde_json::to_string(e).map_err(|e| db::Error::Infrastructure(e.to_string()))
+        };
+        let str_ = |v: &str| AttributeValue::S(v.to_string());
+        let mut update = Update::builder()
+            .table_name(self.table_name("household_txn"))
+            .key("id", str_(&w.txn_id))
+            .expression_attribute_values(
+                ":next",
+                AttributeValue::N((w.expected_version + 1).to_string()),
+            );
+        let (expression, values) =
+            enrichment_update_with(&w.enrichment, &extras.sets, &extras.removes)?;
+        update = update.update_expression(expression);
+        for (name, value) in values.into_iter().chain(extras.values.iter().cloned()) {
+            update = update.expression_attribute_values(name, value);
+        }
+        let version = if w.expected_version == 0 {
+            "attribute_exists(id) AND attribute_not_exists(enrichment_version)"
+        } else {
+            update = update.expression_attribute_values(
+                ":cur",
+                AttributeValue::N(w.expected_version.to_string()),
+            );
+            "enrichment_version = :cur"
+        };
+        update = update.condition_expression(match extras.condition {
+            Some(c) => format!("{version} AND {c}"),
+            None => version.to_string(),
+        });
+        let update = update
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+
+        let event = &w.event;
+        let mut put = Put::builder()
+            .table_name(self.table_name("household_enrichment_event"))
+            .item("id", str_(&event.id))
+            .item("instance_id", str_(&event.instance_id))
+            .item("txn_id", str_(&event.txn_id))
+            .item(
+                "created_at",
+                AttributeValue::N(event.created_at.to_string()),
+            )
+            .item("action", str_(event.action.as_str()))
+            .item("source", str_(event.source.as_str()))
+            .item("after", str_(&json(&event.after)?))
+            .condition_expression("attribute_not_exists(id)");
+        if let Some(u) = &event.actor_user_id {
+            put = put.item("actor_user_id", str_(u));
+        }
+        if let Some(c) = event.confidence {
+            put = put.item("confidence", AttributeValue::N(c.to_string()));
+        }
+        if !event.fields.is_empty() {
+            put = put.item("fields", AttributeValue::Ss(event.fields.clone()));
+        }
+        let put = put
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        Ok([
+            TransactWriteItem::builder().update(update).build(),
+            TransactWriteItem::builder().put(put).build(),
+        ])
+    }
+
+    /// A receipt changing hands inside a match or its undoing: `txn_id`
+    /// moves from `from` to `to`, and `origin_txn_id` is set to `origin` or
+    /// removed.
+    fn receipt_move_item(
+        &self,
+        receipt_id: &str,
+        from: &str,
+        to: &str,
+        origin: Option<&str>,
+    ) -> db::Result<TransactWriteItem> {
+        let str_ = |v: &str| AttributeValue::S(v.to_string());
+        let mut update = Update::builder()
+            .table_name(self.table_name("household_receipt"))
+            .key("id", str_(receipt_id))
+            .condition_expression("txn_id = :from")
+            .expression_attribute_values(":from", str_(from))
+            .expression_attribute_values(":to", str_(to));
+        update = match origin {
+            Some(o) => update
+                .update_expression("SET txn_id = :to, origin_txn_id = :origin")
+                .expression_attribute_values(":origin", str_(o)),
+            None => update.update_expression("SET txn_id = :to REMOVE origin_txn_id"),
+        };
+        Ok(TransactWriteItem::builder()
+            .update(
+                update
+                    .build()
+                    .map_err(|e| db::Error::Infrastructure(e.to_string()))?,
+            )
+            .build())
+    }
 }
 
 impl db::Handler for Handler {
@@ -5010,6 +5195,132 @@ impl db::Handler for Handler {
             .await
     }
 
+    async fn list_household_provisional_txns(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdTxn>> {
+        query_all("list_household_provisional_txns", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_txn"))
+                .index_name("instance_id-provisional_key-index")
+                .key_condition_expression("instance_id = :i")
+                .expression_attribute_values(":i", AttributeValue::S(instance_id.to_string()))
+        })
+        .await
+    }
+
+    async fn void_household_provisional(
+        &self,
+        id: &str,
+        at: u64,
+        reason: Option<&str>,
+    ) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let mut req = self
+            .client
+            .update_item()
+            .table_name(self.table_name("household_txn"))
+            .key("id", AttributeValue::S(id.to_string()))
+            .condition_expression("attribute_exists(provisional_key)")
+            .expression_attribute_values(":at", AttributeValue::N(at.to_string()));
+        req = match reason {
+            Some(r) => req
+                .update_expression(
+                    "SET superseded_at = :at, voided_at = :at, void_reason = :reason \
+                     REMOVE provisional_key",
+                )
+                .expression_attribute_values(":reason", AttributeValue::S(r.to_string())),
+            None => req.update_expression(
+                "SET superseded_at = :at, voided_at = :at REMOVE provisional_key",
+            ),
+        };
+        let resp = req
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await;
+        conditional_write_result("void_household_provisional", resp)
+    }
+
+    async fn match_household_provisional(&self, w: &db::ProvisionalMatchWrite) -> db::Result<bool> {
+        let str_ = |v: &str| AttributeValue::S(v.to_string());
+        let matched = w.matched.as_ref().ok_or_else(|| {
+            db::Error::Infrastructure("match_household_provisional: no match record".into())
+        })?;
+        let record =
+            serde_json::to_string(matched).map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        let mut items: Vec<TransactWriteItem> = self
+            .enrichment_write_items(
+                &w.bank,
+                &EnrichmentExtras {
+                    sets: vec!["provisional_match = :pm"],
+                    removes: Vec::new(),
+                    values: vec![(":pm", str_(&record))],
+                    condition: Some(
+                        "attribute_not_exists(provisional_match) \
+                         AND attribute_not_exists(superseded_at) \
+                         AND attribute_not_exists(origin)",
+                    ),
+                },
+            )?
+            .into();
+        let provisional = Update::builder()
+            .table_name(self.table_name("household_txn"))
+            .key("id", str_(&w.provisional_txn_id))
+            .condition_expression("attribute_exists(provisional_key)")
+            .update_expression(
+                "SET superseded_at = :at, matched_txn_id = :bank REMOVE provisional_key",
+            )
+            .expression_attribute_values(":at", AttributeValue::N(w.at.to_string()))
+            .expression_attribute_values(":bank", str_(&w.bank.txn_id))
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        items.push(TransactWriteItem::builder().update(provisional).build());
+        for id in &w.receipt_ids {
+            items.push(self.receipt_move_item(
+                id,
+                &w.provisional_txn_id,
+                &w.bank.txn_id,
+                Some(&w.provisional_txn_id),
+            )?);
+        }
+        self.transact_write("match_household_provisional", items)
+            .await
+    }
+
+    async fn unmatch_household_provisional(
+        &self,
+        w: &db::ProvisionalMatchWrite,
+    ) -> db::Result<bool> {
+        let str_ = |v: &str| AttributeValue::S(v.to_string());
+        let mut items: Vec<TransactWriteItem> = self
+            .enrichment_write_items(
+                &w.bank,
+                &EnrichmentExtras {
+                    sets: Vec::new(),
+                    removes: vec!["provisional_match"],
+                    values: Vec::new(),
+                    condition: Some("attribute_exists(provisional_match)"),
+                },
+            )?
+            .into();
+        let provisional = Update::builder()
+            .table_name(self.table_name("household_txn"))
+            .key("id", str_(&w.provisional_txn_id))
+            .condition_expression("matched_txn_id = :bank")
+            .update_expression("SET provisional_key = :key REMOVE superseded_at, matched_txn_id")
+            .expression_attribute_values(":bank", str_(&w.bank.txn_id))
+            .expression_attribute_values(":key", str_(&w.provisional_posted_key))
+            .build()
+            .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+        items.push(TransactWriteItem::builder().update(provisional).build());
+        for id in &w.receipt_ids {
+            items.push(self.receipt_move_item(id, &w.bank.txn_id, &w.provisional_txn_id, None)?);
+        }
+        self.transact_write("unmatch_household_provisional", items)
+            .await
+    }
+
     async fn household_txn_neighbour(
         &self,
         account_id: &str,
@@ -5125,68 +5436,9 @@ impl db::Handler for Handler {
         &self,
         writes: &[db::TxnEnrichmentWrite],
     ) -> db::Result<bool> {
-        let json = |e: &db::TxnEnrichment| {
-            serde_json::to_string(e).map_err(|e| db::Error::Infrastructure(e.to_string()))
-        };
-        let str_ = |v: &str| AttributeValue::S(v.to_string());
         let mut items = Vec::with_capacity(writes.len() * 2);
         for w in writes {
-            let mut update = Update::builder()
-                .table_name(self.table_name("household_txn"))
-                .key("id", str_(&w.txn_id))
-                .expression_attribute_values(
-                    ":next",
-                    AttributeValue::N((w.expected_version + 1).to_string()),
-                );
-            let (expression, values) = enrichment_update(&w.enrichment)?;
-            update = update.update_expression(expression);
-            for (name, value) in values {
-                update = update.expression_attribute_values(name, value);
-            }
-            update = if w.expected_version == 0 {
-                update.condition_expression(
-                    "attribute_exists(id) AND attribute_not_exists(enrichment_version)",
-                )
-            } else {
-                update
-                    .condition_expression("enrichment_version = :cur")
-                    .expression_attribute_values(
-                        ":cur",
-                        AttributeValue::N(w.expected_version.to_string()),
-                    )
-            };
-            let update = update
-                .build()
-                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
-
-            let event = &w.event;
-            let mut put = Put::builder()
-                .table_name(self.table_name("household_enrichment_event"))
-                .item("id", str_(&event.id))
-                .item("instance_id", str_(&event.instance_id))
-                .item("txn_id", str_(&event.txn_id))
-                .item(
-                    "created_at",
-                    AttributeValue::N(event.created_at.to_string()),
-                )
-                .item("action", str_(event.action.as_str()))
-                .item("source", str_(event.source.as_str()))
-                .item("after", str_(&json(&event.after)?))
-                .condition_expression("attribute_not_exists(id)");
-            if let Some(u) = &event.actor_user_id {
-                put = put.item("actor_user_id", str_(u));
-            }
-            if let Some(c) = event.confidence {
-                put = put.item("confidence", AttributeValue::N(c.to_string()));
-            }
-            if !event.fields.is_empty() {
-                put = put.item("fields", AttributeValue::Ss(event.fields.clone()));
-            }
-            let put = put
-                .build()
-                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
-            items.push(TransactWriteItem::builder().update(update).build());
-            items.push(TransactWriteItem::builder().put(put).build());
+            items.extend(self.enrichment_write_items(w, &EnrichmentExtras::default())?);
         }
         self.transact_write("update_household_txn_enrichments", items)
             .await

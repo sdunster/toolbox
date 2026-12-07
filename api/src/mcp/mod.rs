@@ -29,6 +29,7 @@
 
 pub mod finance;
 pub mod household;
+pub mod household_provisional;
 pub mod household_receipts;
 pub mod tickets;
 pub mod tool;
@@ -162,6 +163,7 @@ fn tool_catalogue() -> Vec<Value> {
     tools.extend(finance::catalogue());
     tools.extend(household::catalogue());
     tools.extend(household_receipts::catalogue());
+    tools.extend(household_provisional::catalogue());
     tools
 }
 
@@ -179,6 +181,9 @@ where
         return outcome;
     }
     if let Some(outcome) = household::dispatch(ctx, name, arguments).await {
+        return outcome;
+    }
+    if let Some(outcome) = household_provisional::dispatch(ctx, name, arguments).await {
         return outcome;
     }
     if let Some(outcome) = household_receipts::dispatch(ctx, name, arguments).await {

@@ -42,6 +42,7 @@ use super::household::{
     HouseholdMerchant, HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
     HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction,
 };
+use super::household_provisional as hp;
 use super::household_receipts::{
     self as hr, HouseholdItemGroupInput, HouseholdItemSplitResult, HouseholdReceipt,
     HouseholdReceiptDetailsInput, HouseholdReceiptItemInput, HouseholdReceiptUpload,
@@ -5083,6 +5084,109 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             instance_id.as_str(),
             receipt_id.as_str(),
             &details,
+        )
+        .await
+    }
+
+    /// Enter a purchase from its receipt before the bank's export has it:
+    /// a **provisional** transaction. It counts as spending like any
+    /// other, takes enrichment, a split, a spread and receipts, and is
+    /// later matched to its bank transaction
+    /// (`matchHouseholdProvisionalTransaction`) or voided. `enrichment`
+    /// (with `confidence`) is applied as a proposal. When imported
+    /// transactions that could already be this purchase exist, nothing is
+    /// created and they are returned as `candidates`, unless
+    /// `createAnyway`. The same `sourceRef` twice returns the first.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_provisional_transaction(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        input: hp::HouseholdProvisionalInput,
+        enrichment: Option<super::household::HouseholdEnrichmentInput>,
+        confidence: Option<i32>,
+        #[graphql(default = false)] create_anyway: bool,
+    ) -> Result<hp::HouseholdProvisionalCreateResult> {
+        hp::create(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            &input,
+            enrichment.as_ref(),
+            confidence,
+            create_anyway,
+        )
+        .await
+    }
+
+    /// Match a provisional transaction to the imported one that is its
+    /// bank side. The imported one stays and takes the provisional one's
+    /// values (except over anything a person set or confirmed) and its
+    /// receipts; the provisional one is kept, out of every listing and
+    /// total. The amounts must be equal in the same currency unless
+    /// `allowAmountDifference` (a tip, a surcharge, another currency) —
+    /// the imported amount is the one kept, and a split is scaled to it.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn match_household_provisional_transaction(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        provisional_txn_id: ID,
+        txn_id: ID,
+        confidence: i32,
+        #[graphql(default = false)] allow_amount_difference: bool,
+    ) -> Result<hp::HouseholdProvisionalMatchResult> {
+        hp::match_txn(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            provisional_txn_id.as_str(),
+            txn_id.as_str(),
+            confidence,
+            allow_amount_difference,
+        )
+        .await
+    }
+
+    /// Undo a match — a person's decision that the two aren't the same
+    /// purchase. The imported transaction's enrichment goes back to what
+    /// it was before the match, the provisional one is open again and the
+    /// receipts that came with it return to it. Member; refuses another
+    /// kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn unmatch_household_provisional_transaction(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        provisional_txn_id: ID,
+    ) -> Result<hp::HouseholdProvisionalMatchResult> {
+        hp::unmatch(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            provisional_txn_id.as_str(),
+        )
+        .await
+    }
+
+    /// Give up on a provisional transaction: entered by mistake, or it
+    /// never reached the account. It is kept, with its receipts, out of
+    /// every listing and total; there is no un-void. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn void_household_provisional_transaction(
+        &self,
+        instance_id: ID,
+        txn_id: ID,
+        reason: Option<String>,
+    ) -> Result<HouseholdTransaction> {
+        hp::void(
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            reason.as_deref(),
         )
         .await
     }

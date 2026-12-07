@@ -1165,6 +1165,15 @@ enum HouseholdEnrichmentAction {
 	values didn't change.
 	"""
 	FOLLOW_UP
+	"""
+	A provisional transaction was matched to this one and its values
+	merged in (`matchHouseholdProvisionalTransaction`).
+	"""
+	MATCH
+	"""
+	That match was undone and the values put back as they were.
+	"""
+	UNMATCH
 }
 
 """
@@ -1605,6 +1614,13 @@ type HouseholdImportResult {
 	was written, and `batch` is that earlier import.
 	"""
 	alreadyImported: Boolean!
+	"""
+	Provisional transactions (entered from a receipt) that one of this
+	account's imported transactions could be the bank side of — for
+	`matchHouseholdProvisionalTransaction`. Suggestions only; nothing
+	is matched by an import.
+	"""
+	provisionalSuggestions: [HouseholdProvisionalSuggestion!]!
 }
 
 """
@@ -1769,6 +1785,151 @@ input HouseholdPersonInput {
 enum HouseholdPersonKindType {
 	ADULT
 	CHILD
+}
+
+"""
+`createHouseholdProvisionalTransaction`'s result.
+"""
+type HouseholdProvisionalCreateResult {
+	"""
+	The provisional transaction — new, or the one already entered from
+	the same `sourceRef`. `null` when nothing was created because
+	`candidates` were found.
+	"""
+	transaction: HouseholdTransaction
+	created: Boolean!
+	"""
+	The same `sourceRef` was entered before; `transaction` is that one
+	(which may since have been matched or voided).
+	"""
+	alreadyExists: Boolean!
+	"""
+	Imported transactions that could already be this purchase (the
+	same amount, within a week). When there are any and `createAnyway`
+	wasn't passed, nothing is created: attach the receipt to the right
+	one instead.
+	"""
+	candidates: [HouseholdTransaction!]!
+}
+
+"""
+A purchase entered from its receipt.
+"""
+input HouseholdProvisionalInput {
+	"""
+	The account it was paid from — where its bank transaction is
+	expected to turn up.
+	"""
+	accountId: ID!
+	"""
+	`YYYY-MM-DD`, the day of the purchase.
+	"""
+	date: String!
+	"""
+	Signed from the account's side: a purchase is negative, a refund
+	positive.
+	"""
+	amountCents: Int!
+	"""
+	Defaults to the account's currency.
+	"""
+	currency: String
+	"""
+	What it was, in a few words — usually the merchant as the receipt
+	names it (at most 200 characters).
+	"""
+	description: String!
+	"""
+	What it was entered from (an email's Message-ID, a receipt or order
+	number; at most 300 characters). Entering the same one again
+	returns the transaction already there.
+	"""
+	sourceRef: String
+}
+
+"""
+An open provisional transaction and where it stands.
+"""
+type HouseholdProvisionalItem {
+	transaction: HouseholdTransaction!
+	"""
+	Its account's imports have gone a week or more past it and it is
+	still unmatched: its bank transaction is probably there under
+	another amount or date (and counted twice), or it never reached
+	the account.
+	"""
+	stale: Boolean!
+	"""
+	Imported transactions that could be its bank side — the same
+	amount, within a week — closest first.
+	"""
+	candidates: [HouseholdTransaction!]!
+}
+
+"""
+The provisional transaction an imported one took over from.
+"""
+type HouseholdProvisionalMatchInfo {
+	provisionalTxnId: ID!
+	"""
+	0–100: how sure whoever matched them was.
+	"""
+	confidence: Int!
+	"""
+	Unix seconds.
+	"""
+	matchedAt: Int!
+}
+
+"""
+`matchHouseholdProvisionalTransaction`/`unmatch…`'s result.
+"""
+type HouseholdProvisionalMatchResult {
+	"""
+	The imported transaction, as it is now.
+	"""
+	transaction: HouseholdTransaction!
+	"""
+	The provisional one, as it is now.
+	"""
+	provisional: HouseholdTransaction!
+	"""
+	`false` when they were already matched (or unmatched): nothing was
+	written.
+	"""
+	changed: Boolean!
+	"""
+	Fields the imported transaction took from the provisional one (on
+	an unmatch: fields put back as they were).
+	"""
+	taken: [HouseholdEnrichmentField!]!
+	"""
+	Fields the provisional one had that the imported one kept its own
+	value for, because a person set or confirmed it.
+	"""
+	kept: [HouseholdEnrichmentField!]!
+	"""
+	The amounts differ, so the split was scaled to the imported amount.
+	"""
+	splitsScaled: Boolean!
+	"""
+	The split couldn't be scaled (a part would round to nothing) and
+	was left behind.
+	"""
+	splitsDropped: Boolean!
+	"""
+	Receipts that changed hands.
+	"""
+	receiptsMoved: Int!
+}
+
+"""
+A provisional transaction and the imported one it could be matched to.
+"""
+type HouseholdProvisionalSuggestion {
+	provisional: HouseholdTransaction!
+	transaction: HouseholdTransaction!
+	daysApart: Int!
 }
 
 """
@@ -2009,6 +2170,16 @@ type HouseholdReviewQueue {
 	they are waiting to be asked about those.
 	"""
 	followUps: Int!
+	"""
+	Provisional transactions still waiting for their bank transaction
+	(`householdProvisionalTransactions`).
+	"""
+	provisional: Int!
+	"""
+	Those of them whose account's imports have gone a week past them:
+	each wants matching to its bank transaction, or voiding.
+	"""
+	staleProvisional: Int!
 }
 
 """
@@ -2352,6 +2523,17 @@ type HouseholdSpendingSummary {
 	is not in `spendCents`. After the filters, like it.
 	"""
 	spreadOutCents: Int!
+	"""
+	The part of `spendCents` from provisional transactions: entered
+	from a receipt and not yet seen in a bank's export. One whose bank
+	transaction has since been imported without the two being matched
+	is counted twice.
+	"""
+	provisionalSpendCents: Int!
+	"""
+	Provisional transactions dated in the period, whatever the filters.
+	"""
+	provisionalCount: Int!
 }
 
 """
@@ -2468,10 +2650,40 @@ type HouseholdTransaction {
 	bankCategory: String
 	bankMerchant: String
 	"""
-	The import that added it, and its line in that file.
+	The import that added it, and its line in that file; `null` for a
+	transaction entered by hand (`manual`).
 	"""
-	batchId: ID!
-	lineNo: Int!
+	batchId: ID
+	lineNo: Int
+	"""
+	Entered from a receipt and still waiting for its bank transaction
+	(`createHouseholdProvisionalTransaction`): counted as spending like
+	any other, but nothing a bank has said yet.
+	"""
+	provisional: Boolean!
+	"""
+	Entered by hand rather than imported — still `true` once it has
+	been matched or voided (when `provisional` is `false`).
+	"""
+	manual: Boolean!
+	"""
+	What a manual transaction was entered from, as its creator gave it.
+	"""
+	sourceRef: String
+	"""
+	On a manual transaction that was matched: the imported transaction
+	that took its place, with its values and receipts.
+	"""
+	matchedTxnId: ID
+	"""
+	Unix seconds; set on a manual transaction that was voided.
+	"""
+	voidedAt: Int
+	voidReason: String
+	"""
+	On an imported transaction: the provisional one matched to it.
+	"""
+	provisionalMatch: HouseholdProvisionalMatchInfo
 	kind: HouseholdTxnKind
 	"""
 	A category id from `householdCategories` (`food.groceries`).
@@ -3905,6 +4117,45 @@ type MutationRoot {
 	"""
 	updateHouseholdReceipt(instanceId: ID!, receiptId: ID!, details: HouseholdReceiptDetailsInput!): HouseholdReceipt!
 	"""
+	Enter a purchase from its receipt before the bank's export has it:
+	a **provisional** transaction. It counts as spending like any
+	other, takes enrichment, a split, a spread and receipts, and is
+	later matched to its bank transaction
+	(`matchHouseholdProvisionalTransaction`) or voided. `enrichment`
+	(with `confidence`) is applied as a proposal. When imported
+	transactions that could already be this purchase exist, nothing is
+	created and they are returned as `candidates`, unless
+	`createAnyway`. The same `sourceRef` twice returns the first.
+	Member; refuses another kind.
+	"""
+	createHouseholdProvisionalTransaction(instanceId: ID!, input: HouseholdProvisionalInput!, enrichment: HouseholdEnrichmentInput, confidence: Int, createAnyway: Boolean! = false): HouseholdProvisionalCreateResult!
+	"""
+	Match a provisional transaction to the imported one that is its
+	bank side. The imported one stays and takes the provisional one's
+	values (except over anything a person set or confirmed) and its
+	receipts; the provisional one is kept, out of every listing and
+	total. The amounts must be equal in the same currency unless
+	`allowAmountDifference` (a tip, a surcharge, another currency) —
+	the imported amount is the one kept, and a split is scaled to it.
+	Member; refuses another kind.
+	"""
+	matchHouseholdProvisionalTransaction(instanceId: ID!, provisionalTxnId: ID!, txnId: ID!, confidence: Int!, allowAmountDifference: Boolean! = false): HouseholdProvisionalMatchResult!
+	"""
+	Undo a match — a person's decision that the two aren't the same
+	purchase. The imported transaction's enrichment goes back to what
+	it was before the match, the provisional one is open again and the
+	receipts that came with it return to it. Member; refuses another
+	kind.
+	"""
+	unmatchHouseholdProvisionalTransaction(instanceId: ID!, provisionalTxnId: ID!): HouseholdProvisionalMatchResult!
+	"""
+	Give up on a provisional transaction: entered by mistake, or it
+	never reached the account. It is kept, with its receipts, out of
+	every listing and total; there is no un-void. Member; refuses
+	another kind.
+	"""
+	voidHouseholdProvisionalTransaction(instanceId: ID!, txnId: ID!, reason: String): HouseholdTransaction!
+	"""
 	Take a receipt off its transaction. Nothing is deleted: the row and
 	the file are kept, out of every listing and search. Member; refuses
 	another kind.
@@ -4677,6 +4928,14 @@ type QueryRoot {
 	refuses another kind.
 	"""
 	householdReceiptFile(instanceId: ID!, receiptId: ID!, inline: Boolean! = false): HouseholdReceiptFile!
+	"""
+	Provisional transactions still waiting for their bank transaction
+	(entered from a receipt by `createHouseholdProvisionalTransaction`,
+	not yet matched or voided), oldest first — each with whether it is
+	`stale` and the imported transactions that could be its bank side.
+	Member; refuses another kind.
+	"""
+	householdProvisionalTransactions(instanceId: ID!): [HouseholdProvisionalItem!]!
 	"""
 	Search the lines of every attached receipt by name: a line matches
 	when its name contains every word of `query` (ignoring case), dated

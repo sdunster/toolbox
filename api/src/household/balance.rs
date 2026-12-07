@@ -175,6 +175,8 @@ mod tests {
             created_at: 0,
             superseded_at: None,
             superseded_by: None,
+            manual: None,
+            matched: None,
             enrichment: Default::default(),
             enrichment_version: 0,
         }

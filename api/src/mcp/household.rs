@@ -191,6 +191,8 @@ fn balance_check_schema() -> Value {
 /// The fields every transaction tool returns.
 const TXN_FIELDS: &str = "id accountId postedDate amountCents currency description \
     balanceAfterCents bankTxnType bankCategory bankMerchant batchId lineNo \
+    provisional manual sourceRef matchedTxnId voidedAt voidReason \
+    provisionalMatch { provisionalTxnId confidence matchedAt } \
     kind category merchantId tags beneficiaryPersonId essential business eventId \
     spread { from to } \
     transferTxnId refundOfTxnId refundedByTxnIds \
@@ -201,7 +203,8 @@ const TXN_FIELDS: &str = "id accountId postedDate amountCents currency descripti
     followUp { note flaggedAt }";
 
 /// What a list of candidate transactions shows of each unless `verbose`.
-const TXN_BRIEF_FIELDS: &str = "id accountId postedDate amountCents currency description";
+pub(super) const TXN_BRIEF_FIELDS: &str =
+    "id accountId postedDate amountCents currency description";
 
 /// At most this many pairs in one `link_household_transfers` call.
 const MAX_LINK_PAIRS: usize = 50;
@@ -503,8 +506,27 @@ fn batch_schema() -> Value {
     })
 }
 
-fn txn_schema() -> Value {
+pub(super) fn txn_schema() -> Value {
     let opt_str = json!({ "type": ["string", "null"] });
+    let manual = json!({
+            "provisional": { "type": "boolean", "description": "Entered from a receipt and \
+                still waiting for its bank transaction \
+                (create_household_provisional_transaction): counted as spending, but not yet \
+                something a bank has said." },
+            "manual": { "type": "boolean", "description": "Entered by hand, not imported - \
+                still true once matched or voided." },
+            "sourceRef": opt_str.clone(),
+            "matchedTxnId": { "type": ["string", "null"], "description": "On a matched \
+                manual transaction: the imported one that took its place." },
+            "voidedAt": { "type": ["integer", "null"] },
+            "voidReason": opt_str.clone(),
+            "provisionalMatch": { "type": ["object", "null"], "description": "On an imported \
+                transaction: the provisional one matched to it.", "properties": {
+                    "provisionalTxnId": { "type": "string" },
+                    "confidence": { "type": "integer" },
+                    "matchedAt": { "type": "integer" },
+                } },
+    });
     let mut schema = json!({
         "type": "object",
         "properties": {
@@ -519,8 +541,9 @@ fn txn_schema() -> Value {
             "bankTxnType": opt_str,
             "bankCategory": opt_str,
             "bankMerchant": opt_str,
-            "batchId": { "type": "string" },
-            "lineNo": { "type": "integer" },
+            "batchId": { "type": ["string", "null"], "description": "The import it came \
+                from; null for one entered by hand." },
+            "lineNo": { "type": ["integer", "null"] },
             "kind": { "type": ["string", "null"], "description": "Enrichment (null until \
                 set): SPEND, INCOME, TRANSFER, REFUND, FEE, INTEREST, INVESTMENT, TAX or NOTICE." },
             "category": opt_str,
@@ -571,6 +594,9 @@ fn txn_schema() -> Value {
             "from": { "type": "string" },
             "to": { "type": "string" },
         } });
+    if let (Some(props), Value::Object(manual)) = (schema["properties"].as_object_mut(), manual) {
+        props.extend(manual);
+    }
     schema
 }
 
@@ -816,6 +842,16 @@ pub fn catalogue() -> Vec<Value> {
                 "properties": {
                     "batch": batch_schema(),
                     "alreadyImported": { "type": "boolean" },
+                    "provisionalSuggestions": { "type": "array", "description": "Provisional \
+                        transactions (entered from a receipt) that one of this account's \
+                        imported transactions could be the bank side of: the same amount, \
+                        within a week. Nothing is matched by an import - check each and call \
+                        match_household_provisional_transaction.",
+                        "items": { "type": "object", "properties": {
+                            "daysApart": { "type": "integer" },
+                            "provisional": { "type": "object" },
+                            "transaction": { "type": "object" },
+                        } } },
                 },
             })),
             "annotations": { "title": "Import a bank statement", "idempotentHint": true },
@@ -1037,7 +1073,11 @@ pub fn catalogue() -> Vec<Value> {
                 most `limit`; `total` is how many there are in all, and `openConflicts` how \
                 many import conflicts are open (list_household_conflicts). `followUps` is \
                 how many transactions the user flagged for follow-up: if it is not 0, call \
-                list_household_follow_ups and ask the user about those. Work through the queue \
+                list_household_follow_ups and ask the user about those. `provisional` is how \
+                many transactions entered from a receipt still wait for their bank \
+                transaction, and `staleProvisional` how many of those have waited past their \
+                account's imports: if that is not 0, call \
+                list_household_provisional_transactions and match or void each. Work through the queue \
                 with propose_household_enrichment, then show the user anything you were unsure \
                 of. Any member can read.",
             "inputSchema": {
@@ -1054,6 +1094,8 @@ pub fn catalogue() -> Vec<Value> {
                 "total": { "type": "integer" },
                 "openConflicts": { "type": "integer" },
                 "followUps": { "type": "integer" },
+                "provisional": { "type": "integer" },
+                "staleProvisional": { "type": "integer" },
                 "items": { "type": "array", "items": { "type": "object", "properties": {
                     "reason": { "type": "string", "enum": ["NO_KIND", "LOW_CONFIDENCE"] },
                     "transaction": txn_schema(),
@@ -1621,7 +1663,9 @@ pub fn catalogue() -> Vec<Value> {
                 rest on: `unclassified` (transactions with no kind, counted nowhere), \
                 `uncategorisedSpendCents`, `unconverted` and `needsReviewCount` - and, when \
                 they are not zero, what spreading moved across the period's edges: \
-                `spreadFromEarlierCents`, `spreadFromLaterCents` and `spreadOutCents`. Filters \
+                `spreadFromEarlierCents`, `spreadFromLaterCents` and `spreadOutCents`, and \
+                `provisionalSpendCents` (spending entered from receipts that no bank export \
+                has shown yet). Filters \
                 narrow \
                 the spending; `accountId` narrows everything. Any member can read.",
             "inputSchema": {
@@ -1690,6 +1734,11 @@ pub fn catalogue() -> Vec<Value> {
                     (bills in arrears): a recent month is short until its bill is paid." },
                 "spreadOutCents": { "type": "integer", "description": "Spending paid in the \
                     period that its spread counts outside it, so is not in spendCents." },
+                "provisionalSpendCents": { "type": "integer", "description": "The part of \
+                    spendCents from provisional transactions: entered from a receipt, not \
+                    yet seen in a bank export. One whose bank transaction has since been \
+                    imported without the two being matched is counted twice." },
+                "provisionalCount": { "type": "integer" },
             } })),
             "annotations": { "title": "Get a spending summary", "readOnlyHint": true, "idempotentHint": true },
         }),
@@ -1890,7 +1939,8 @@ where
                 "mutation McpImportStatement($accountId: ID!, $filename: String!, \
                  $content: String!) {{ importHouseholdStatement(accountId: $accountId, \
                  filename: $filename, content: $content) {{ alreadyImported \
-                 batch {{ {BATCH_FIELDS} }} }} }}"
+                 batch {{ {BATCH_FIELDS} }} provisionalSuggestions {{ daysApart \
+                 provisional {{ {TXN_BRIEF_FIELDS} }} transaction {{ {TXN_BRIEF_FIELDS} }} }} }} }}"
             );
             rename(
                 ctx.run(
@@ -2123,7 +2173,7 @@ where
             let doc = format!(
                 "query McpNeedsReview($instanceId: ID!, $accountId: ID, $below: Int!, \
                  $limit: Int!) {{ householdNeedsReview(instanceId: $instanceId, accountId: \
-                 $accountId, belowConfidence: $below, limit: $limit) {{ total openConflicts followUps \
+                 $accountId, belowConfidence: $below, limit: $limit) {{ total openConflicts followUps provisional staleProvisional \
                  items {{ reason transaction {{ {TXN_FIELDS} }} }} }} }}"
             );
             let int = |name: &str, default: i64| {
@@ -2574,7 +2624,8 @@ where
                 kinds { kind moneyInCents moneyOutCents count } \
                 unclassified { count moneyInCents moneyOutCents } \
                 unconverted { currency count amountCents } needsReviewCount basis \
-                spreadFromEarlierCents spreadFromLaterCents spreadOutCents } }";
+                spreadFromEarlierCents spreadFromLaterCents spreadOutCents \
+                provisionalSpendCents provisionalCount } }";
             let mut filter = json!({});
             for key in SPENDING_FILTERS {
                 if let Some(v) = string_arg(arguments, key) {

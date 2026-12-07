@@ -143,9 +143,12 @@ pub fn matches(m: &RuleMatch, txn: &HouseholdTxn) -> bool {
             .as_deref()
             .is_some_and(|h| statement::normalize_description(h) == *w),
     };
-    m.description_contains
-        .as_deref()
-        .is_none_or(|d| txn.description_norm.contains(d))
+    // A rule is about how a bank words things; a provisional transaction's
+    // description is whatever its receipt's reader wrote.
+    txn.manual.is_none()
+        && m.description_contains
+            .as_deref()
+            .is_none_or(|d| txn.description_norm.contains(d))
         && same(&m.bank_txn_type, &txn.bank_txn_type)
         && same(&m.bank_category, &txn.bank_category)
         && m.account_id.as_deref().is_none_or(|a| a == txn.account_id)
@@ -238,6 +241,8 @@ mod tests {
             created_at: 0,
             superseded_at: None,
             superseded_by: None,
+            manual: None,
+            matched: None,
             enrichment: Default::default(),
             enrichment_version: 0,
         }

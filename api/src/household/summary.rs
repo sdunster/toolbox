@@ -174,6 +174,15 @@ pub struct Summary {
     /// Household spending paid in the period that its spread counts
     /// outside it, so is not in `spend_cents`. After the filter, like it.
     pub spread_out_cents: i64,
+    /// The part of `spend_cents` that comes from provisional transactions
+    /// — entered from a receipt, not yet seen in a bank's export
+    /// (`household::provisional`). Counted like any other spending; it is
+    /// here because it rests on a receipt's reading, and because one whose
+    /// bank side has since been imported without being matched is in
+    /// `spend_cents` twice.
+    pub provisional_spend_cents: i64,
+    /// Provisional transactions dated in the period, before the filter.
+    pub provisional_count: u32,
 }
 
 /// AUD/USD rates, oldest first: `(date, USD per 1 AUD in millionths)`.
@@ -497,6 +506,10 @@ pub fn summarize(
                 && enrich::needs_review(&t.enrichment, enrich::DEFAULT_REVIEW_BELOW).is_some()
         })
         .count() as u32;
+    out.provisional_count = txns
+        .iter()
+        .filter(|t| t.is_provisional() && period.holds(&t.posted_date))
+        .count() as u32;
     let all = spending_lines(txns, purchases, rates, period);
     out.unconverted = all.unconverted;
     out.spread_out_cents = all
@@ -538,6 +551,9 @@ pub fn summarize(
         out.baseline_spend_cents += baseline;
         if line.category.is_none() {
             out.uncategorised_spend_cents += spend;
+        }
+        if line.txn.is_provisional() {
+            out.provisional_spend_cents += spend;
         }
         if line.txn.posted_date.as_str() < period.from {
             out.spread_from_earlier_cents += spend;
@@ -605,6 +621,8 @@ mod tests {
             created_at: 0,
             superseded_at: None,
             superseded_by: None,
+            manual: None,
+            matched: None,
             enrichment: e,
             enrichment_version: 0,
         }
