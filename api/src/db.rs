@@ -454,6 +454,10 @@ pub struct Instance {
     /// JSON string attribute (`brands`), absent when empty. The instance's
     /// own finance settings are the default brand and are not in here.
     pub brands: Vec<Brand>,
+    /// The one-offs transactions can belong to (household instances only) —
+    /// see [`HouseholdEvent`]. Stored as one JSON string attribute
+    /// (`household_events`), absent when empty.
+    pub household_events: Vec<HouseholdEvent>,
     /// How invoice and credit-note numbers print (finance instances only).
     pub number_format: NumberFormat,
 }
@@ -1363,6 +1367,32 @@ impl TxnEnrichment {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// Most events one household may have: with [`MAX_HOUSEHOLD_EVENT_DESCRIPTION_LEN`]
+/// it keeps the list far inside the 400 KB instance item.
+pub const MAX_HOUSEHOLD_EVENTS: usize = 200;
+/// Longest event description, in characters.
+pub const MAX_HOUSEHOLD_EVENT_DESCRIPTION_LEN: usize = 500;
+
+/// A one-off a household's transactions can belong to (a trip, a build), so
+/// it can be left out of baseline spending. **A transaction names its event
+/// by `name`** (the `event` string in its enrichment), so the name is the
+/// key: unique in the household ignoring case, and never changed. The
+/// `description` is free text saying what belongs — dates, places, the kinds
+/// of transaction. There is no delete: `archived` (only ever `true` in the
+/// JSON) hides it and stops new transactions being given it. `id` is a
+/// nanoid, unique within the instance. See CLAUDE.md's "Household" entry.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HouseholdEvent {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
 }
 
 /// A `household_merchant` row: who a transaction was with, under one
@@ -4627,6 +4657,17 @@ pub trait Handler: Sync {
         previous: &[Brand],
         brands: &[Brand],
     ) -> impl Future<Output = Result<bool>> + Send;
+    /// Replace a household instance's events (JSON; `REMOVE`d when empty),
+    /// conditioned on the stored list still being `previous` — the
+    /// [`Self::set_brands`] pattern, behind `createHouseholdEvent`/
+    /// `updateHouseholdEvent`. `Ok(false)` when the instance is gone or the
+    /// list changed since it was read.
+    fn set_household_events(
+        &self,
+        instance_id: &str,
+        previous: &[HouseholdEvent],
+        events: &[HouseholdEvent],
+    ) -> impl Future<Output = Result<bool>> + Send;
 
     // ── message_delivery ──────────────────────────────────────────────────
     /// Upsert one recipient's delivery status for one ticket message,
@@ -5125,6 +5166,7 @@ mod tests {
             payment_terms_days: None,
             broadcast_senders: Vec::new(),
             brands: Vec::new(),
+            household_events: Vec::new(),
             number_format: NumberFormat::default(),
         };
         assert!(require_instance_kind(&instance, InstanceKind::Finance).is_ok());
@@ -5154,6 +5196,7 @@ mod tests {
             payment_terms_days: None,
             broadcast_senders: Vec::new(),
             brands: Vec::new(),
+            household_events: Vec::new(),
             number_format: NumberFormat::default(),
         };
         assert_eq!(instance.currency_or_default(), "AUD");

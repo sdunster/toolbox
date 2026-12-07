@@ -529,6 +529,7 @@ pub(crate) mod tests {
             payment_terms_days: None,
             broadcast_senders: vec![],
             brands: vec![],
+            household_events: vec![],
             number_format: db::NumberFormat::default(),
         }
     }

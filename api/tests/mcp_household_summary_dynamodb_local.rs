@@ -74,6 +74,17 @@ async fn world(slug: &str) -> Option<World> {
     let outsider = make_user(&f, &format!("{slug}-outsider"), false).await;
     add_member(&f, &member, &instance, false).await;
     let token = access_token_for(&f, &member).await;
+    // A transaction's event must be one of the household's.
+    for name in ["Japan 2026"] {
+        call_tool(
+            &f,
+            &token,
+            "create_household_event",
+            json!({"instanceId": instance, "name": name}),
+        )
+        .await
+        .unwrap();
+    }
     let mut everyday = String::new();
     for (name, number, rows) in [
         ("Everyday", "111111111", EVERYDAY),

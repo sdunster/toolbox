@@ -133,6 +133,7 @@ mod tests {
             payment_terms_days: None,
             broadcast_senders: Vec::new(),
             brands,
+            household_events: Vec::new(),
             number_format: db::NumberFormat::default(),
         }
     }

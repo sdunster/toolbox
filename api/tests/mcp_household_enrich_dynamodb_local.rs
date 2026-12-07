@@ -50,6 +50,17 @@ async fn world() -> Option<World> {
     let outsider = make_user(&f, "mcp-hh-enrich-outsider", false).await;
     add_member(&f, &member, &instance, false).await;
     let token = access_token_for(&f, &member).await;
+    // A transaction's event must be one of the household's.
+    for name in ["Party", "Trip"] {
+        call_tool(
+            &f,
+            &token,
+            "create_household_event",
+            json!({"instanceId": instance, "name": name}),
+        )
+        .await
+        .unwrap();
+    }
     let account = call_tool(
         &f,
         &token,
@@ -140,6 +151,158 @@ fn prov<'a>(txn: &'a Value, field: &str) -> &'a Value {
         .iter()
         .find(|p| p["field"] == field)
         .unwrap_or(&Value::Null)
+}
+
+#[tokio::test]
+async fn events_are_records_a_transaction_must_name() {
+    let Some(w) = world().await else { return };
+    let groceries = w.txns[0].clone();
+
+    let created = call(
+        &w,
+        "create_household_event",
+        json!({"instanceId": w.instance, "name": " Japan 2026 ",
+               "description": " 3-17 May 2026: flights, hotels, anything in yen "}),
+    )
+    .await
+    .unwrap()["event"]
+        .clone();
+    assert_eq!(created["name"], "Japan 2026");
+    assert_eq!(
+        created["description"],
+        "3-17 May 2026: flights, hotels, anything in yen"
+    );
+    assert_eq!(created["archived"], false);
+    let dup = call(
+        &w,
+        "create_household_event",
+        json!({"instanceId": w.instance, "name": "JAPAN 2026"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(dup.contains("already an event"), "{dup}");
+
+    // Only an event that exists, spelled exactly, can be given to a
+    // transaction — by a proposal, a confirmation or a rule.
+    for (name, needle) in [("Bali", "create it first"), ("japan 2026", "did you mean")] {
+        let err = propose(
+            &w,
+            json!([{"txnId": groceries, "event": name, "confidence": 90}]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains(needle), "{name}: {err}");
+        let err = confirm(&w, json!([{"txnId": groceries, "event": name}]))
+            .await
+            .unwrap_err();
+        assert!(err.contains(needle), "{name}: {err}");
+    }
+    let err = call(
+        &w,
+        "create_household_rule",
+        json!({"instanceId": w.instance, "name": "Trips", "priority": 100,
+               "match": {"descriptionContains": "woolworths"},
+               "set": {"event": "Bali"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("create it first"), "{err}");
+    let ok = propose(
+        &w,
+        json!([{"txnId": groceries, "event": "Japan 2026", "confidence": 90}]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok[0]["applied"], json!(["EVENT"]));
+
+    // Only what is passed changes; a blank description removes it.
+    let id = created["id"].clone();
+    let archived = call(
+        &w,
+        "update_household_event",
+        json!({"instanceId": w.instance, "id": id, "archived": true}),
+    )
+    .await
+    .unwrap()["event"]
+        .clone();
+    assert_eq!(archived["archived"], true);
+    assert_eq!(archived["description"], created["description"]);
+    let cleared = call(
+        &w,
+        "update_household_event",
+        json!({"instanceId": w.instance, "id": id, "description": ""}),
+    )
+    .await
+    .unwrap()["event"]
+        .clone();
+    assert_eq!(cleared["description"], Value::Null);
+    assert_eq!(cleared["archived"], true);
+
+    // Archived: hidden, no longer given out, but its name stays taken and
+    // the transaction that has it keeps it.
+    let names = |v: &Value| -> Vec<String> {
+        v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let listed = call(
+        &w,
+        "list_household_events",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(names(&listed), ["Party", "Trip"]);
+    let all = call(
+        &w,
+        "list_household_events",
+        json!({"instanceId": w.instance, "includeArchived": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(names(&all), ["Japan 2026", "Party", "Trip"]);
+    let other = w.txns[1].clone();
+    let err = propose(
+        &w,
+        json!([{"txnId": other, "event": "Japan 2026", "confidence": 90}]),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("archived"), "{err}");
+    let kept = confirm(&w, json!([{"txnId": groceries}])).await.unwrap();
+    assert_eq!(kept[0]["transaction"]["event"], "Japan 2026");
+
+    let missing = call(
+        &w,
+        "update_household_event",
+        json!({"instanceId": w.instance, "id": "nope", "archived": true}),
+    )
+    .await
+    .unwrap_err();
+    assert!(missing.contains("missing"), "{missing}");
+
+    // An outsider can neither see nor add them.
+    for (tool, args) in [
+        ("list_household_events", json!({"instanceId": w.instance})),
+        (
+            "create_household_event",
+            json!({"instanceId": w.instance, "name": "X"}),
+        ),
+        (
+            "update_household_event",
+            json!({"instanceId": w.instance, "id": id, "archived": false}),
+        ),
+    ] {
+        assert!(
+            call_tool(&w.f, &w.outsider_token, tool, args)
+                .await
+                .is_err(),
+            "{tool}"
+        );
+    }
 }
 
 #[tokio::test]

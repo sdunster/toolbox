@@ -1069,6 +1069,15 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn set_household_events(
+        &self,
+        _instance_id: &str,
+        _previous: &[db::HouseholdEvent],
+        _events: &[db::HouseholdEvent],
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
     // ── message_delivery ──────────────────────────────────────────────────
 
     async fn record_message_delivery(

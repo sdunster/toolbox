@@ -76,6 +76,17 @@ async fn world(slug: &str) -> Option<World> {
     let outsider = make_user(&f, &format!("{slug}-outsider"), false).await;
     add_member(&f, &member, &instance, false).await;
     let token = access_token_for(&f, &member).await;
+    // A transaction's event must be one of the household's.
+    for name in ["Trip"] {
+        call_tool(
+            &f,
+            &token,
+            "create_household_event",
+            json!({"instanceId": instance, "name": name}),
+        )
+        .await
+        .unwrap();
+    }
     for (name, number, rows) in [
         ("Everyday", "111111111", EVERYDAY),
         ("Savings", "222222222", SAVINGS),

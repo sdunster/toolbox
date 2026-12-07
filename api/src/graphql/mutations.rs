@@ -37,9 +37,9 @@ use super::finance::{
 use super::household::{
     self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
     HouseholdConflict, HouseholdConflictResolution, HouseholdEnrichmentConfirmation,
-    HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdFinanceLinkKind,
-    HouseholdImportResult, HouseholdLinkKind, HouseholdLinkResult, HouseholdMerchant,
-    HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
+    HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdEvent,
+    HouseholdFinanceLinkKind, HouseholdImportResult, HouseholdLinkKind, HouseholdLinkResult,
+    HouseholdMerchant, HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
     HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction,
 };
 use super::query::{
@@ -4695,6 +4695,51 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         name: String,
     ) -> Result<HouseholdMerchant> {
         hh::update_merchant(ctx, &*self.app, id.as_str(), &name).await
+    }
+
+    /// Add an event — a one-off (a trip, a build) transactions can belong
+    /// to, so it can be left out of baseline spending. A transaction's
+    /// `event` must name one. Names are unique in the household, ignoring
+    /// case, and can't be changed afterwards; `description` says what
+    /// belongs (dates, places, kinds of transaction). Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_event(
+        &self,
+        instance_id: ID,
+        name: String,
+        description: Option<String>,
+    ) -> Result<HouseholdEvent> {
+        hh::create_event(
+            &*self.app,
+            instance_id.as_str(),
+            &name,
+            description.as_deref(),
+        )
+        .await
+    }
+
+    /// Change an event's description and whether it is archived. Only
+    /// what is given changes; a blank `description` removes it. An
+    /// archived event is hidden and can't be given to a transaction; those
+    /// that have it keep it. There is no rename and no delete. Member;
+    /// `NOT_FOUND` for an id the household doesn't have.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn update_household_event(
+        &self,
+        instance_id: ID,
+        id: ID,
+        description: Option<String>,
+        archived: Option<bool>,
+    ) -> Result<HouseholdEvent> {
+        hh::update_event(
+            &*self.app,
+            instance_id.as_str(),
+            id.as_str(),
+            description.as_deref(),
+            archived,
+        )
+        .await
     }
 
     /// Add a rule: transactions matching `match` get the values in `set`,

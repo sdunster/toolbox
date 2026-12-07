@@ -439,6 +439,11 @@ impl TryInto<db::Instance> for Item {
                     .map_err(|e| anyhow!("Instance has corrupt brands: {e}"))?,
                 None => Vec::new(),
             },
+            household_events: match self.string_field("household_events")? {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| anyhow!("Instance has corrupt household_events: {e}"))?,
+                None => Vec::new(),
+            },
             number_format: db::NumberFormat {
                 invoice_prefix: self.string_field("invoice_number_prefix")?,
                 credit_note_prefix: self.string_field("credit_note_number_prefix")?,
@@ -3072,6 +3077,7 @@ impl db::Handler for Handler {
             payment_terms_days: None,
             broadcast_senders: Vec::new(),
             brands: Vec::new(),
+            household_events: Vec::new(),
             number_format: db::NumberFormat::default(),
         })
     }
@@ -7544,6 +7550,48 @@ impl db::Handler for Handler {
             .send()
             .await;
         conditional_write_result("set_brands", resp)
+    }
+
+    async fn set_household_events(
+        &self,
+        instance_id: &str,
+        previous: &[db::HouseholdEvent],
+        events: &[db::HouseholdEvent],
+    ) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let to_json = |list: &[db::HouseholdEvent]| -> db::Result<Option<String>> {
+            if list.is_empty() {
+                return Ok(None);
+            }
+            serde_json::to_string(list).map(Some).map_err(|e| {
+                db::Error::Infrastructure(format!("serializing household_events: {e}"))
+            })
+        };
+        let mut req = self
+            .client
+            .update_item()
+            .table_name(self.table_name("instance"))
+            .key("id", AttributeValue::S(instance_id.to_string()));
+        // Compared as strings, as in `set_brands`.
+        req = match to_json(previous)? {
+            Some(old) => req
+                .condition_expression("attribute_exists(id) AND household_events = :old")
+                .expression_attribute_values(":old", AttributeValue::S(old)),
+            None => req.condition_expression(
+                "attribute_exists(id) AND attribute_not_exists(household_events)",
+            ),
+        };
+        req = match to_json(events)? {
+            Some(new) => req
+                .update_expression("SET household_events = :new")
+                .expression_attribute_values(":new", AttributeValue::S(new)),
+            None => req.update_expression("REMOVE household_events"),
+        };
+        let resp = req
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await;
+        conditional_write_result("set_household_events", resp)
     }
 
     // ── message_delivery ──────────────────────────────────────────────────

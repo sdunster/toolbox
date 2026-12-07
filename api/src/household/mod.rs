@@ -9,6 +9,7 @@ pub mod capital_one;
 pub mod category;
 pub mod coverage;
 pub mod enrich;
+pub mod event;
 pub mod fx;
 pub mod import;
 pub mod links;

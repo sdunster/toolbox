@@ -95,6 +95,12 @@ const householdPageQuery = graphql`
       }
       createdAt
     }
+    householdEvents(instanceId: $instanceId, includeArchived: true) {
+      id
+      name
+      description
+      archived
+    }
     householdRules(instanceId: $instanceId) {
       id
       name
@@ -400,6 +406,33 @@ function Content({ instanceId }: { instanceId: string }) {
               </tr>
             ))}
           </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">Events</h2>
+        {data.householdEvents.length === 0 ? (
+          <p className="text-sm text-ink-muted">No events yet.</p>
+        ) : (
+          <>
+            <p className="text-sm text-ink-muted">
+              One-offs a transaction can belong to, left out of baseline
+              spending.
+            </p>
+            <Table headings={["Name", "What belongs to it"]}>
+              {data.householdEvents.map((e) => (
+                <tr key={e.id} className={e.archived ? "opacity-50" : ""}>
+                  <td className={td}>
+                    {e.name}
+                    {e.archived ? " (archived)" : ""}
+                  </td>
+                  <td className={`${td} whitespace-pre-wrap`}>
+                    {e.description ?? ""}
+                  </td>
+                </tr>
+              ))}
+            </Table>
+          </>
         )}
       </section>
 

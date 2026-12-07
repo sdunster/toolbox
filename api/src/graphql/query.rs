@@ -26,11 +26,11 @@ use super::finance::{
 };
 use super::household::{
     self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdBalanceCheck,
-    HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdFxRate,
-    HouseholdImportBatch, HouseholdMerchant, HouseholdPerson, HouseholdReviewQueue, HouseholdRule,
-    HouseholdRuleMatchInput, HouseholdRuleMatches, HouseholdSpendingFilter,
-    HouseholdSpendingGroupBy, HouseholdSpendingSummary, HouseholdTransaction,
-    HouseholdTransferSuggestions,
+    HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdEvent,
+    HouseholdFxRate, HouseholdImportBatch, HouseholdMerchant, HouseholdPerson,
+    HouseholdReviewQueue, HouseholdRule, HouseholdRuleMatchInput, HouseholdRuleMatches,
+    HouseholdSpendingFilter, HouseholdSpendingGroupBy, HouseholdSpendingSummary,
+    HouseholdTransaction, HouseholdTransferSuggestions,
 };
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3864,6 +3864,20 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdMerchant>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::list_merchants(&**app, instance_id.as_str()).await
+    }
+
+    /// A household instance's events — the one-offs a transaction's `event`
+    /// can name — by name. Archived ones only with `includeArchived`.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_events(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        #[graphql(default = false)] include_archived: bool,
+    ) -> Result<Vec<HouseholdEvent>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::list_events(&**app, instance_id.as_str(), include_archived).await
     }
 
     /// A household instance's rules, in the order they run. Member; refuses

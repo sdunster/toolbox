@@ -88,6 +88,11 @@ instance record, so projecting more into the index would just be wasted storage.
   at most `db::MAX_BRANDS` (20), absent when empty. The finance settings above are the default
   brand and are not in it. Written whole by `set_brands`, conditioned exactly like
   `broadcast_senders`. See CLAUDE.md's "Brands" entry.
+- `household_events` (S) — household instances only: JSON list of the one-offs a transaction's
+  `event` can name (`db::HouseholdEvent` — `id`, `name`, optional `description`, `archived` only
+  ever `true`, `created_at`, `updated_at`), absent when empty. A transaction's enrichment holds
+  an event's `name`, so names are unique ignoring case and never change. Written whole by
+  `set_household_events`, conditioned exactly like `brands`.
 - `deleted` (Bool) — soft-delete marker, same omit convention: only ever
   written `true`; absent means active. Set/cleared only via
   `InstanceUpdateShape::SetDeleted` (`setInstanceDeleted`/`bin/cli.rs`'s

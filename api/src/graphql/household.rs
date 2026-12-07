@@ -1838,6 +1838,131 @@ pub async fn update_merchant<A: App + HasDb>(
     .into())
 }
 
+/// A one-off a household's transactions can belong to — a trip, a build
+/// (`householdEvents`). A transaction's `event` is one of these, by `name`.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdEvent {
+    pub id: ID,
+    /// What a transaction's `event` holds. Unique in the household ignoring
+    /// case, and never changed.
+    pub name: String,
+    /// What belongs to it: dates, places, the kinds of transaction.
+    pub description: Option<String>,
+    /// Hidden, and no longer given to transactions; those that have it keep
+    /// it.
+    pub archived: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<db::HouseholdEvent> for HouseholdEvent {
+    fn from(e: db::HouseholdEvent) -> Self {
+        Self {
+            id: ID(e.id),
+            name: e.name,
+            description: e.description,
+            archived: e.archived,
+            created_at: e.created_at as i64,
+            updated_at: e.updated_at as i64,
+        }
+    }
+}
+
+/// `householdEvents`: by name, archived ones only when asked for.
+pub async fn list_events<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    include_archived: bool,
+) -> Result<Vec<HouseholdEvent>> {
+    let instance = household_instance(app, instance_id).await?;
+    let mut events: Vec<db::HouseholdEvent> = instance
+        .household_events
+        .into_iter()
+        .filter(|e| include_archived || !e.archived)
+        .collect();
+    events.sort_by_key(|e| e.name.to_lowercase());
+    Ok(events.into_iter().map(Into::into).collect())
+}
+
+/// Write `events` over the list `instance` was read with — `CONFLICT` if it
+/// changed in between.
+async fn save_events<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    events: &[db::HouseholdEvent],
+) -> Result<()> {
+    if !app
+        .db()
+        .set_household_events(&instance.id, &instance.household_events, events)
+        .await?
+    {
+        return Err(ApiError::conflict(
+            "The household's events changed while you were editing them — try again",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `createHouseholdEvent`: names are unique in a household, ignoring case.
+pub async fn create_event<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    name: &str,
+    description: Option<&str>,
+) -> Result<HouseholdEvent> {
+    use household::event;
+    let instance = household_instance(app, instance_id).await?;
+    let name =
+        event::validate_new_name(name, &instance.household_events).map_err(|e| anyhow!(e))?;
+    let description = event::validate_description(description).map_err(|e| anyhow!(e))?;
+    let now = crate::clock::now_sec();
+    let created = db::HouseholdEvent {
+        id: crate::dynamodb::new_id(),
+        name,
+        description,
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+    let mut events = instance.household_events.clone();
+    events.push(created.clone());
+    save_events(app, &instance, &events).await?;
+    Ok(created.into())
+}
+
+/// `updateHouseholdEvent`: only what is given changes — the description (a
+/// blank one removes it) and `archived`. The name can't change:
+/// transactions carry it. `NOT_FOUND` for an id the household doesn't have.
+pub async fn update_event<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    id: &str,
+    description: Option<&str>,
+    archived: Option<bool>,
+) -> Result<HouseholdEvent> {
+    let instance = household_instance(app, instance_id).await?;
+    let mut events = instance.household_events.clone();
+    let event = events
+        .iter_mut()
+        .find(|e| e.id == id)
+        .ok_or_else(|| ApiError::not_found("HouseholdEvent", id))?;
+    let description = match description {
+        Some(d) => household::event::validate_description(Some(d)).map_err(|e| anyhow!(e))?,
+        None => event.description.clone(),
+    };
+    let archived = archived.unwrap_or(event.archived);
+    if event.description == description && event.archived == archived {
+        return Ok(event.clone().into());
+    }
+    event.description = description;
+    event.archived = archived;
+    event.updated_at = crate::clock::now_sec();
+    let updated = event.clone();
+    save_events(app, &instance, &events).await?;
+    Ok(updated.into())
+}
+
 fn raw_patch(v: &HouseholdEnrichmentInput) -> household::enrich::RawPatch<'_> {
     household::enrich::RawPatch {
         kind: v.kind.map(Into::into),
@@ -1851,7 +1976,8 @@ fn raw_patch(v: &HouseholdEnrichmentInput) -> household::enrich::RawPatch<'_> {
     }
 }
 
-/// Every merchant and person the patches refer to must be this household's.
+/// Every merchant, person and event the patches refer to must be this
+/// household's.
 async fn check_patch_refs<A: App + HasDb>(
     app: &A,
     instance: &db::Instance,
@@ -1863,6 +1989,10 @@ async fn check_patch_refs<A: App + HasDb>(
         v.dedup();
         v
     };
+    for name in wanted(|p| p.event.as_ref()) {
+        household::event::check_assignable(&name, &instance.household_events)
+            .map_err(|e| anyhow!(e))?;
+    }
     let merchant_ids = wanted(|p| p.merchant_id.as_ref());
     if !merchant_ids.is_empty() {
         let found = app.db().get_household_merchants(&merchant_ids).await?;
@@ -1890,7 +2020,7 @@ async fn check_patch_refs<A: App + HasDb>(
 
 /// Validate a batch before anything is written: its size, every patch's own
 /// values, every transaction (in this instance, not superseded, named once)
-/// and every merchant and person it refers to. Returns the patches and the
+/// and every merchant, person and event it refers to. Returns the patches and the
 /// transactions, in the batch's order.
 async fn check_enrichment_batch<A: App + HasDb>(
     app: &A,

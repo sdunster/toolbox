@@ -231,6 +231,7 @@ fn verbose_prop() -> Value {
 }
 
 const MERCHANT_FIELDS: &str = "id name createdAt updatedAt";
+const EVENT_FIELDS: &str = "id name description archived createdAt updatedAt";
 
 const RULE_FIELDS: &str = "id name priority disabled createdAt updatedAt \
     match { descriptionContains bankTxnType bankCategory accountId amountMinCents \
@@ -390,7 +391,9 @@ fn enrichment_props() -> serde_json::Map<String, Value> {
         "business": { "type": "boolean", "description": "For the sole-trader business \
             rather than the household." },
         "event": { "type": "string", "description": "A one-off it belongs to (a trip, a \
-            build), so it can be left out of baseline spending." },
+            build), so it can be left out of baseline spending: the exact `name` of one of \
+            list_household_events (create_household_event adds one). Any other value is \
+            refused." },
     });
     match props {
         Value::Object(m) => m,
@@ -412,6 +415,17 @@ fn merchant_schema() -> Value {
     json!({ "type": "object", "properties": {
         "id": { "type": "string" },
         "name": { "type": "string" },
+        "createdAt": { "type": "integer" },
+        "updatedAt": { "type": "integer" },
+    } })
+}
+
+fn event_schema() -> Value {
+    json!({ "type": "object", "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "archived": { "type": "boolean" },
         "createdAt": { "type": "integer" },
         "updatedAt": { "type": "integer" },
     } })
@@ -903,6 +917,70 @@ pub fn catalogue() -> Vec<Value> {
             },
             "outputSchema": wrap("merchant", merchant_schema()),
             "annotations": { "title": "Rename a merchant", "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_events",
+            "title": "List events",
+            "description": "The events of a HOUSEHOLD instance, by name: the one-offs (a trip, \
+                a build, a funeral) a transaction can belong to so it is left out of baseline \
+                spending. Each has a `description` saying what belongs to it - dates, places, \
+                the kinds of transaction - READ IT before giving a transaction an event. A \
+                transaction's `event` is an event's exact `name`. Archived events are listed \
+                only when `includeArchived` is true. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "includeArchived": { "type": "boolean", "default": false },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("events", json!({ "type": "array", "items": event_schema() })),
+            "annotations": { "title": "List events", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "create_household_event",
+            "title": "Add an event",
+            "description": "Add an event to a HOUSEHOLD instance: a one-off (a trip, a build) \
+                whose spending is left out of the baseline. Only at the user's request or with \
+                their agreement - call list_household_events first and reuse one that exists. \
+                The name is what transactions carry: unique in the household ignoring case, and \
+                it CANNOT be changed afterwards. Put what belongs to the event in \
+                `description` (dates, places, who, the kinds of transaction), so transactions \
+                can be matched to it later. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "name": { "type": "string", "description": "At most 60 characters." },
+                    "description": { "type": "string", "description": "At most 500 \
+                        characters." },
+                },
+                "required": ["instanceId", "name"],
+            },
+            "outputSchema": wrap("event", event_schema()),
+            "annotations": { "title": "Add an event" },
+        }),
+        json!({
+            "name": "update_household_event",
+            "title": "Change an event",
+            "description": "Change a household event's description, or archive it. Only the \
+                fields you pass change; an empty `description` removes it. An archived event \
+                is hidden and can no longer be given to a transaction, but those that have it \
+                keep it. An event can't be renamed or deleted. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "id": { "type": "string" },
+                    "description": { "type": "string", "description": "At most 500 \
+                        characters; replaces the whole description." },
+                    "archived": { "type": "boolean" },
+                },
+                "required": ["instanceId", "id"],
+            },
+            "outputSchema": wrap("event", event_schema()),
+            "annotations": { "title": "Change an event", "idempotentHint": true },
         }),
         json!({
             "name": "list_household_needs_review",
@@ -1887,6 +1965,82 @@ where
                 ctx.run(&doc, json!({ "id": id, "name": name })).await,
                 "updateHouseholdMerchant",
                 "merchant",
+            )
+        }
+        "list_household_events" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let include_archived = arguments
+                .get("includeArchived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let doc = format!(
+                "query McpEvents($instanceId: ID!, $includeArchived: Boolean!) {{ \
+                 householdEvents(instanceId: $instanceId, includeArchived: $includeArchived) \
+                 {{ {EVENT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(
+                    &doc,
+                    json!({ "instanceId": instance_id, "includeArchived": include_archived }),
+                )
+                .await,
+                "householdEvents",
+                "events",
+            )
+        }
+        "create_household_event" => {
+            let (Some(instance_id), Some(name)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "name"),
+            ) else {
+                return Some(missing_argument("instanceId/name"));
+            };
+            let doc = format!(
+                "mutation McpCreateEvent($instanceId: ID!, $name: String!, $description: \
+                 String) {{ createHouseholdEvent(instanceId: $instanceId, name: $name, \
+                 description: $description) {{ {EVENT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(
+                    &doc,
+                    json!({
+                        "instanceId": instance_id,
+                        "name": name,
+                        "description": arguments.get("description"),
+                    }),
+                )
+                .await,
+                "createHouseholdEvent",
+                "event",
+            )
+        }
+        "update_household_event" => {
+            let (Some(instance_id), Some(id)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "id"),
+            ) else {
+                return Some(missing_argument("instanceId/id"));
+            };
+            let doc = format!(
+                "mutation McpUpdateEvent($instanceId: ID!, $id: ID!, $description: String, \
+                 $archived: Boolean) {{ updateHouseholdEvent(instanceId: $instanceId, id: $id, \
+                 description: $description, archived: $archived) {{ {EVENT_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(
+                    &doc,
+                    json!({
+                        "instanceId": instance_id,
+                        "id": id,
+                        "description": arguments.get("description"),
+                        "archived": arguments.get("archived"),
+                    }),
+                )
+                .await,
+                "updateHouseholdEvent",
+                "event",
             )
         }
         "list_household_needs_review" => {

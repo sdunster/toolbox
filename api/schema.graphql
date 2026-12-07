@@ -1370,6 +1370,30 @@ type HouseholdEnrichmentValues {
 }
 
 """
+A one-off a household's transactions can belong to — a trip, a build
+(`householdEvents`). A transaction's `event` is one of these, by `name`.
+"""
+type HouseholdEvent {
+	id: ID!
+	"""
+	What a transaction's `event` holds. Unique in the household ignoring
+	case, and never changed.
+	"""
+	name: String!
+	"""
+	What belongs to it: dates, places, the kinds of transaction.
+	"""
+	description: String
+	"""
+	Hidden, and no longer given to transactions; those that have it keep
+	it.
+	"""
+	archived: Boolean!
+	createdAt: Int!
+	updatedAt: Int!
+}
+
+"""
 A row of an export the parser left out.
 """
 type HouseholdExcludedRow {
@@ -3212,6 +3236,23 @@ type MutationRoot {
 	"""
 	updateHouseholdMerchant(id: ID!, name: String!): HouseholdMerchant!
 	"""
+	Add an event — a one-off (a trip, a build) transactions can belong
+	to, so it can be left out of baseline spending. A transaction's
+	`event` must name one. Names are unique in the household, ignoring
+	case, and can't be changed afterwards; `description` says what
+	belongs (dates, places, kinds of transaction). Member; refuses
+	another kind.
+	"""
+	createHouseholdEvent(instanceId: ID!, name: String!, description: String): HouseholdEvent!
+	"""
+	Change an event's description and whether it is archived. Only
+	what is given changes; a blank `description` removes it. An
+	archived event is hidden and can't be given to a transaction; those
+	that have it keep it. There is no rename and no delete. Member;
+	`NOT_FOUND` for an id the household doesn't have.
+	"""
+	updateHouseholdEvent(instanceId: ID!, id: ID!, description: String, archived: Boolean): HouseholdEvent!
+	"""
 	Add a rule: transactions matching `match` get the values in `set`,
 	as source `RULE`. New imports are enriched by the rules as they
 	arrive; creating a rule changes no existing transaction —
@@ -3959,6 +4000,12 @@ type QueryRoot {
 	kind.
 	"""
 	householdMerchants(instanceId: ID!): [HouseholdMerchant!]!
+	"""
+	A household instance's events — the one-offs a transaction's `event`
+	can name — by name. Archived ones only with `includeArchived`.
+	Member; refuses another kind.
+	"""
+	householdEvents(instanceId: ID!, includeArchived: Boolean! = false): [HouseholdEvent!]!
 	"""
 	A household instance's rules, in the order they run. Member; refuses
 	another kind.
