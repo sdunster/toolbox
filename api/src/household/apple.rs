@@ -26,13 +26,11 @@
 //!   import of this format reconciles as `unchecked`, and a balance read off
 //!   a statement (`recordHouseholdBalance`) is what checks the account.
 //!
-//! A row's `line_no` is its position in the file plus one (the markup is a
-//! single line, so a real line number would be the same for every row); the
-//! `header` names the cells kept for each row.
+//! The reading itself is `household::ofx`'s; the `header` names the cells
+//! kept for each row.
 
-use chrono::NaiveDate;
-
-use super::statement::{ParsedRow, ParsedStatement, parse_cents};
+use super::ofx;
+use super::statement::ParsedStatement;
 
 pub const PARSER_NAME: &str = "apple_card_ofx";
 pub const PARSER_VERSION: u32 = 1;
@@ -40,177 +38,35 @@ pub const PARSER_VERSION: u32 = 1;
 pub const INSTITUTION: &str = "apple";
 
 /// The `<ORG>` every Apple Card export carries.
-const ORG: &str = "Apple Card";
+pub const ORG: &str = "Apple Card";
 /// The cells kept for each transaction, in this order.
 const CELLS: [&str; 6] = ["TRNTYPE", "DTPOSTED", "TRNAMT", "FITID", "NAME", "MEMO"];
-
-/// Whether `text` is an OFX file at all (any institution's).
-pub fn detect(text: &str) -> bool {
-    let t = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
-    t.starts_with("OFXHEADER") || t.starts_with("<OFX>") || t.starts_with("<?OFX")
-}
-
-/// `20261205120000[0:GMT]` → `2026-12-05`: the date as written.
-pub fn parse_date(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    let bad = || format!("{s:?} is not an OFX date (expected e.g. 20261205120000[0:GMT])");
-    let digits = s.get(..8).ok_or_else(bad)?;
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(bad());
-    }
-    NaiveDate::parse_from_str(digits, "%Y%m%d")
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .map_err(|_| bad())
-}
-
-fn unescape(raw: &str) -> String {
-    raw.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-/// The text of the first `<TAG>` in `markup`, up to the next tag.
-fn leaf<'a>(markup: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let start = markup.find(&open)? + open.len();
-    let rest = &markup[start..];
-    Some(rest[..rest.find('<').unwrap_or(rest.len())].trim())
-}
-
-/// The leaf elements of one block, in order: `(tag, text)`. Closing tags
-/// are skipped.
-fn leaves(block: &str) -> Result<Vec<(&str, &str)>, String> {
-    let mut out = Vec::new();
-    let mut rest = block.trim();
-    while !rest.is_empty() {
-        let Some(after) = rest.strip_prefix('<') else {
-            return Err("text outside any element".into());
-        };
-        let close = after.find('>').ok_or("an unclosed tag")?;
-        let tag = &after[..close];
-        let body = &after[close + 1..];
-        let end = body.find('<').unwrap_or(body.len());
-        if !tag.starts_with('/') {
-            out.push((tag, body[..end].trim()));
-        }
-        rest = body[end..].trim_start();
-    }
-    Ok(out)
-}
+const SPEC: ofx::Spec = ofx::Spec {
+    parser: PARSER_NAME,
+    parser_version: PARSER_VERSION,
+    cells: &CELLS,
+};
 
 /// Parse an Apple Card OFX export. Refuses any other institution's OFX, the
 /// QFX/QBO variant, and a file with any transaction it can't read — naming
 /// the transaction by its position.
 pub fn parse(text: &str) -> Result<ParsedStatement, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if !detect(text) {
-        return Err("not an OFX file".into());
-    }
-    let markup = &text[text.find("<OFX>").ok_or("the file has no <OFX> element")?..];
-    match leaf(markup, "ORG") {
+    let markup = ofx::markup(text)?;
+    match ofx::org(markup) {
         Some(ORG) => {}
         Some(other) => {
-            return Err(format!(
-                "this OFX file is from {other:?}; only Apple Card OFX exports are supported so far"
-            ));
+            return Err(format!("this OFX file is from {other:?}, not Apple Card"));
         }
         None => return Err("the OFX file doesn't say which institution it is from".into()),
     }
     if markup.contains("<INTU.BID>") {
         return Err(
-            "this is the QFX/QBO variant, which cuts every description to 32 characters; \
-             export the same range as OFX instead"
+            "this is Apple Card's QFX/QBO variant, which cuts every description to 32 \
+             characters; export the same range as OFX instead"
                 .into(),
         );
     }
-    let currency = leaf(markup, "CURDEF")
-        .filter(|c| !c.is_empty())
-        .ok_or("the file names no currency (CURDEF)")?
-        .to_string();
-    let account_number = match leaf(markup, "ACCTID").filter(|a| !a.is_empty()) {
-        Some(raw) => super::normalize_account_number(Some(raw))?,
-        None => return Err("the file names no account (ACCTID)".into()),
-    };
-
-    let mut newest_first: Vec<ParsedRow> = Vec::new();
-    let mut rest = markup;
-    while let Some(start) = rest.find("<STMTTRN>") {
-        let position = newest_first.len() + 1;
-        let at = |e: String| format!("transaction {position}: {e}");
-        let body = &rest[start + "<STMTTRN>".len()..];
-        let end = body
-            .find("</STMTTRN>")
-            .ok_or_else(|| at("has no closing </STMTTRN>".into()))?;
-        let mut cells = vec![String::new(); CELLS.len()];
-        let mut seen = [false; CELLS.len()];
-        for (tag, value) in leaves(&body[..end]).map_err(&at)? {
-            let Some(i) = CELLS.iter().position(|c| *c == tag) else {
-                return Err(at(format!(
-                    "has an element this parser doesn't know, <{tag}>"
-                )));
-            };
-            if seen[i] {
-                return Err(at(format!("has <{tag}> twice")));
-            }
-            seen[i] = true;
-            cells[i] = unescape(value);
-        }
-        let need = |i: usize| -> Result<&str, String> {
-            if cells[i].is_empty() {
-                Err(at(format!("has no {}", CELLS[i])))
-            } else {
-                Ok(cells[i].as_str())
-            }
-        };
-        let posted_date = parse_date(need(1)?).map_err(&at)?;
-        let amount_cents = parse_cents(need(2)?).map_err(&at)?;
-        need(3)?;
-        // Apple puts the description in NAME; a MEMO, if there ever is one,
-        // is kept in the cells but is not the description.
-        let raw_description = need(4)?.to_string();
-        let bank_txn_type = Some(need(0)?.to_string());
-        newest_first.push(ParsedRow {
-            line_no: position + 1,
-            cells,
-            posted_date,
-            amount_cents,
-            raw_description,
-            balance_after_cents: None,
-            bank_txn_type,
-            bank_category: None,
-            bank_merchant: None,
-        });
-        rest = &body[end + "</STMTTRN>".len()..];
-    }
-
-    // Apple lists newest first. A file in neither order isn't one we know
-    // how to put back in the order things happened.
-    let descending = newest_first
-        .windows(2)
-        .all(|w| w[0].posted_date >= w[1].posted_date);
-    let ascending = newest_first
-        .windows(2)
-        .all(|w| w[0].posted_date <= w[1].posted_date);
-    let rows: Vec<ParsedRow> = if descending {
-        newest_first.into_iter().rev().collect()
-    } else if ascending {
-        newest_first
-    } else {
-        return Err("the transactions are not in date order".into());
-    };
-
-    Ok(ParsedStatement {
-        parser: PARSER_NAME,
-        parser_version: PARSER_VERSION,
-        header: CELLS.iter().map(|c| c.to_string()).collect(),
-        account_number,
-        currency: Some(currency),
-        rows,
-        excluded: Vec::new(),
-        range_end_cap: None,
-    })
+    ofx::parse_statement(markup, &SPEC)
 }
 
 #[cfg(test)]
@@ -286,7 +142,7 @@ mod tests {
         let qfx = sample().replace("</FI>", "</FI><INTU.BID>18940");
         assert!(parse(&qfx).unwrap_err().contains("QFX/QBO"));
         let other = sample().replace("<ORG>Apple Card", "<ORG>Some Bank");
-        assert!(parse(&other).unwrap_err().contains("only Apple Card"));
+        assert!(parse(&other).unwrap_err().contains("not Apple Card"));
         assert!(parse("Date,Amount\n").unwrap_err().contains("not an OFX"));
     }
 
@@ -324,14 +180,5 @@ mod tests {
         // Neither oldest- nor newest-first.
         let jumbled = s.replacen("20260304120000", "20260306120000", 1);
         assert!(parse(&jumbled).unwrap_err().contains("date order"));
-    }
-
-    #[test]
-    fn dates() {
-        assert_eq!(parse_date("20261205120000[0:GMT]").unwrap(), "2026-12-05");
-        assert_eq!(parse_date("20260101").unwrap(), "2026-01-01");
-        for bad in ["2026-12-05", "20261305120000", "202612", "", "2026120é"] {
-            assert!(parse_date(bad).is_err(), "{bad}");
-        }
     }
 }

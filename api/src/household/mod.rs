@@ -5,6 +5,7 @@
 
 pub mod apple;
 pub mod balance;
+pub mod capital_one;
 pub mod category;
 pub mod coverage;
 pub mod enrich;
@@ -12,6 +13,7 @@ pub mod fx;
 pub mod import;
 pub mod links;
 pub mod nab;
+pub mod ofx;
 pub mod rules;
 pub mod statement;
 pub mod summary;

@@ -42,7 +42,7 @@ use anyhow::{Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
 use crate::db;
-use crate::household::{apple, nab, rules, statement};
+use crate::household::{apple, capital_one, nab, ofx, rules, statement};
 use crate::storage;
 
 /// The largest file accepted (the biggest real NAB export is ~200 KB).
@@ -56,8 +56,16 @@ const LOOKUP_CHUNK: usize = 100;
 
 /// Pick the parser for a file from how it starts and run it.
 pub fn parse_any(text: &str) -> Result<statement::ParsedStatement, String> {
-    if apple::detect(text) {
-        return apple::parse(text);
+    if ofx::detect(text) {
+        return match ofx::markup(text).ok().and_then(ofx::org) {
+            Some(apple::ORG) => apple::parse(text),
+            Some(capital_one::ORG) => capital_one::parse(text),
+            Some(other) => Err(format!(
+                "this OFX file is from {other:?}; only Apple Card and Capital One OFX exports \
+                 are supported so far"
+            )),
+            None => Err("the OFX file doesn't say which institution it is from".into()),
+        };
     }
     let first = text
         .strip_prefix('\u{feff}')
@@ -70,7 +78,7 @@ pub fn parse_any(text: &str) -> Result<statement::ParsedStatement, String> {
         return nab::parse(text);
     }
     Err(
-        "unrecognised file: only NAB CSV and Apple Card OFX transaction exports are supported \
+        "unrecognised file: only NAB CSV, Apple Card OFX and Capital One OFX transaction exports are supported \
          so far"
             .into(),
     )
@@ -341,6 +349,7 @@ pub fn check_file(bytes: &[u8], account: &db::HouseholdAccount) -> Result<Checke
     let institution = match statement.parser {
         nab::PARSER_NAME => nab::INSTITUTION,
         apple::PARSER_NAME => apple::INSTITUTION,
+        capital_one::PARSER_NAME => capital_one::INSTITUTION,
         other => bail!("no institution is known for parser {other}"),
     };
     if account.fields.institution != institution {

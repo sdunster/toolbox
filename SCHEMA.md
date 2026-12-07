@@ -692,7 +692,7 @@ Household-only. Written `importing` when the import starts; finishing adds the r
 
 - `account_id` (S), `filename` (S), `file_sha256` (S) — hex sha256 of the file's bytes; `s3_key`
   (S) — the file itself, kept forever in the mail bucket under `household-imports/`.
-- `parser` (S, `nab_csv` or `apple_card_ofx`), `parser_version` (N), `header` (S, JSON array — the header row
+- `parser` (S, `nab_csv`, `apple_card_ofx` or `capital_one_ofx`), `parser_version` (N), `header` (S, JSON array — the header row
   verbatim).
 - `range_start`/`range_end` (S, `YYYY-MM-DD`) — the days the file is authoritative for; ends
   before any day the bank hadn't finished processing.

@@ -716,18 +716,26 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     (`InstanceOwner`); any member reads. Writes go through the reusable `BatchWriteItem` helper
     (`dynamodb.rs`'s `batch_put_items`, 25 per request, bounded retry of unprocessed items).
     Never commit the real RBA file; tests use short synthetic CSVs.
-  - **Statement imports (`household/import.rs`, `nab.rs`, `apple.rs`, `statement.rs`).** One bank export into
+  - **Statement imports (`household/import.rs`, `nab.rs`, `ofx.rs`, `apple.rs`, `capital_one.rs`,
+    `statement.rs`).** One bank export into
     one account, by MCP `import_household_statement` (`importHouseholdStatement`, any member;
     monthly files inline) or `cli household import` (the multi-year backfill; matches each file
     to its account by the account number it names). A parser yields whole days, oldest first, or
-    refuses the file naming the line. Two so far, each only into an account whose `institution`
-    matches: NAB CSV (`nab`, header-detected) and Apple Card OFX (`apple`). **Apple's QFX/QBO
-    are refused by name** — they are the OFX with every description cut to 32 characters, which
-    would give the same transaction a different fingerprint — and so is any other
-    institution's OFX. An Apple row is dated by its clearing date (all OFX has), and the export
-    has **no running balance**: `LEDGERBAL` is one figure not known to be the sum of the rows
-    listed, so no per-row balance is derived from it, the import reconciles `unchecked`, and a
-    recorded balance check is what verifies the account. **Everything is checked before
+    refuses the file naming the line. Three so far, each only into an account whose
+    `institution` matches: NAB CSV (`nab`, header-detected), Apple Card OFX (`apple`) and
+    Capital One OFX (`capital_one`). The two OFX parsers share one reader (`ofx.rs`: OFX 1.x
+    SGML and 2.x XML, picked between by the file's `<ORG>`; another institution's OFX is
+    refused, and so is a transaction element the parser's spec doesn't list). **Apple's
+    QFX/QBO are refused by name** — they are its OFX with every description cut to 32
+    characters, which would give the same transaction a different fingerprint; Capital One's
+    three are the same file, so any is taken. An OFX row is dated by its posted (clearing)
+    date; Capital One's purchase date and the last four digits of the card used
+    (`CCACCTTO.ACCTID` — an authorised user's card differs from the account's) are kept in
+    the raw row only. A Capital One file names its account only by the primary card's last
+    four digits, which is what the account's `account_number` must be. OFX has **no running
+    balance**: `LEDGERBAL` is the balance when the file was made, not known to be the sum of
+    the rows listed, so no per-row balance is derived from it, the import reconciles
+    `unchecked`, and a recorded balance check is what verifies the account. **Everything is checked before
     anything is written**: the file's account number and currency against the account's, and
     the running balance row by row where there is one (`statement::check_balance_chain`). NAB rows with no `Processed On` may still change, so
     they and every row on or after the earliest one are left out (`excluded`) and the batch's
