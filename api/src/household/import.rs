@@ -42,7 +42,7 @@ use anyhow::{Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
 use crate::db;
-use crate::household::{nab, rules, statement};
+use crate::household::{apple, nab, rules, statement};
 use crate::storage;
 
 /// The largest file accepted (the biggest real NAB export is ~200 KB).
@@ -54,8 +54,11 @@ const INSERT_CHUNK: usize = 25;
 /// Keys per `BatchGetItem`.
 const LOOKUP_CHUNK: usize = 100;
 
-/// Pick the parser for a file from its header and run it.
+/// Pick the parser for a file from how it starts and run it.
 pub fn parse_any(text: &str) -> Result<statement::ParsedStatement, String> {
+    if apple::detect(text) {
+        return apple::parse(text);
+    }
     let first = text
         .strip_prefix('\u{feff}')
         .unwrap_or(text)
@@ -66,7 +69,11 @@ pub fn parse_any(text: &str) -> Result<statement::ParsedStatement, String> {
     if nab::detect(&header) {
         return nab::parse(text);
     }
-    Err("unrecognised file: only NAB CSV transaction exports are supported so far".into())
+    Err(
+        "unrecognised file: only NAB CSV and Apple Card OFX transaction exports are supported \
+         so far"
+            .into(),
+    )
 }
 
 /// A transaction about to be inserted, before its id is known.
@@ -333,6 +340,7 @@ pub fn check_file(bytes: &[u8], account: &db::HouseholdAccount) -> Result<Checke
     }
     let institution = match statement.parser {
         nab::PARSER_NAME => nab::INSTITUTION,
+        apple::PARSER_NAME => apple::INSTITUTION,
         other => bail!("no institution is known for parser {other}"),
     };
     if account.fields.institution != institution {
@@ -349,6 +357,15 @@ pub fn check_file(bytes: &[u8], account: &db::HouseholdAccount) -> Result<Checke
         bail!(
             "the file is for account {file_no}, but {} is account {acct_no}",
             account.fields.name
+        );
+    }
+    if let Some(currency) = &statement.currency
+        && *currency != account.fields.currency
+    {
+        bail!(
+            "the file's amounts are in {currency}, but {} is a {} account",
+            account.fields.name,
+            account.fields.currency
         );
     }
     let (Some(first), Some(last)) = (statement.rows.first(), statement.rows.last()) else {
@@ -731,6 +748,63 @@ mod tests {
             superseded_by: None,
             enrichment: Default::default(),
             enrichment_version: 0,
+        }
+    }
+
+    fn account(institution: &str, currency: &str, number: &str) -> db::HouseholdAccount {
+        db::HouseholdAccount {
+            id: "a".into(),
+            instance_id: "i".into(),
+            fields: db::HouseholdAccountFields {
+                name: "Card".into(),
+                institution: institution.into(),
+                account_type: db::HouseholdAccountType::CreditCard,
+                currency: currency.into(),
+                account_number: Some(number.into()),
+                holder_person_ids: vec![],
+                offsets_account_id: None,
+                opened_on: None,
+                closed_on: None,
+                notes: None,
+            },
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// A synthetic Apple Card OFX export: two purchases on one day.
+    const APPLE_OFX: &str = "OFXHEADER:100\nDATA:OFXSGML\n\n<OFX><SIGNONMSGSRSV1><SONRS>\
+<FI><ORG>Apple Card<FID>18940</FI></SONRS></SIGNONMSGSRSV1><CREDITCARDMSGSRSV1><CCSTMTTRNRS>\
+<CCSTMTRS><CURDEF>USD<CCACCTFROM><ACCTID>0a1b-2c3d</CCACCTFROM><BANKTRANLIST>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260302120000[0:GMT]<TRNAMT>-5.00<FITID>f2<NAME>EXAMPLE CAFE</STMTTRN>\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260301120000[0:GMT]<TRNAMT>-4.00<FITID>f1<NAME>EXAMPLE CAFE</STMTTRN>\
+</BANKTRANLIST><LEDGERBAL><BALAMT>-9.00<DTASOF>20260302120000[0:GMT]</LEDGERBAL>\
+</CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>";
+
+    #[test]
+    fn an_apple_ofx_file_is_checked_against_its_account() {
+        let c = check_file(APPLE_OFX.as_bytes(), &account("apple", "USD", "0a1b2c3d")).unwrap();
+        assert_eq!(c.statement.parser, "apple_card_ofx");
+        assert_eq!(
+            (c.range_start.as_str(), c.range_end.as_str()),
+            ("2026-03-01", "2026-03-02")
+        );
+        // No running balance in the export, so nothing to chain.
+        assert_eq!(c.chain, None);
+        assert_eq!(
+            reconcile(c.chain, None, None).0,
+            db::ReconciliationStatus::Unchecked
+        );
+
+        for (acct, want) in [
+            (account("nab", "USD", "0a1b2c3d"), "apple export"),
+            (account("apple", "AUD", "0a1b2c3d"), "amounts are in USD"),
+            (account("apple", "USD", "ffff"), "is for account 0a1b2c3d"),
+        ] {
+            let err = check_file(APPLE_OFX.as_bytes(), &acct)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{err}");
         }
     }
 

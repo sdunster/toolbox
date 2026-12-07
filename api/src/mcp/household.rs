@@ -724,16 +724,19 @@ pub fn catalogue() -> Vec<Value> {
             "name": "import_household_statement",
             "title": "Import a bank statement",
             "description": "Import one bank export into a HOUSEHOLD account, passed inline as \
-                `content` (the file's full text). Only NAB CSV transaction exports are supported \
-                so far. Use it for a month or so of new transactions; years of history are \
+                `content` (the file's full text). NAB CSV transaction exports and Apple Card OFX \
+                exports (not its QFX/QBO/CSV) are supported so far; the account's \
+                `institution` must be `nab` or `apple` to match. Use it for a month or so of new transactions; years of history are \
                 better loaded with the CLI (`cli household import`). Everything is checked \
                 before anything is written — the account number in the file against the \
-                account's, and the running balance row by row — and a file that fails is refused \
+                account's, its currency, and the running balance row by row where the export has \
+                one — and a file that fails is refused \
                 with the line at fault. Safe to repeat: the same file again returns \
                 `alreadyImported: true`, and transactions already imported from an overlapping \
                 file are skipped, not doubled. NAB rows not yet processed are left out (see \
                 `excluded`); export again later to pick them up. Check `reconciliation`: \
-                MISMATCH means the balances don't line up with the account's other \
+                UNCHECKED is expected for Apple Card, whose export has no running balance \
+                (record a statement balance with record_household_balance instead); MISMATCH means the balances don't line up with the account's other \
                 transactions (a missing or doubled stretch) — tell the user. If \
                 `conflictCount` > 0 the file disagreed with earlier imports about some days; \
                 call list_household_conflicts. Any member. Sends no email.",

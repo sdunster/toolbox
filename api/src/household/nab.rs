@@ -210,6 +210,7 @@ pub fn parse(text: &str) -> Result<ParsedStatement, String> {
         parser_version: PARSER_VERSION,
         header,
         account_number,
+        currency: None,
         rows,
         excluded,
         range_end_cap,

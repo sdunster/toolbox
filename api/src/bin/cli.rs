@@ -127,8 +127,8 @@ enum HouseholdCmd {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Import bank exports (NAB CSV so far) into a household instance's
-    /// accounts — the multi-year backfill; monthly files go through MCP's
+    /// Import bank exports (NAB CSV, Apple Card OFX) into a household
+    /// instance's accounts — the multi-year backfill; monthly files go through MCP's
     /// `import_household_statement`. Each file is matched to its account by
     /// the account number it names (or `--account`), checked in full (account
     /// number, running balance) before anything is written, and imported

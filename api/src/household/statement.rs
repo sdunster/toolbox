@@ -56,6 +56,9 @@ pub struct ParsedStatement {
     /// The account number the file itself names, if it does (normalised
     /// like `household::normalize_account_number`).
     pub account_number: Option<String>,
+    /// The currency the file says its amounts are in (ISO code), if it does.
+    /// An import refuses a file whose currency isn't the account's.
+    pub currency: Option<String>,
     /// Oldest first; within a day, in the order they happened.
     pub rows: Vec<ParsedRow>,
     pub excluded: Vec<ExcludedRow>,
