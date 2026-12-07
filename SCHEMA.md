@@ -759,7 +759,10 @@ date, and an account's nearest transaction before/after a date (reconciliation).
   `finance_link` (`{instance_id, kind, id}`: the finalized invoice this money paid, `kind`
   `invoice_payment`, or the expense it was, `kind` `expense`, in a finance instance — ids
   only, nothing of the record copied). `prov` keys
-  `transfer`, `refund`, `splits` and `finance` say who proposed each. The only part of
+  `transfer`, `refund`, `splits` and `finance` say who proposed each. `follow_up`
+  (`{note?, flagged_at, flagged_by_user_id?}`) is a person's "ask me about this one" mark —
+  not an enrichment field: it has no `prov` entry, and no proposal, rule or confirmation
+  touches it. The only part of
   the row that changes after import. `enrichment_version` (N, absent until the first write) —
   bumped by every enrichment write, which is conditioned on it. A link's two rows are written in
   one `TransactWriteItems`, each conditioned on its own version.

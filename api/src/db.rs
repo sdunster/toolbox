@@ -1292,9 +1292,26 @@ pub struct TxnEnrichment {
     /// is the bank's side of. Ids only — nothing of the record is copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finance_link: Option<TxnFinanceLink>,
+    /// A person's "ask me about this one" mark (`household::enrich`'s
+    /// follow-up functions). Not an enrichment field: it has no provenance,
+    /// no proposal sets or clears it, and a confirmation leaves it alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<TxnFollowUp>,
     /// Provenance by field name (`household::enrich::Field::as_str`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub prov: std::collections::BTreeMap<String, FieldProvenance>,
+}
+
+/// A transaction flagged for follow-up: a person wants to be asked about it
+/// before anything more is decided.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TxnFollowUp {
+    /// What they want to be asked, if they said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub flagged_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flagged_by_user_id: Option<String>,
 }
 
 /// What a household transaction is in a finance instance's books.
@@ -1370,6 +1387,8 @@ impl HasID for HouseholdMerchant {
 pub enum EnrichmentAction {
     Propose,
     Confirm,
+    /// A follow-up flag set or cleared; the enrichment values are untouched.
+    FollowUp,
 }
 
 impl EnrichmentAction {
@@ -1377,12 +1396,14 @@ impl EnrichmentAction {
         match self {
             Self::Propose => "propose",
             Self::Confirm => "confirm",
+            Self::FollowUp => "follow_up",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "propose" => Some(Self::Propose),
             "confirm" => Some(Self::Confirm),
+            "follow_up" => Some(Self::FollowUp),
             _ => None,
         }
     }

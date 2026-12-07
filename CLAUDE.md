@@ -665,8 +665,25 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
   `db::require_instance_kind` (a plain validation error for another kind), every support-only
   path already filters on `kind == Support`, and every finance-only path on `Finance`.
   - **MCP first.** The household feature is driven by AI clients through `mcp/household.rs`;
-    the web app has only a **read-only** view (`/app/household`) for seeing what's in the
-    database. Don't add forms there — add a tool.
+    the web app has a **read-only** view (`/app/household`) for seeing what's in the
+    database, and **one page that writes**: `/app/household/review`, where a person confirms
+    what was proposed (`confirmHouseholdEnrichment` with no values — "what's there is right",
+    a whole group of identical proposals at a time) or flags it for follow-up (below). That
+    page exists because confirming is the one step that must be the person's own, and
+    1,400 proposals are not confirmed one sentence at a time. It has no edit forms and must
+    not grow any: changing a value is still a conversation with an AI client. Don't add
+    other forms to the web app — add a tool.
+  - **Follow-up flags (`flagHouseholdFollowUp`/`clearHouseholdFollowUp`,
+    `householdFollowUps`): "ask me about this one".** A person (from the review page) or an
+    AI client on their word (`flag_household_follow_up`) marks a transaction, with an
+    optional note; `list_household_follow_ups` is how an agent finds them, and
+    `list_household_needs_review` reports the count so one can't miss that there are any.
+    Stored as `follow_up` in the `enrichment` JSON, but **not an enrichment field**
+    (`enrich::flag_follow_up`/`clear_follow_up`): no provenance, no proposal or rule sets or
+    clears it, and a confirmation leaves it alone — so it survives whatever happens to the
+    values until someone takes it off. Each change is one versioned write with a history
+    row (`EnrichmentAction::FollowUp`, an empty `fields` list over GraphQL). The MCP tool
+    that clears one says to do so only once the user has answered.
   - **Any member, every account.** All members see and edit every person and account of the
     instance (an account's holders are reporting data, not a guard). Id-only reads and writes answer
     `null`/`NOT_FOUND` alike for a missing row and one in an instance the caller isn't in.

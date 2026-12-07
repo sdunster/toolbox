@@ -437,6 +437,62 @@ pub fn needs_review(e: &TxnEnrichment, below: u8) -> Option<ReviewReason> {
         .then_some(ReviewReason::LowConfidence)
 }
 
+/// Whether a transaction is waiting for a person's yes: it has at least one
+/// set field that nobody has confirmed. A transaction with nothing set
+/// isn't — there is nothing to say yes to.
+pub fn has_unconfirmed(e: &TxnEnrichment) -> bool {
+    Field::ALL
+        .into_iter()
+        .filter(|f| is_set(e, *f))
+        .any(|f| e.prov.get(f.as_str()).is_none_or(|p| !p.confirmed))
+}
+
+/// The name a follow-up change goes by in the history's `fields` (it is not
+/// a [`Field`]).
+pub const FOLLOW_UP_HISTORY_FIELD: &str = "follow_up";
+/// Longest follow-up note.
+pub const MAX_FOLLOW_UP_NOTE_LEN: usize = 500;
+
+/// Trim a follow-up note; blank means none.
+pub fn validate_follow_up_note(note: Option<&str>) -> Result<Option<String>, String> {
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
+    if note.is_some_and(|n| n.chars().count() > MAX_FOLLOW_UP_NOTE_LEN) {
+        return Err(format!(
+            "a follow-up note cannot be longer than {MAX_FOLLOW_UP_NOTE_LEN} characters"
+        ));
+    }
+    Ok(note.map(str::to_string))
+}
+
+/// Flag a transaction for follow-up: a person wants to be asked about it.
+/// Nothing else about its enrichment changes. `None` when it is already
+/// flagged with the same note, so flagging twice writes nothing.
+pub fn flag_follow_up(
+    current: &TxnEnrichment,
+    note: Option<String>,
+    at: u64,
+    by_user_id: Option<&str>,
+) -> Option<TxnEnrichment> {
+    if current.follow_up.as_ref().is_some_and(|f| f.note == note) {
+        return None;
+    }
+    let mut e = current.clone();
+    e.follow_up = Some(crate::db::TxnFollowUp {
+        note,
+        flagged_at: at,
+        flagged_by_user_id: by_user_id.map(str::to_string),
+    });
+    Some(e)
+}
+
+/// Take a follow-up flag off. `None` when there isn't one.
+pub fn clear_follow_up(current: &TxnEnrichment) -> Option<TxnEnrichment> {
+    current.follow_up.as_ref()?;
+    let mut e = current.clone();
+    e.follow_up = None;
+    Some(e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +858,63 @@ mod tests {
             assert_eq!(Field::parse(f.as_str()), Some(f));
         }
         assert_eq!(Field::parse("nope"), None);
+    }
+
+    #[test]
+    fn follow_up_is_separate_from_enrichment() {
+        let proposed = apply_proposal(
+            &TxnEnrichment::default(),
+            &patch(TxnKind::Spend, "food.groceries"),
+            60,
+        )
+        .enrichment;
+        assert!(has_unconfirmed(&proposed));
+        assert!(!has_unconfirmed(&TxnEnrichment::default()));
+
+        let flagged =
+            flag_follow_up(&proposed, Some("who is this?".into()), 10, Some("u1")).unwrap();
+        let f = flagged.follow_up.clone().unwrap();
+        assert_eq!(
+            (
+                f.note.as_deref(),
+                f.flagged_at,
+                f.flagged_by_user_id.as_deref()
+            ),
+            (Some("who is this?"), 10, Some("u1"))
+        );
+        // The values and their provenance are untouched.
+        assert_eq!(flagged.kind, proposed.kind);
+        assert_eq!(flagged.prov, proposed.prov);
+        // Flagging again with the same note changes nothing; a new note does.
+        assert!(flag_follow_up(&flagged, Some("who is this?".into()), 20, None).is_none());
+        assert!(flag_follow_up(&flagged, None, 20, None).is_some());
+
+        // Neither a proposal nor a confirmation touches the flag.
+        let again = apply_proposal(&flagged, &patch(TxnKind::Spend, "food.eating_out"), 70);
+        assert_eq!(again.enrichment.follow_up, flagged.follow_up);
+        let (confirmed, _) = apply_confirmation(&flagged, &Patch::default(), &[]).unwrap();
+        assert_eq!(confirmed.follow_up, flagged.follow_up);
+        assert!(!has_unconfirmed(&confirmed));
+
+        let cleared = clear_follow_up(&flagged).unwrap();
+        assert_eq!(cleared, proposed);
+        assert!(clear_follow_up(&cleared).is_none());
+        // An empty enrichment with only a flag is not "empty" (it is stored).
+        let only_flag = flag_follow_up(&TxnEnrichment::default(), None, 1, None).unwrap();
+        assert!(!only_flag.is_empty());
+    }
+
+    #[test]
+    fn follow_up_note_is_trimmed_and_bounded() {
+        assert_eq!(validate_follow_up_note(None).unwrap(), None);
+        assert_eq!(validate_follow_up_note(Some("  ")).unwrap(), None);
+        assert_eq!(
+            validate_follow_up_note(Some(" ask Cathy "))
+                .unwrap()
+                .as_deref(),
+            Some("ask Cathy")
+        );
+        let long = "x".repeat(MAX_FOLLOW_UP_NOTE_LEN + 1);
+        assert!(validate_follow_up_note(Some(&long)).is_err());
     }
 }

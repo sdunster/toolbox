@@ -40,8 +40,12 @@ const FINANCE_NAV_ITEMS = [
   { to: "/app/reports", label: "Reports" },
 ];
 // Household instances: a read-only view of the data the MCP tools write —
-// for checking what's in the database, not a UI for doing the work.
-const HOUSEHOLD_NAV_ITEMS = [{ to: "/app/household", label: "Accounts" }];
+// for checking what's in the database, not a UI for doing the work — plus
+// the review page, where a person confirms or flags what was proposed.
+const HOUSEHOLD_NAV_ITEMS = [
+  { to: "/app/household", label: "Accounts" },
+  { to: "/app/household/review", label: "Review" },
+];
 // `updateFinanceSettings` is owner-or-superuser in the API — hidden from an
 // agent as a convenience only, like `DELETED_NAV_ITEM`; the page itself also
 // explains that only an owner can change these.
@@ -113,7 +117,14 @@ export default function AppShell() {
 
         <nav className="flex flex-wrap gap-1 border-b border-line px-4 py-2 sm:px-6">
           {navItems.map((item) => (
-            <NavLink key={item.to} to={item.to} className={navLinkClass}>
+            <NavLink
+              key={item.to}
+              to={item.to}
+              // "Accounts" is /app/household; without `end` it would also
+              // light up on /app/household/review.
+              end={item.to === "/app/household"}
+              className={navLinkClass}
+            >
               {item.label}
             </NavLink>
           ))}

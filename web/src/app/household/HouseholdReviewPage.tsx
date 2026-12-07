@@ -1,0 +1,655 @@
+import { Suspense, useMemo, useState, type ReactNode } from "react";
+import { graphql, useMutation } from "react-relay";
+import type { HouseholdReviewPageQuery } from "./__generated__/HouseholdReviewPageQuery.graphql";
+import type { HouseholdReviewPageConfirmMutation } from "./__generated__/HouseholdReviewPageConfirmMutation.graphql";
+import type { HouseholdReviewPageFlagMutation } from "./__generated__/HouseholdReviewPageFlagMutation.graphql";
+import type { HouseholdReviewPageClearMutation } from "./__generated__/HouseholdReviewPageClearMutation.graphql";
+import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
+import RelayErrorBoundary from "../../components/RelayErrorBoundary";
+import LoadingIndicator from "../../components/LoadingIndicator";
+import { Button } from "../../components/ui/Button";
+import TextInput from "../../components/ui/TextInput";
+import { RequireInstanceKind } from "../RequireInstanceKind";
+import { formatCents } from "../../lib/money";
+import { relayMutationErrorMessage } from "../../lib/relayMutationError";
+import {
+  chunks,
+  groupForReview,
+  isUnconfirmed,
+  lowestConfidence,
+  type ReviewGroup,
+} from "../../lib/householdReview";
+
+const householdReviewPageQuery = graphql`
+  query HouseholdReviewPageQuery($instanceId: ID!) @throwOnFieldError {
+    householdUnconfirmedTransactions(instanceId: $instanceId) {
+      ...HouseholdReviewTxn_txn @relay(mask: false)
+    }
+    householdFollowUps(instanceId: $instanceId) {
+      ...HouseholdReviewTxn_txn @relay(mask: false)
+    }
+    householdAccounts(instanceId: $instanceId, includeClosed: true) {
+      id
+      name
+    }
+    householdPeople(instanceId: $instanceId, includeArchived: true) {
+      id
+      name
+    }
+    householdMerchants(instanceId: $instanceId) {
+      id
+      name
+    }
+    householdCategories {
+      id
+      label
+    }
+  }
+`;
+
+type Txn =
+  HouseholdReviewPageQuery["response"]["householdUnconfirmedTransactions"][number];
+
+/** The API takes at most this many transactions in one call. */
+const BATCH = 50;
+/** Below this a proposal is a guess (the API's own review threshold). */
+const UNSURE_BELOW = 80;
+
+const KIND_LABELS: Record<string, string> = {
+  SPEND: "Spending",
+  INCOME: "Income",
+  TRANSFER: "Transfer",
+  REFUND: "Refund",
+  FEE: "Bank fee",
+  INTEREST: "Interest",
+  INVESTMENT: "Investment",
+  TAX: "Tax",
+  NOTICE: "Bank notice",
+};
+
+type Filter = "all" | "unsure" | "sure";
+
+interface Names {
+  account: ReadonlyMap<string, string>;
+  person: ReadonlyMap<string, string>;
+  merchant: ReadonlyMap<string, string>;
+  category: ReadonlyMap<string, string>;
+}
+
+const chip =
+  "inline-flex items-center rounded-full border border-line px-2 py-0.5 text-xs text-ink-muted whitespace-nowrap";
+const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
+const td = "px-3 py-2 align-top text-sm text-ink";
+const smallButton = "px-2.5 py-1 text-xs";
+
+/** What a transaction is proposed to be, as a heading and a row of chips. */
+function Meaning({ t, names }: { t: Txn; names: Names }) {
+  const heading = [
+    t.kind ? (KIND_LABELS[t.kind] ?? t.kind) : "No kind",
+    t.category ? (names.category.get(t.category) ?? t.category) : null,
+    t.merchantId ? (names.merchant.get(t.merchantId) ?? t.merchantId) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const chips = [
+    t.beneficiaryPersonId
+      ? `For ${names.person.get(t.beneficiaryPersonId) ?? t.beneficiaryPersonId}`
+      : null,
+    t.event ? `Event: ${t.event}` : null,
+    t.business ? "Business" : null,
+    t.essential === true ? "Essential" : null,
+    t.essential === false ? "Discretionary" : null,
+    t.transferTxnId ? "Linked transfer" : null,
+    t.refundOfTxnId ? "Linked refund" : null,
+    t.financeLink
+      ? t.financeLink.kind === "EXPENSE"
+        ? "Business expense"
+        : "Invoice payment"
+      : null,
+    ...t.tags.map((tag) => `#${tag}`),
+  ].filter((c): c is string => c !== null);
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="font-medium text-ink-strong">{heading}</span>
+      {chips.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {chips.map((c) => (
+            <span key={c} className={chip}>
+              {c}
+            </span>
+          ))}
+        </div>
+      )}
+      {t.splits.length > 0 && (
+        <ul className="text-xs text-ink-muted">
+          {t.splits.map((s, i) => (
+            <li key={i}>
+              Part: {formatCents(s.amountCents)}
+              {s.note ? ` — ${s.note}` : ""}
+              {s.category
+                ? ` (${names.category.get(s.category) ?? s.category})`
+                : ""}
+              {s.business ? " (business)" : ""}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function Confidence({ min, max }: { min: number; max: number }) {
+  const unsure = min < UNSURE_BELOW;
+  return (
+    <span
+      className={`${chip} ${unsure ? "border-amber-500 text-amber-700 dark:text-amber-400" : ""}`}
+      title="How sure the proposal was, out of 100"
+    >
+      {unsure ? "Unsure " : "Confidence "}
+      {min === max ? min : `${min}–${max}`}
+    </span>
+  );
+}
+
+/** A "flag for follow-up" button that opens a one-line note before sending. */
+function FlagControl({
+  label,
+  disabled,
+  onFlag,
+}: {
+  label: string;
+  disabled: boolean;
+  onFlag: (note: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [note, setNote] = useState("");
+  if (!open) {
+    return (
+      <Button
+        variant="secondary"
+        className={smallButton}
+        disabled={disabled}
+        onClick={() => setOpen(true)}
+      >
+        {label}
+      </Button>
+    );
+  }
+  return (
+    <form
+      className="flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onFlag(note);
+        setOpen(false);
+        setNote("");
+      }}
+    >
+      <TextInput
+        autoFocus
+        aria-label="What should you be asked? (optional)"
+        placeholder="What should you be asked? (optional)"
+        maxLength={500}
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        className="w-64"
+      />
+      <Button type="submit" className={smallButton} disabled={disabled}>
+        Flag
+      </Button>
+      <Button
+        variant="ghost"
+        className={smallButton}
+        onClick={() => setOpen(false)}
+      >
+        Cancel
+      </Button>
+    </form>
+  );
+}
+
+function TxnTable({
+  txns,
+  names,
+  actions,
+  extra,
+}: {
+  txns: readonly Txn[];
+  names: Names;
+  actions: (t: Txn) => ReactNode;
+  extra?: { heading: string; cell: (t: Txn) => ReactNode };
+}) {
+  return (
+    <div className="overflow-x-auto rounded-lg border border-line">
+      <table className="w-full divide-y divide-line-faint">
+        <thead className="bg-surface-sunken">
+          <tr>
+            <th className={th}>Date</th>
+            <th className={th}>Account</th>
+            <th className={th}>Bank description</th>
+            <th className={`${th} text-right`}>Amount</th>
+            {extra && <th className={th}>{extra.heading}</th>}
+            <th className={th} />
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line-faint">
+          {txns.map((t) => (
+            <tr key={t.id}>
+              <td className={`${td} whitespace-nowrap`}>{t.postedDate}</td>
+              <td className={`${td} whitespace-nowrap`}>
+                {names.account.get(t.accountId) ?? t.accountId}
+              </td>
+              <td className={td}>{t.description}</td>
+              <td className={`${td} text-right font-mono whitespace-nowrap`}>
+                {formatCents(t.amountCents)}
+                {t.currency !== "AUD" ? ` ${t.currency}` : ""}
+              </td>
+              {extra && <td className={td}>{extra.cell(t)}</td>}
+              <td className={td}>
+                <div className="flex flex-wrap justify-end gap-2">
+                  {actions(t)}
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function Content({ instanceId }: { instanceId: string }) {
+  const data = useRetryableLazyLoadQuery<HouseholdReviewPageQuery>(
+    householdReviewPageQuery,
+    { instanceId },
+    { fetchPolicy: "store-and-network" },
+  );
+  const [filter, setFilter] = useState<Filter>("all");
+  const [search, setSearch] = useState("");
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const [commitConfirm] = useMutation<HouseholdReviewPageConfirmMutation>(
+    graphql`
+      mutation HouseholdReviewPageConfirmMutation(
+        $instanceId: ID!
+        $confirmations: [HouseholdEnrichmentConfirmation!]!
+      ) {
+        confirmHouseholdEnrichment(
+          instanceId: $instanceId
+          confirmations: $confirmations
+        ) {
+          transaction {
+            ...HouseholdReviewTxn_txn @relay(mask: false)
+          }
+        }
+      }
+    `,
+  );
+  const [commitFlag] = useMutation<HouseholdReviewPageFlagMutation>(graphql`
+    mutation HouseholdReviewPageFlagMutation(
+      $instanceId: ID!
+      $txnIds: [ID!]!
+      $note: String
+    ) {
+      flagHouseholdFollowUp(
+        instanceId: $instanceId
+        txnIds: $txnIds
+        note: $note
+      ) {
+        ...HouseholdReviewTxn_txn @relay(mask: false)
+      }
+    }
+  `);
+  const [commitClear] = useMutation<HouseholdReviewPageClearMutation>(graphql`
+    mutation HouseholdReviewPageClearMutation(
+      $instanceId: ID!
+      $txnIds: [ID!]!
+    ) {
+      clearHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds) {
+        ...HouseholdReviewTxn_txn @relay(mask: false)
+      }
+    }
+  `);
+
+  const names: Names = useMemo(
+    () => ({
+      account: new Map(data.householdAccounts.map((a) => [a.id, a.name])),
+      person: new Map(data.householdPeople.map((p) => [p.id, p.name])),
+      merchant: new Map(data.householdMerchants.map((m) => [m.id, m.name])),
+      category: new Map(data.householdCategories.map((c) => [c.id, c.label])),
+    }),
+    [data],
+  );
+
+  // One list of everything either query returned. A mutation's result
+  // updates these records in place, so a confirmed row stops being
+  // "unconfirmed" and a flagged one gains its flag without a refetch.
+  const { waiting, flagged } = useMemo(() => {
+    const byId = new Map<string, Txn>();
+    for (const t of data.householdUnconfirmedTransactions) byId.set(t.id, t);
+    for (const t of data.householdFollowUps) byId.set(t.id, t);
+    const all = [...byId.values()];
+    return {
+      waiting: all.filter((t) => !t.followUp && isUnconfirmed(t)),
+      flagged: all
+        .filter((t) => t.followUp)
+        .sort((a, b) => a.postedDate.localeCompare(b.postedDate)),
+    };
+  }, [data]);
+
+  const groups = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    const shown = waiting.filter((t) => {
+      const confidence = lowestConfidence(t);
+      if (filter === "unsure" && confidence >= UNSURE_BELOW) return false;
+      if (filter === "sure" && confidence < UNSURE_BELOW) return false;
+      return !needle || t.description.toLowerCase().includes(needle);
+    });
+    return groupForReview(shown);
+  }, [waiting, filter, search]);
+  const shownCount = groups.reduce((n, g) => n + g.txns.length, 0);
+
+  /** Run `send` over `ids` 50 at a time, stopping at the first failure. */
+  async function inBatches(
+    label: string,
+    ids: readonly string[],
+    send: (batch: string[]) => Promise<void>,
+    failure: string,
+  ) {
+    setError(null);
+    const batches = chunks(ids, BATCH);
+    try {
+      for (const [i, batch] of batches.entries()) {
+        setBusy(
+          batches.length > 1 ? `${label} ${i + 1}/${batches.length}…` : label,
+        );
+        await send(batch);
+      }
+    } catch (err) {
+      setError(relayMutationErrorMessage(err, failure));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const confirm = (ids: readonly string[]) =>
+    inBatches(
+      "Confirming…",
+      ids,
+      (batch) =>
+        new Promise((resolve, reject) =>
+          commitConfirm({
+            variables: {
+              instanceId,
+              confirmations: batch.map((txnId) => ({ txnId })),
+            },
+            onCompleted: () => resolve(),
+            onError: reject,
+          }),
+        ),
+      "Failed to confirm.",
+    );
+  const flag = (ids: readonly string[], note: string) =>
+    inBatches(
+      "Flagging…",
+      ids,
+      (batch) =>
+        new Promise((resolve, reject) =>
+          commitFlag({
+            variables: {
+              instanceId,
+              txnIds: batch,
+              note: note.trim() || null,
+            },
+            onCompleted: () => resolve(),
+            onError: reject,
+          }),
+        ),
+      "Failed to flag.",
+    );
+  const unflag = (ids: readonly string[]) =>
+    inBatches(
+      "Removing the flag…",
+      ids,
+      (batch) =>
+        new Promise((resolve, reject) =>
+          commitClear({
+            variables: { instanceId, txnIds: batch },
+            onCompleted: () => resolve(),
+            onError: reject,
+          }),
+        ),
+      "Failed to remove the flag.",
+    );
+
+  const working = busy !== null;
+  const toggle = (key: string) =>
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+
+  function renderGroup(g: ReviewGroup<Txn>) {
+    const ids = g.txns.map((t) => t.id);
+    const isOpen = open.has(g.key) || g.txns.length === 1;
+    const first = g.txns[0];
+    const last = g.txns[g.txns.length - 1];
+    return (
+      <li
+        key={g.key}
+        className="flex flex-col gap-3 rounded-lg border border-line bg-surface p-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <Meaning t={first} names={names} />
+          <div className="flex flex-wrap items-center gap-2">
+            <Confidence min={g.minConfidence} max={g.maxConfidence} />
+            <span className={chip}>
+              {g.txns.length === 1
+                ? first.postedDate
+                : `${g.txns.length} transactions, ${first.postedDate} to ${last.postedDate}`}
+            </span>
+            <span className={`${chip} font-mono`}>
+              {formatCents(g.totalCents)}
+              {first.currency !== "AUD" ? ` ${first.currency}` : ""}
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            className={smallButton}
+            disabled={working}
+            onClick={() => confirm(ids)}
+          >
+            {g.txns.length === 1 ? "Confirm" : `Confirm all ${g.txns.length}`}
+          </Button>
+          <FlagControl
+            label={
+              g.txns.length === 1
+                ? "Flag for follow-up"
+                : `Flag all ${g.txns.length} for follow-up`
+            }
+            disabled={working}
+            onFlag={(note) => flag(ids, note)}
+          />
+          {g.txns.length > 1 && (
+            <Button
+              variant="ghost"
+              className={smallButton}
+              aria-expanded={isOpen}
+              onClick={() => toggle(g.key)}
+            >
+              {isOpen ? "Hide transactions" : "Show transactions"}
+            </Button>
+          )}
+        </div>
+        {isOpen && (
+          <TxnTable
+            txns={g.txns}
+            names={names}
+            actions={(t) =>
+              g.txns.length === 1 ? null : (
+                <>
+                  <Button
+                    variant="secondary"
+                    className={smallButton}
+                    disabled={working}
+                    onClick={() => confirm([t.id])}
+                  >
+                    Confirm
+                  </Button>
+                  <FlagControl
+                    label="Flag"
+                    disabled={working}
+                    onFlag={(note) => flag([t.id], note)}
+                  />
+                </>
+              )
+            }
+          />
+        )}
+      </li>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-8">
+      <section className="flex flex-col gap-3">
+        <h1 className="text-xl font-semibold text-ink-strong">Review</h1>
+        <p className="text-sm text-ink-muted">
+          What an AI client or a rule has proposed for your transactions,
+          grouped where the proposal is the same. Confirming makes the values
+          yours: no later proposal will change them. If a proposal is wrong or
+          you&rsquo;d rather talk it through, flag it for follow-up and the AI
+          client will ask you about it.
+        </p>
+        <p className="text-sm text-ink">
+          <strong>{waiting.length}</strong> waiting to be confirmed
+          {flagged.length > 0 && (
+            <>
+              {" · "}
+              <strong>{flagged.length}</strong> flagged for follow-up
+            </>
+          )}
+          {busy && <span className="text-ink-muted"> · {busy}</span>}
+        </p>
+        {error && (
+          <p role="alert" className="text-sm text-red-700 dark:text-red-400">
+            {error}
+          </p>
+        )}
+      </section>
+
+      {flagged.length > 0 && (
+        <section className="flex flex-col gap-3">
+          <h2 className="text-lg font-semibold text-ink-strong">
+            Flagged for follow-up
+          </h2>
+          <TxnTable
+            txns={flagged}
+            names={names}
+            extra={{
+              heading: "Proposed, and your note",
+              cell: (t) => (
+                <div className="flex flex-col gap-1">
+                  <Meaning t={t} names={names} />
+                  {t.followUp && (
+                    <span className="text-xs text-ink-muted">
+                      Flagged{" "}
+                      {new Date(
+                        t.followUp.flaggedAt * 1000,
+                      ).toLocaleDateString()}
+                      {t.followUp.note ? ` — ${t.followUp.note}` : ""}
+                    </span>
+                  )}
+                </div>
+              ),
+            }}
+            actions={(t) => (
+              <Button
+                variant="secondary"
+                className={smallButton}
+                disabled={working}
+                onClick={() => unflag([t.id])}
+              >
+                Remove flag
+              </Button>
+            )}
+          />
+        </section>
+      )}
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">
+          Waiting to be confirmed
+        </h2>
+        <div className="flex flex-wrap items-center gap-3">
+          <div role="group" aria-label="Show" className="flex gap-1">
+            {(
+              [
+                ["all", "All"],
+                ["unsure", `Unsure (below ${UNSURE_BELOW})`],
+                ["sure", `Confident (${UNSURE_BELOW}+)`],
+              ] as const
+            ).map(([value, label]) => (
+              <Button
+                key={value}
+                variant={filter === value ? "primary" : "secondary"}
+                className={smallButton}
+                aria-pressed={filter === value}
+                onClick={() => setFilter(value)}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          <TextInput
+            type="search"
+            aria-label="Search bank descriptions"
+            placeholder="Search bank descriptions"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="w-64"
+          />
+          <span className="text-sm text-ink-muted">
+            {shownCount} transactions in {groups.length}{" "}
+            {groups.length === 1 ? "group" : "groups"}, least certain first
+          </span>
+        </div>
+        {groups.length === 0 ? (
+          <p className="text-sm text-ink-muted">
+            {waiting.length === 0
+              ? "Nothing is waiting to be confirmed."
+              : "Nothing matches."}
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-3">{groups.map(renderGroup)}</ul>
+        )}
+      </section>
+    </div>
+  );
+}
+
+/**
+ * `/app/household/review` — the one place the web app writes household
+ * data: a person confirms what was proposed for their transactions
+ * (`confirmHouseholdEnrichment`, with no values — "what's there is right"),
+ * or flags them for follow-up so an AI client asks about them
+ * (`flagHouseholdFollowUp`). Changing a value still goes through an AI
+ * client; there are deliberately no edit forms here.
+ */
+export function HouseholdReviewPage() {
+  return (
+    <RequireInstanceKind kind="HOUSEHOLD" purpose="review its transactions">
+      {(instance) => (
+        <RelayErrorBoundary canRetry>
+          <Suspense fallback={<LoadingIndicator />}>
+            <Content key={instance.id} instanceId={instance.id} />
+          </Suspense>
+        </RelayErrorBoundary>
+      )}
+    </RequireInstanceKind>
+  );
+}

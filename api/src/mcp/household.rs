@@ -196,7 +196,8 @@ const TXN_FIELDS: &str = "id accountId postedDate amountCents currency descripti
     splits { amountCents note kind category merchantId tags beneficiaryPersonId essential \
     business event } \
     financeLink { instanceId kind recordId } \
-    provenance { field source confidence confirmed ruleId }";
+    provenance { field source confidence confirmed ruleId } \
+    followUp { note flaggedAt }";
 
 /// What a list of candidate transactions shows of each unless `verbose`.
 const TXN_BRIEF_FIELDS: &str = "id accountId postedDate amountCents currency description";
@@ -495,6 +496,13 @@ fn txn_schema() -> Value {
                     "ruleId": { "type": ["string", "null"], "description": "The rule \
                         that set it, when source is RULE." },
                 } } },
+            "followUp": { "type": ["object", "null"], "description": "Set while the user has \
+                flagged it for follow-up: they want to be asked about it \
+                (list_household_follow_ups).", "properties": {
+                    "note": { "type": ["string", "null"], "description": "What to ask, if \
+                        they said." },
+                    "flaggedAt": { "type": "integer" },
+                } },
         },
     });
     schema["properties"]["financeLink"] = json!({ "type": ["object", "null"], "description":
@@ -897,7 +905,9 @@ pub fn catalogue() -> Vec<Value> {
                 `kind` yet (reason NO_KIND), or with an enrichment field proposed below \
                 `belowConfidence` that nobody has confirmed (LOW_CONFIDENCE). Oldest first, at \
                 most `limit`; `total` is how many there are in all, and `openConflicts` how \
-                many import conflicts are open (list_household_conflicts). Work through it \
+                many import conflicts are open (list_household_conflicts). `followUps` is \
+                how many transactions the user flagged for follow-up: if it is not 0, call \
+                list_household_follow_ups and ask the user about those. Work through the queue \
                 with propose_household_enrichment, then show the user anything you were unsure \
                 of. Any member can read.",
             "inputSchema": {
@@ -913,12 +923,72 @@ pub fn catalogue() -> Vec<Value> {
             "outputSchema": wrap("review", json!({ "type": "object", "properties": {
                 "total": { "type": "integer" },
                 "openConflicts": { "type": "integer" },
+                "followUps": { "type": "integer" },
                 "items": { "type": "array", "items": { "type": "object", "properties": {
                     "reason": { "type": "string", "enum": ["NO_KIND", "LOW_CONFIDENCE"] },
                     "transaction": txn_schema(),
                 } } },
             } })),
             "annotations": { "title": "List transactions needing review", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "list_household_follow_ups",
+            "title": "List transactions flagged for follow-up",
+            "description": "The transactions of a HOUSEHOLD instance that the user flagged \
+                for follow-up while reviewing: they did not confirm what was proposed and want \
+                to be ASKED about each one (`followUp.note` says what, if they wrote one). \
+                Oldest first. For each, show the user the transaction and what is proposed, \
+                ask, then act on the answer - propose_household_enrichment for a better guess, \
+                or confirm_household_enrichment with what the user decided - and finish with \
+                clear_household_follow_up. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "instanceId": { "type": "string" } },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("transactions", json!({ "type": "array", "items": txn_schema() })),
+            "annotations": { "title": "List transactions flagged for follow-up", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
+            "name": "flag_household_follow_up",
+            "title": "Flag transactions for follow-up",
+            "description": "Mark up to 50 transactions of a HOUSEHOLD instance as needing a \
+                conversation with the user later - e.g. the user said \"come back to that \
+                one\", or you could not ask about it now. `note` says what to ask (flagging \
+                again replaces it). It changes no enrichment value and confirms nothing. \
+                list_household_follow_ups lists them. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "txnIds": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "type": "string" } },
+                    "note": { "type": "string", "maxLength": 500 },
+                    "verbose": verbose_prop(),
+                },
+                "required": ["instanceId", "txnIds"],
+            },
+            "outputSchema": wrap("transactions", json!({ "type": "array", "items": txn_schema() })),
+            "annotations": { "title": "Flag transactions for follow-up", "idempotentHint": true },
+        }),
+        json!({
+            "name": "clear_household_follow_up",
+            "title": "Clear a follow-up flag",
+            "description": "Take the follow-up flag off up to 50 transactions of a HOUSEHOLD \
+                instance. Call it only once the user has ANSWERED the question the flag stood \
+                for (and you have recorded their answer), or has told you to drop it - never \
+                to tidy the list. Nothing else about the transaction changes. Any member. \
+                Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "txnIds": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "type": "string" } },
+                    "verbose": verbose_prop(),
+                },
+                "required": ["instanceId", "txnIds"],
+            },
+            "outputSchema": wrap("transactions", json!({ "type": "array", "items": txn_schema() })),
+            "annotations": { "title": "Clear a follow-up flag", "idempotentHint": true },
         }),
         json!({
             "name": "propose_household_enrichment",
@@ -993,7 +1063,7 @@ pub fn catalogue() -> Vec<Value> {
                 "type": "object", "properties": {
                     "id": { "type": "string" },
                     "createdAt": { "type": "integer" },
-                    "action": { "type": "string", "enum": ["PROPOSE", "CONFIRM"] },
+                    "action": { "type": "string", "enum": ["PROPOSE", "CONFIRM", "FOLLOW_UP"] },
                     "source": { "type": "string", "enum": ["RULE", "LLM", "HUMAN"] },
                     "confidence": { "type": ["integer", "null"] },
                     "fields": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
@@ -1799,7 +1869,7 @@ where
             let doc = format!(
                 "query McpNeedsReview($instanceId: ID!, $accountId: ID, $below: Int!, \
                  $limit: Int!) {{ householdNeedsReview(instanceId: $instanceId, accountId: \
-                 $accountId, belowConfidence: $below, limit: $limit) {{ total openConflicts \
+                 $accountId, belowConfidence: $below, limit: $limit) {{ total openConflicts followUps \
                  items {{ reason transaction {{ {TXN_FIELDS} }} }} }} }}"
             );
             let int = |name: &str, default: i64| {
@@ -1815,6 +1885,61 @@ where
                 "limit": int("limit", 50),
             });
             rename(ctx.run(&doc, vars).await, "householdNeedsReview", "review")
+        }
+        "list_household_follow_ups" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = format!(
+                "query McpFollowUps($instanceId: ID!) {{ householdFollowUps(instanceId: \
+                 $instanceId) {{ {TXN_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id })).await,
+                "householdFollowUps",
+                "transactions",
+            )
+        }
+        "flag_household_follow_up" | "clear_household_follow_up" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let Some(txn_ids) = arguments.get("txnIds").filter(|v| v.is_array()) else {
+                return Some(missing_argument("txnIds"));
+            };
+            let txn = written_txn_fields(arguments);
+            if name == "flag_household_follow_up" {
+                let doc = format!(
+                    "mutation McpFlagFollowUp($instanceId: ID!, $txnIds: [ID!]!, $note: String) \
+                     {{ flagHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds, note: \
+                     $note) {{ {txn} }} }}"
+                );
+                let vars = json!({
+                    "instanceId": instance_id,
+                    "txnIds": txn_ids,
+                    "note": string_arg(arguments, "note"),
+                });
+                rename(
+                    ctx.run(&doc, vars).await,
+                    "flagHouseholdFollowUp",
+                    "transactions",
+                )
+            } else {
+                let doc = format!(
+                    "mutation McpClearFollowUp($instanceId: ID!, $txnIds: [ID!]!) \
+                     {{ clearHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds) \
+                     {{ {txn} }} }}"
+                );
+                rename(
+                    ctx.run(
+                        &doc,
+                        json!({ "instanceId": instance_id, "txnIds": txn_ids }),
+                    )
+                    .await,
+                    "clearHouseholdFollowUp",
+                    "transactions",
+                )
+            }
         }
         "propose_household_enrichment" | "confirm_household_enrichment" => {
             let Some(instance_id) = string_arg(arguments, "instanceId") else {

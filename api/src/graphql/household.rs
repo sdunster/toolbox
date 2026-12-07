@@ -739,6 +739,19 @@ pub struct HouseholdTransaction {
     pub links: HouseholdTxnLinks,
     /// Where each set enrichment field came from.
     pub provenance: Vec<HouseholdFieldProvenance>,
+    /// Set while a person has flagged it for follow-up
+    /// (`flagHouseholdFollowUp`): they want to be asked about it.
+    pub follow_up: Option<HouseholdFollowUp>,
+}
+
+/// A person's "ask me about this one" mark on a transaction.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdFollowUp {
+    /// What they want to be asked, if they said.
+    pub note: Option<String>,
+    /// Unix seconds.
+    pub flagged_at: i64,
+    pub flagged_by_user_id: Option<ID>,
 }
 
 impl From<db::HouseholdTxn> for HouseholdTransaction {
@@ -757,6 +770,11 @@ impl From<db::HouseholdTxn> for HouseholdTransaction {
             batch_id: ID(t.batch_id),
             line_no: t.line_no as i32,
             provenance: provenance_of(&t.enrichment),
+            follow_up: t.enrichment.follow_up.as_ref().map(|f| HouseholdFollowUp {
+                note: f.note.clone(),
+                flagged_at: f.flagged_at as i64,
+                flagged_by_user_id: f.flagged_by_user_id.clone().map(ID),
+            }),
             links: (&t.enrichment).into(),
             enrichment: (&t.enrichment).into(),
         }
@@ -2106,6 +2124,9 @@ pub struct HouseholdReviewQueue {
     pub items: Vec<HouseholdReviewItem>,
     /// Open import conflicts (`householdConflicts`), which also need a person.
     pub open_conflicts: i32,
+    /// Transactions a person flagged for follow-up (`householdFollowUps`):
+    /// they are waiting to be asked about those.
+    pub follow_ups: i32,
 }
 
 /// The most `householdNeedsReview` returns in one call.
@@ -2142,8 +2163,12 @@ pub async fn needs_review<A: App + HasDb>(
         }
     };
     let mut total = 0;
+    let mut follow_ups = 0;
     let mut items = Vec::new();
     for t in txns.into_iter().filter(|t| t.superseded_at.is_none()) {
+        if t.enrichment.follow_up.is_some() {
+            follow_ups += 1;
+        }
         let Some(reason) = enrich::needs_review(&t.enrichment, below_confidence as u8) else {
             continue;
         };
@@ -2169,7 +2194,146 @@ pub async fn needs_review<A: App + HasDb>(
         total,
         items,
         open_conflicts,
+        follow_ups,
     })
+}
+
+/// `householdUnconfirmedTransactions`: every transaction with a value
+/// nobody has confirmed yet, oldest first — what the web's review page
+/// works through. Read whole, like the reports.
+pub async fn unconfirmed_transactions<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<Vec<HouseholdTransaction>> {
+    let instance = household_instance(app, instance_id).await?;
+    Ok(app
+        .db()
+        .list_household_txns_by_instance(&instance.id, None, None)
+        .await?
+        .into_iter()
+        .filter(|t| t.superseded_at.is_none())
+        .filter(|t| household::enrich::has_unconfirmed(&t.enrichment))
+        .map(Into::into)
+        .collect())
+}
+
+/// `householdFollowUps`: the transactions flagged for follow-up, oldest
+/// first.
+pub async fn follow_ups<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<Vec<HouseholdTransaction>> {
+    let instance = household_instance(app, instance_id).await?;
+    Ok(app
+        .db()
+        .list_household_txns_by_instance(&instance.id, None, None)
+        .await?
+        .into_iter()
+        .filter(|t| t.superseded_at.is_none() && t.enrichment.follow_up.is_some())
+        .map(Into::into)
+        .collect())
+}
+
+/// `flagHouseholdFollowUp` (`note` given or not) and
+/// `clearHouseholdFollowUp` (`flag` false): the whole list is checked
+/// before anything is written, then each transaction is its own versioned
+/// write with a history row. One already as asked is left alone.
+pub async fn set_follow_up<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    txn_ids: &[ID],
+    flag: bool,
+    note: Option<&str>,
+) -> Result<Vec<HouseholdTransaction>> {
+    use household::enrich;
+    let instance = household_instance(app, instance_id).await?;
+    let note = enrich::validate_follow_up_note(note).map_err(|e| anyhow!(e))?;
+    if txn_ids.is_empty() {
+        return Err(anyhow!("nothing to do: the list is empty"));
+    }
+    if txn_ids.len() > enrich::MAX_BATCH {
+        return Err(anyhow!(
+            "at most {} transactions in one call",
+            enrich::MAX_BATCH
+        ));
+    }
+    let ids: Vec<&str> = txn_ids.iter().map(|id| id.as_str()).collect();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(dup) = ids.iter().find(|id| !seen.insert(**id)) {
+        return Err(anyhow!("transaction {dup} is listed twice"));
+    }
+    let mut txns = Vec::with_capacity(ids.len());
+    for (id, txn) in ids.iter().zip(app.db().get_household_txns(&ids).await?) {
+        let txn = txn
+            .filter(|t| t.instance_id == instance.id)
+            .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id))?;
+        if flag && txn.superseded_at.is_some() {
+            return Err(anyhow!(
+                "transaction {id} was superseded and can't be flagged"
+            ));
+        }
+        txns.push(txn);
+    }
+    let user_id = caller_user_id(ctx);
+    let mut out = Vec::with_capacity(txns.len());
+    for txn in txns {
+        out.push(write_follow_up(app, txn, flag, note.clone(), user_id).await?);
+    }
+    Ok(out)
+}
+
+/// One transaction's follow-up write, recomputed from a fresh read if
+/// another write got in first.
+async fn write_follow_up<A: App + HasDb>(
+    app: &A,
+    mut txn: db::HouseholdTxn,
+    flag: bool,
+    note: Option<String>,
+    user_id: Option<&str>,
+) -> Result<HouseholdTransaction> {
+    use household::enrich;
+    for _ in 0..3 {
+        let now = crate::clock::now_sec();
+        let after = if flag {
+            enrich::flag_follow_up(&txn.enrichment, note.clone(), now, user_id)
+        } else {
+            enrich::clear_follow_up(&txn.enrichment)
+        };
+        let Some(after) = after else {
+            return Ok(txn.into());
+        };
+        let event = db::HouseholdEnrichmentEvent {
+            id: crate::dynamodb::new_id(),
+            instance_id: txn.instance_id.clone(),
+            txn_id: txn.id.clone(),
+            created_at: now,
+            actor_user_id: user_id.map(str::to_string),
+            action: db::EnrichmentAction::FollowUp,
+            source: db::EnrichmentSource::Human,
+            confidence: None,
+            fields: vec![enrich::FOLLOW_UP_HISTORY_FIELD.to_string()],
+            after: after.clone(),
+        };
+        if app
+            .db()
+            .update_household_txn_enrichment(&txn.id, txn.enrichment_version, &after, &event)
+            .await?
+        {
+            txn.enrichment = after;
+            txn.enrichment_version += 1;
+            return Ok(txn.into());
+        }
+        txn = app
+            .db()
+            .get_household_txns(&[txn.id.as_str()])
+            .await?
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or_else(|| ApiError::not_found("HouseholdTransaction", &txn.id))?;
+    }
+    Err(ApiError::conflict("The transaction kept changing while writing it — try again").into())
 }
 
 /// How an enrichment change was made.
@@ -2177,6 +2341,9 @@ pub async fn needs_review<A: App + HasDb>(
 pub enum HouseholdEnrichmentAction {
     Propose,
     Confirm,
+    /// A follow-up flag was set or cleared; `fields` is empty and the
+    /// values didn't change.
+    FollowUp,
 }
 
 /// One change to a transaction's enrichment (`household_enrichment_event`).
@@ -2224,6 +2391,7 @@ pub async fn enrichment_history<A: App + HasDb>(
             action: match e.action {
                 db::EnrichmentAction::Propose => HouseholdEnrichmentAction::Propose,
                 db::EnrichmentAction::Confirm => HouseholdEnrichmentAction::Confirm,
+                db::EnrichmentAction::FollowUp => HouseholdEnrichmentAction::FollowUp,
             },
             source: e.source.into(),
             confidence: e.confidence.map(Into::into),

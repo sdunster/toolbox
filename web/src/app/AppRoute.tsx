@@ -20,6 +20,7 @@ import { InvoiceDetailPage } from "./finance/InvoiceDetailPage";
 import { FinanceSettingsPage } from "./finance/FinanceSettingsPage";
 import { ReportsPage } from "./finance/ReportsPage";
 import { HouseholdPage } from "./household/HouseholdPage";
+import { HouseholdReviewPage } from "./household/HouseholdReviewPage";
 import { useSelectedInstance } from "./SelectedInstanceContext";
 import { homePathForKind } from "./selectedInstance";
 
@@ -134,6 +135,7 @@ export default function AppRoute() {
           <Route path="reports" element={<ReportsPage />} />
           <Route path="finance-settings" element={<FinanceSettingsPage />} />
           <Route path="household" element={<HouseholdPage />} />
+          <Route path="household/review" element={<HouseholdReviewPage />} />
           <Route path="settings" element={<Settings />} />
           <Route
             path="admin/*"

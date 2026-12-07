@@ -440,6 +440,150 @@ async fn refusals_write_nothing() {
 
 /// Rules: previewed, created, applied on demand and at import, in priority
 /// order, outranking an AI client and never a person.
+async fn follow_ups(w: &World) -> Vec<Value> {
+    call(
+        w,
+        "list_household_follow_ups",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap()["transactions"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn follow_up_flags() {
+    let Some(w) = world().await else {
+        return;
+    };
+    let (salary, groceries) = (w.txns[0].clone(), w.txns[2].clone());
+    assert!(follow_ups(&w).await.is_empty());
+    assert_eq!(review(&w).await["followUps"], 0);
+
+    propose(
+        &w,
+        json!([{"txnId": groceries, "kind": "SPEND", "category": "food.groceries",
+                "confidence": 90}]),
+    )
+    .await
+    .unwrap();
+
+    // Flagging says nothing about the values: they stay as proposed, unconfirmed.
+    let flagged = call(
+        &w,
+        "flag_household_follow_up",
+        json!({"instanceId": w.instance, "txnIds": [groceries, salary], "note": " which shop? "}),
+    )
+    .await
+    .unwrap();
+    let t = &flagged["transactions"][0];
+    assert_eq!(t["followUp"]["note"], "which shop?");
+    assert_eq!(t["kind"], "SPEND");
+    assert_eq!(prov(t, "KIND")["confirmed"], false);
+    // A transaction with nothing proposed can be flagged too.
+    assert!(flagged["transactions"][1]["kind"].is_null());
+
+    let listed = follow_ups(&w).await;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(review(&w).await["followUps"], 2);
+
+    // Without `verbose`, a write returns ids only.
+    let brief = call_tool(
+        &w.f,
+        &w.token,
+        "flag_household_follow_up",
+        json!({"instanceId": w.instance, "txnIds": [groceries], "note": "which shop?"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(brief["transactions"], json!([{"id": groceries}]));
+
+    // A proposal and a confirmation both leave the flag alone.
+    propose(
+        &w,
+        json!([{"txnId": groceries, "tags": ["weekly"], "confidence": 70}]),
+    )
+    .await
+    .unwrap();
+    let confirmed = confirm(&w, json!([{"txnId": groceries}])).await.unwrap();
+    assert_eq!(
+        confirmed[0]["transaction"]["followUp"]["note"],
+        "which shop?"
+    );
+
+    // The history records the flag as its own action.
+    let history = call(
+        &w,
+        "get_household_enrichment_history",
+        json!({"txnId": groceries}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        history["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "FOLLOW_UP")
+    );
+
+    // Refusals: too long a note, an unknown transaction, an outsider.
+    let long = "x".repeat(501);
+    assert!(
+        call(
+            &w,
+            "flag_household_follow_up",
+            json!({"instanceId": w.instance, "txnIds": [salary], "note": long}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        call(
+            &w,
+            "clear_household_follow_up",
+            json!({"instanceId": w.instance, "txnIds": [salary, "nope"]}),
+        )
+        .await
+        .is_err()
+    );
+    for tool in [
+        "list_household_follow_ups",
+        "flag_household_follow_up",
+        "clear_household_follow_up",
+    ] {
+        assert!(
+            call_tool(
+                &w.f,
+                &w.outsider_token,
+                tool,
+                json!({"instanceId": w.instance, "txnIds": [salary]}),
+            )
+            .await
+            .is_err(),
+            "{tool}"
+        );
+    }
+    assert_eq!(follow_ups(&w).await.len(), 2);
+
+    // Clearing takes it off; clearing again is a no-op.
+    for _ in 0..2 {
+        let cleared = call(
+            &w,
+            "clear_household_follow_up",
+            json!({"instanceId": w.instance, "txnIds": [groceries]}),
+        )
+        .await
+        .unwrap();
+        assert!(cleared["transactions"][0]["followUp"].is_null());
+    }
+    let left = follow_ups(&w).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["id"], salary.as_str());
+}
+
 #[tokio::test]
 async fn rules_apply_on_demand_and_at_import() {
     let Some(w) = world().await else { return };

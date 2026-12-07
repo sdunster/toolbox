@@ -3972,6 +3972,32 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         .await
     }
 
+    /// Every transaction with a value nobody has confirmed yet, oldest
+    /// first — what the web's review page works through. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_unconfirmed_transactions(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<Vec<HouseholdTransaction>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::unconfirmed_transactions(&**app, instance_id.as_str()).await
+    }
+
+    /// The transactions a person flagged for follow-up
+    /// (`flagHouseholdFollowUp`), oldest first: they are waiting to be asked
+    /// about each. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_follow_ups(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<Vec<HouseholdTransaction>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::follow_ups(&**app, instance_id.as_str()).await
+    }
+
     /// Every change to one transaction's enrichment, newest first. Any
     /// member; `NOT_FOUND` for a transaction that's missing or not yours.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]

@@ -1,0 +1,278 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import UserEvent from "@testing-library/user-event";
+import { setupServer } from "msw/node";
+import { graphql as mswGraphql, HttpResponse } from "msw";
+import { RelayEnvironmentProvider } from "react-relay";
+import { MemoryRouter } from "react-router";
+import { getGraphQLEndpoint } from "../../lib/api";
+import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
+import { SelectedInstanceContext } from "../SelectedInstanceContext";
+import type { SelectedInstance } from "../selectedInstance";
+import { HouseholdReviewPage } from "./HouseholdReviewPage";
+
+const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
+const server = setupServer();
+
+beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+afterEach(() => server.resetHandlers());
+afterAll(() => server.close());
+
+const instance: SelectedInstance = {
+  id: "inst-home",
+  slug: "home",
+  name: "Example Household",
+  role: "OWNER",
+  kind: "HOUSEHOLD",
+};
+
+function txn(id: string, over: Record<string, unknown> = {}) {
+  return {
+    __typename: "HouseholdTransaction",
+    id,
+    accountId: "acc-1",
+    postedDate: "2026-01-05",
+    amountCents: -4500,
+    currency: "AUD",
+    description: `SHOP ${id}`,
+    kind: "SPEND",
+    category: "food.groceries",
+    merchantId: null,
+    tags: [],
+    beneficiaryPersonId: null,
+    essential: null,
+    business: null,
+    event: null,
+    transferTxnId: null,
+    refundOfTxnId: null,
+    splits: [],
+    financeLink: null,
+    provenance: [
+      { field: "KIND", confidence: 90, confirmed: false },
+      { field: "CATEGORY", confidence: 90, confirmed: false },
+    ],
+    followUp: null,
+    ...over,
+  };
+}
+
+const confirmedProvenance = [
+  { field: "KIND", confidence: 90, confirmed: true },
+  { field: "CATEGORY", confidence: 90, confirmed: true },
+];
+
+function pageData(over: Record<string, unknown> = {}) {
+  return {
+    householdUnconfirmedTransactions: [
+      txn("g1"),
+      txn("g2", { postedDate: "2026-02-05" }),
+      txn("pay", {
+        kind: "INCOME",
+        category: "income.salary",
+        merchantId: "m-acme",
+        amountCents: 500000,
+        description: "ACME PTY LTD SALARY",
+        provenance: [{ field: "KIND", confidence: 60, confirmed: false }],
+      }),
+    ],
+    householdFollowUps: [],
+    householdAccounts: [
+      { __typename: "HouseholdAccount", id: "acc-1", name: "Everyday" },
+    ],
+    householdPeople: [],
+    householdMerchants: [
+      { __typename: "HouseholdMerchant", id: "m-acme", name: "Acme" },
+    ],
+    householdCategories: [
+      { id: "food.groceries", label: "Groceries" },
+      { id: "income.salary", label: "Salary" },
+    ],
+    ...over,
+  };
+}
+
+function renderPage() {
+  const environment = createUnauthenticatedGraphQLEnvironment();
+  return render(
+    <MemoryRouter initialEntries={["/app/household/review"]}>
+      <RelayEnvironmentProvider environment={environment}>
+        <SelectedInstanceContext value={instance}>
+          <HouseholdReviewPage />
+        </SelectedInstanceContext>
+      </RelayEnvironmentProvider>
+    </MemoryRouter>,
+  );
+}
+
+function usePage(over: Record<string, unknown> = {}) {
+  server.use(
+    relayEndpoint.query("HouseholdReviewPageQuery", () =>
+      HttpResponse.json({ data: pageData(over) }),
+    ),
+  );
+}
+
+describe("HouseholdReviewPage", () => {
+  it("groups identical proposals, least certain first", async () => {
+    usePage();
+    renderPage();
+    const groups = await screen.findAllByRole("listitem");
+    expect(groups).toHaveLength(2);
+    // The 60-confidence salary comes before the two 90-confidence groceries.
+    expect(
+      within(groups[0]).getByText("Income · Salary · Acme"),
+    ).toBeInTheDocument();
+    expect(within(groups[0]).getByText("Unsure 60")).toBeInTheDocument();
+    expect(
+      within(groups[1]).getByText("Spending · Groceries"),
+    ).toBeInTheDocument();
+    expect(
+      within(groups[1]).getByText("2 transactions, 2026-01-05 to 2026-02-05"),
+    ).toBeInTheDocument();
+    expect(
+      within(groups[1]).getByRole("button", { name: "Confirm all 2" }),
+    ).toBeInTheDocument();
+    // A group's transactions are shown on request.
+    expect(screen.queryByText("SHOP g1")).not.toBeInTheDocument();
+  });
+
+  it("confirms a whole group with ids only, and it leaves the list", async () => {
+    let received: Record<string, unknown> | undefined;
+    usePage();
+    server.use(
+      relayEndpoint.mutation(
+        "HouseholdReviewPageConfirmMutation",
+        ({ variables }) => {
+          received = variables;
+          return HttpResponse.json({
+            data: {
+              confirmHouseholdEnrichment: ["g1", "g2"].map((id) => ({
+                transaction: txn(id, { provenance: confirmedProvenance }),
+              })),
+            },
+          });
+        },
+      ),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    await user.click(
+      await screen.findByRole("button", { name: "Confirm all 2" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Spending · Groceries"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(received).toEqual({
+      instanceId: "inst-home",
+      confirmations: [{ txnId: "g1" }, { txnId: "g2" }],
+    });
+    // The other group is untouched.
+    expect(screen.getByText("Income · Salary · Acme")).toBeInTheDocument();
+  });
+
+  it("flags one transaction with a note, and it moves to the flagged list", async () => {
+    let received: Record<string, unknown> | undefined;
+    usePage();
+    server.use(
+      relayEndpoint.mutation(
+        "HouseholdReviewPageFlagMutation",
+        ({ variables }) => {
+          received = variables;
+          return HttpResponse.json({
+            data: {
+              flagHouseholdFollowUp: [
+                txn("pay", {
+                  kind: "INCOME",
+                  category: "income.salary",
+                  merchantId: "m-acme",
+                  amountCents: 500000,
+                  description: "ACME PTY LTD SALARY",
+                  provenance: [
+                    { field: "KIND", confidence: 60, confirmed: false },
+                  ],
+                  followUp: { note: "bonus?", flaggedAt: 1_780_000_000 },
+                }),
+              ],
+            },
+          });
+        },
+      ),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    await user.click(
+      await screen.findByRole("button", { name: "Flag for follow-up" }),
+    );
+    await user.type(
+      screen.getByLabelText("What should you be asked? (optional)"),
+      " bonus? ",
+    );
+    await user.click(screen.getByRole("button", { name: "Flag" }));
+
+    expect(
+      await screen.findByRole("heading", { name: "Flagged for follow-up" }),
+    ).toBeInTheDocument();
+    expect(received).toEqual({
+      instanceId: "inst-home",
+      txnIds: ["pay"],
+      note: "bonus?",
+    });
+    expect(screen.getByText(/— bonus\?$/)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Remove flag" }),
+    ).toBeInTheDocument();
+    // Only the groceries group is still waiting.
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+  });
+
+  it("shows the server's message when a confirmation is refused", async () => {
+    usePage();
+    server.use(
+      relayEndpoint.mutation("HouseholdReviewPageConfirmMutation", () =>
+        HttpResponse.json({
+          data: null,
+          errors: [{ message: "transaction g1 was superseded" }],
+        }),
+      ),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    await user.click(
+      await screen.findByRole("button", { name: "Confirm all 2" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "transaction g1 was superseded",
+    );
+    expect(screen.getByText("Spending · Groceries")).toBeInTheDocument();
+  });
+
+  it("filters to the unsure ones and searches descriptions", async () => {
+    usePage();
+    const user = UserEvent.setup();
+    renderPage();
+    await screen.findByText("Spending · Groceries");
+    await user.click(screen.getByRole("button", { name: "Unsure (below 80)" }));
+    expect(screen.queryByText("Spending · Groceries")).not.toBeInTheDocument();
+    expect(screen.getByText("Income · Salary · Acme")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "All" }));
+    await user.type(
+      screen.getByLabelText("Search bank descriptions"),
+      "shop g2",
+    );
+    expect(
+      screen.queryByText("Income · Salary · Acme"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("SHOP g2")).toBeInTheDocument();
+  });
+
+  it("says so when nothing is waiting", async () => {
+    usePage({ householdUnconfirmedTransactions: [] });
+    renderPage();
+    expect(
+      await screen.findByText("Nothing is waiting to be confirmed."),
+    ).toBeInTheDocument();
+  });
+});

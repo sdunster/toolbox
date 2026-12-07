@@ -40,7 +40,7 @@ use super::household::{
     HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdFinanceLinkKind,
     HouseholdImportResult, HouseholdLinkKind, HouseholdLinkResult, HouseholdMerchant,
     HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
-    HouseholdRulesApplied, HouseholdSplitInput,
+    HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction,
 };
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
@@ -4764,6 +4764,44 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         confirmations: Vec<HouseholdEnrichmentConfirmation>,
     ) -> Result<Vec<HouseholdEnrichmentResult>> {
         hh::confirm_enrichment(ctx, &*self.app, instance_id.as_str(), &confirmations).await
+    }
+
+    /// Flag up to 50 transactions for follow-up: the caller wants to be
+    /// asked about them before anything more is decided (`note` says what,
+    /// if given; flagging again replaces it). It changes no enrichment value
+    /// and confirms nothing — `householdFollowUps` lists them, and
+    /// `clearHouseholdFollowUp` takes the flag off. Member; refuses another
+    /// kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn flag_household_follow_up(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_ids: Vec<ID>,
+        note: Option<String>,
+    ) -> Result<Vec<HouseholdTransaction>> {
+        hh::set_follow_up(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            &txn_ids,
+            true,
+            note.as_deref(),
+        )
+        .await
+    }
+
+    /// Take the follow-up flag off up to 50 transactions — the question has
+    /// been asked and answered. Nothing else changes. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn clear_household_follow_up(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_ids: Vec<ID>,
+    ) -> Result<Vec<HouseholdTransaction>> {
+        hh::set_follow_up(ctx, &*self.app, instance_id.as_str(), &txn_ids, false, None).await
     }
 
     /// Link the two sides of one transfer between two of the household's
