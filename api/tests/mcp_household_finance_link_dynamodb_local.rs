@@ -151,7 +151,11 @@ async fn a_transaction_links_to_an_invoice_payment_or_an_expense() {
     let mine = finance(&f, "mcp-hh-fin-books", &member).await;
     let theirs = finance(&f, "mcp-hh-fin-other", &stranger).await;
     let token = access_token_for(&f, &member).await;
-    let call = async |name: &str, args: Value| call_tool(&f, &token, name, args).await;
+    // Whole transactions back (`verbose`): the assertions below read them.
+    let call = async |name: &str, mut args: Value| {
+        args["verbose"] = json!(true);
+        call_tool(&f, &token, name, args).await
+    };
 
     let account = call(
         "create_household_account",

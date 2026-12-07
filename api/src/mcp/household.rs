@@ -198,6 +198,37 @@ const TXN_FIELDS: &str = "id accountId postedDate amountCents currency descripti
     financeLink { instanceId kind recordId } \
     provenance { field source confidence confirmed ruleId }";
 
+/// What a list of candidate transactions shows of each unless `verbose`.
+const TXN_BRIEF_FIELDS: &str = "id accountId postedDate amountCents currency description";
+
+/// At most this many pairs in one `link_household_transfers` call.
+const MAX_LINK_PAIRS: usize = 50;
+
+fn is_verbose(arguments: &Value) -> bool {
+    arguments
+        .get("verbose")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// What a tool that changes transactions returns of each: only its `id`,
+/// unless the caller asked for `verbose`. A backfill writes thousands of
+/// rows, and echoing each one back (about 1 KB) is most of what it costs an
+/// AI client.
+fn written_txn_fields(arguments: &Value) -> &'static str {
+    if is_verbose(arguments) {
+        TXN_FIELDS
+    } else {
+        "id"
+    }
+}
+
+fn verbose_prop() -> Value {
+    json!({ "type": "boolean", "default": false, "description": "Return each transaction \
+        in full. By default only its `id` comes back (with applied/skipped/changed), which is \
+        what you want when working through many." })
+}
+
 const MERCHANT_FIELDS: &str = "id name createdAt updatedAt";
 
 const RULE_FIELDS: &str = "id name priority disabled createdAt updatedAt \
@@ -328,7 +359,7 @@ const SPENDING_FILTERS: [&str; 5] = [
 fn link_result_schema() -> Value {
     json!({ "type": "object", "properties": {
         "transactions": { "type": "array", "items": txn_schema(), "description": "The \
-            transactions involved, as they are now." },
+            transactions involved, as they are now: only `id` unless `verbose`." },
         "changed": { "type": "boolean", "description": "false when they were already like \
             that and nothing was written." },
     } })
@@ -910,6 +941,7 @@ pub fn catalogue() -> Vec<Value> {
                         "properties": proposal_props,
                         "required": ["txnId", "confidence"],
                     } },
+                    "verbose": verbose_prop(),
                 },
                 "required": ["instanceId", "proposals"],
             },
@@ -938,6 +970,7 @@ pub fn catalogue() -> Vec<Value> {
                         "properties": confirmation_props,
                         "required": ["txnId"],
                     } },
+                    "verbose": verbose_prop(),
                 },
                 "required": ["instanceId", "confirmations"],
             },
@@ -979,8 +1012,9 @@ pub fn catalogue() -> Vec<Value> {
                 split or given another kind. Each transaction appears in at most one pair. \
                 `sharedReference` (a reference both descriptions carry) is strong evidence; \
                 `alternatives` above 0 means other transactions could equally pair with one \
-                side, so check with the user. Links nothing - accept a pair with \
-                link_household_transfer. Any member can read.",
+                side, so check with the user. Links nothing - accept pairs with \
+                link_household_transfers (many at once) or link_household_transfer. Any member \
+                can read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -989,6 +1023,9 @@ pub fn catalogue() -> Vec<Value> {
                     "to": { "type": "string", "description": "YYYY-MM-DD." },
                     "maxDaysApart": { "type": "integer", "default": 3, "minimum": 0, "maximum": 14 },
                     "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 },
+                    "verbose": { "type": "boolean", "default": false, "description": "Return \
+                        both transactions in full. By default each shows only its id, account, \
+                        date, amount, currency and description." },
                 },
                 "required": ["instanceId", "from", "to"],
             },
@@ -1027,11 +1064,55 @@ pub fn catalogue() -> Vec<Value> {
                     "txnId": { "type": "string" },
                     "otherTxnId": { "type": "string" },
                     "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "verbose": verbose_prop(),
                 },
                 "required": ["instanceId", "txnId", "otherTxnId", "confidence"],
             },
             "outputSchema": wrap("link", link_result_schema()),
             "annotations": { "title": "Link a transfer", "idempotentHint": true },
+        }),
+        json!({
+            "name": "link_household_transfers",
+            "title": "Link several transfers",
+            "description": "link_household_transfer for up to 50 pairs at once - for accepting \
+                the pairs suggest_household_transfers returned. Every rule of \
+                link_household_transfer applies to each pair, and each is a proposal with its \
+                own `confidence` (or the call's, when the pair gives none). Pairs are linked \
+                one by one, each on its own: a pair that is refused comes back with its \
+                `error` and does not stop or undo the others, so read `failed`. Linking a pair \
+                again changes nothing, so a call is safe to repeat. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "pairs": { "type": "array", "minItems": 1, "maxItems": MAX_LINK_PAIRS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "txnId": { "type": "string" },
+                                "otherTxnId": { "type": "string" },
+                                "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                            },
+                            "required": ["txnId", "otherTxnId"],
+                        } },
+                    "confidence": { "type": "integer", "minimum": 0, "maximum": 100,
+                        "description": "For every pair that gives none of its own." },
+                },
+                "required": ["instanceId", "pairs"],
+            },
+            "outputSchema": wrap("links", json!({ "type": "object", "properties": {
+                "linked": { "type": "integer", "description": "Pairs newly linked." },
+                "unchanged": { "type": "integer", "description": "Pairs already linked like that." },
+                "failed": { "type": "integer", "description": "Pairs refused: see each `error`." },
+                "results": { "type": "array", "description": "One per pair, in order.",
+                    "items": { "type": "object", "properties": {
+                        "txnId": { "type": "string" },
+                        "otherTxnId": { "type": "string" },
+                        "changed": { "type": ["boolean", "null"] },
+                        "error": { "type": ["string", "null"] },
+                    } } },
+            } })),
+            "annotations": { "title": "Link several transfers", "idempotentHint": true },
         }),
         json!({
             "name": "link_household_refund",
@@ -1050,6 +1131,7 @@ pub fn catalogue() -> Vec<Value> {
                     "refundTxnId": { "type": "string" },
                     "purchaseTxnId": { "type": "string" },
                     "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "verbose": verbose_prop(),
                 },
                 "required": ["instanceId", "refundTxnId", "purchaseTxnId", "confidence"],
             },
@@ -1070,6 +1152,7 @@ pub fn catalogue() -> Vec<Value> {
                     "instanceId": { "type": "string" },
                     "txnId": { "type": "string" },
                     "link": { "type": "string", "enum": ["TRANSFER", "REFUND"] },
+                    "verbose": verbose_prop(),
                 },
                 "required": ["instanceId", "txnId", "link"],
             },
@@ -1098,6 +1181,7 @@ pub fn catalogue() -> Vec<Value> {
                         "required": ["amountCents"],
                     } },
                     "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "verbose": verbose_prop(),
                 },
                 "required": ["instanceId", "txnId", "parts", "confidence"],
             },
@@ -1131,6 +1215,7 @@ pub fn catalogue() -> Vec<Value> {
                     "recordId": { "type": "string", "description": "The invoice's or \
                         expense's id." },
                     "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "verbose": verbose_prop(),
                 },
                 "required": ["instanceId", "txnId", "kind", "recordId", "confidence"],
             },
@@ -1754,7 +1839,8 @@ where
             let doc = format!(
                 "mutation McpEnrich($instanceId: ID!, $items: [{input}!]!) {{ \
                  {field}(instanceId: $instanceId, {list}: $items) {{ applied skipped \
-                 transaction {{ {TXN_FIELDS} }} }} }}"
+                 transaction {{ {txn} }} }} }}",
+                txn = written_txn_fields(arguments),
             );
             rename(
                 ctx.run(&doc, json!({ "instanceId": instance_id, "items": items }))
@@ -1793,7 +1879,12 @@ where
                  $maxDaysApart: Int!, $limit: Int!) {{ householdTransferSuggestions(instanceId: \
                  $instanceId, from: $from, to: $to, maxDaysApart: $maxDaysApart, limit: $limit) \
                  {{ total suggestions {{ daysApart sharedReference alternatives \
-                 fromTransaction {{ {TXN_FIELDS} }} toTransaction {{ {TXN_FIELDS} }} }} }} }}"
+                 fromTransaction {{ {txn} }} toTransaction {{ {txn} }} }} }} }}",
+                txn = if is_verbose(arguments) {
+                    TXN_FIELDS
+                } else {
+                    TXN_BRIEF_FIELDS
+                },
             );
             let int = |name: &str, default: i64| {
                 arguments
@@ -1835,13 +1926,15 @@ where
             let doc = format!(
                 "mutation McpLink($instanceId: ID!, $a: ID!, $b: ID!, $confidence: Int!) {{ \
                  {field}(instanceId: $instanceId, {first}: $a, {second}: $b, confidence: \
-                 $confidence) {{ changed transactions {{ {TXN_FIELDS} }} }} }}"
+                 $confidence) {{ changed transactions {{ {txn} }} }} }}",
+                txn = written_txn_fields(arguments),
             );
             let vars = json!({
                 "instanceId": instance_id, "a": a, "b": b, "confidence": confidence,
             });
             rename(ctx.run(&doc, vars).await, field, "link")
         }
+        "link_household_transfers" => link_transfers(ctx, arguments).await,
         "unlink_household_transaction" => {
             let Some(instance_id) = string_arg(arguments, "instanceId") else {
                 return Some(missing_argument("instanceId"));
@@ -1855,7 +1948,8 @@ where
             let doc = format!(
                 "mutation McpUnlink($instanceId: ID!, $txnId: ID!, $link: HouseholdLinkKind!) \
                  {{ unlinkHouseholdTransaction(instanceId: $instanceId, txnId: $txnId, link: \
-                 $link) {{ changed transactions {{ {TXN_FIELDS} }} }} }}"
+                 $link) {{ changed transactions {{ {txn} }} }} }}",
+                txn = written_txn_fields(arguments),
             );
             let vars = json!({ "instanceId": instance_id, "txnId": txn_id, "link": link });
             rename(
@@ -1882,7 +1976,8 @@ where
                  [HouseholdSplitInput!]!, $confidence: Int!) {{ \
                  splitHouseholdTransaction(instanceId: $instanceId, txnId: $txnId, parts: \
                  $parts, confidence: $confidence) {{ applied skipped transaction \
-                 {{ {TXN_FIELDS} }} }} }}"
+                 {{ {txn} }} }} }}",
+                txn = written_txn_fields(arguments),
             );
             let vars = json!({
                 "instanceId": instance_id, "txnId": txn_id, "parts": parts,
@@ -1911,7 +2006,8 @@ where
                  HouseholdFinanceLinkKind!, $recordId: ID!, $confidence: Int!) {{ \
                  linkHouseholdFinanceRecord(instanceId: $instanceId, txnId: $txnId, kind: \
                  $kind, recordId: $recordId, confidence: $confidence) {{ applied skipped \
-                 transaction {{ {TXN_FIELDS} }} }} }}"
+                 transaction {{ {txn} }} }} }}",
+                txn = written_txn_fields(arguments),
             );
             rename(
                 ctx.run(&doc, vars).await,
@@ -2111,6 +2207,89 @@ where
         }
         _ => return None,
     })
+}
+
+/// The pairs of a `link_household_transfers` call as `(txnId, otherTxnId,
+/// confidence)`, a pair's own confidence winning over the call's. The whole
+/// list is checked before anything is linked.
+fn link_pairs(arguments: &Value) -> Result<Vec<(String, String, i64)>, ToolOutcome> {
+    let pairs = arguments
+        .get("pairs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| missing_argument("pairs"))?;
+    if pairs.is_empty() || pairs.len() > MAX_LINK_PAIRS {
+        return Err(ToolOutcome::error(format!(
+            "\"pairs\" takes 1 to {MAX_LINK_PAIRS} pairs"
+        )));
+    }
+    let default = arguments.get("confidence").and_then(Value::as_i64);
+    pairs
+        .iter()
+        .enumerate()
+        .map(|(i, pair)| {
+            let id = |key: &str| {
+                string_arg(pair, key).map(str::to_string).ok_or_else(|| {
+                    ToolOutcome::error(format!("Pair {}: missing or invalid \"{key}\"", i + 1))
+                })
+            };
+            let confidence = pair
+                .get("confidence")
+                .and_then(Value::as_i64)
+                .or(default)
+                .ok_or_else(|| {
+                    ToolOutcome::error(format!(
+                        "Pair {}: no \"confidence\", and the call gives none",
+                        i + 1
+                    ))
+                })?;
+            Ok((id("txnId")?, id("otherTxnId")?, confidence))
+        })
+        .collect()
+}
+
+/// `link_household_transfers`: the single-pair mutation, once per pair. Each
+/// pair is its own write (both sides in one transaction), so a refused pair
+/// is reported and the rest still go through.
+async fn link_transfers<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
+where
+    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
+{
+    let Some(instance_id) = string_arg(arguments, "instanceId") else {
+        return missing_argument("instanceId");
+    };
+    let pairs = match link_pairs(arguments) {
+        Ok(pairs) => pairs,
+        Err(outcome) => return outcome,
+    };
+    let doc = "mutation McpLinkTransfers($instanceId: ID!, $a: ID!, $b: ID!, $confidence: Int!) \
+        { linkHouseholdTransfer(instanceId: $instanceId, txnId: $a, otherTxnId: $b, confidence: \
+        $confidence) { changed } }";
+    let (mut linked, mut unchanged, mut failed) = (0, 0, 0);
+    let mut results = Vec::with_capacity(pairs.len());
+    for (a, b, confidence) in pairs {
+        let vars = json!({
+            "instanceId": instance_id, "a": a, "b": b, "confidence": confidence,
+        });
+        let (changed, error) = match ctx.run(doc, vars).await {
+            Ok(data) => {
+                let changed = data["linkHouseholdTransfer"]["changed"] == json!(true);
+                if changed {
+                    linked += 1;
+                } else {
+                    unchanged += 1;
+                }
+                (json!(changed), Value::Null)
+            }
+            Err(messages) => {
+                failed += 1;
+                (Value::Null, json!(messages.join("; ")))
+            }
+        };
+        results.push(json!({ "txnId": a, "otherTxnId": b, "changed": changed, "error": error }));
+    }
+    ToolOutcome::Ok(json!({ "links": {
+        "linked": linked, "unchanged": unchanged, "failed": failed, "results": results,
+    } }))
 }
 
 /// `HouseholdAccountInput` from the arguments, each missing one taken from

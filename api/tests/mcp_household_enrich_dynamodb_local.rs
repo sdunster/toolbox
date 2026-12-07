@@ -93,7 +93,12 @@ async fn world() -> Option<World> {
     })
 }
 
-async fn call(w: &World, name: &str, args: Value) -> Result<Value, String> {
+/// Calls a tool asking for whole transactions back (`verbose`), which most
+/// assertions here read, unless the test says otherwise.
+async fn call(w: &World, name: &str, mut args: Value) -> Result<Value, String> {
+    if args.get("verbose").is_none() {
+        args["verbose"] = json!(true);
+    }
     call_tool(&w.f, &w.token, name, args).await
 }
 

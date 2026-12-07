@@ -908,6 +908,13 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   The household tools (`mcp/household.rs`) never send email. `unlink_household_transaction`,
   like `confirm_household_enrichment`, records the user's decision and says to call it only on
   the user's word; the link and split tools are proposals with a confidence.
+  **A household tool that changes transactions returns only each one's `id`** (with
+  `applied`/`skipped`/`changed`) unless called with `verbose: true`, and
+  `suggest_household_transfers` shows a few fields of each side: a backfill touches thousands of
+  rows, and echoing each (about 1 KB) is most of what it costs an AI client. Keep new write tools
+  to that (`written_txn_fields`). `link_household_transfers` links up to 50 pairs by running the
+  single-pair mutation once per pair — each pair its own write, a refused pair reported in its
+  `error` without stopping the rest — so it adds no GraphQL of its own.
   Every tool's description must say plainly if it sends customer email. `whoami` (memberships with
   role and instance kind) is the first tool; call it first to learn which instances apply.
 

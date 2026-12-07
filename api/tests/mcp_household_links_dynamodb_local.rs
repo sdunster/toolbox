@@ -123,7 +123,12 @@ async fn world(slug: &str) -> Option<World> {
     })
 }
 
-async fn call(w: &World, name: &str, args: Value) -> Result<Value, String> {
+/// Calls a tool asking for whole transactions back (`verbose`), which most
+/// assertions here read, unless the test says otherwise.
+async fn call(w: &World, name: &str, mut args: Value) -> Result<Value, String> {
+    if args.get("verbose").is_none() {
+        args["verbose"] = json!(true);
+    }
     call_tool(&w.f, &w.token, name, args).await
 }
 
@@ -497,4 +502,118 @@ async fn a_split_is_proposed_confirmed_and_cleared() {
     .await
     .unwrap_err();
     assert!(err.contains("transfer"), "{err}");
+}
+
+#[tokio::test]
+async fn transfers_link_in_bulk_and_replies_are_brief_by_default() {
+    let Some(w) = world("mcp-hh-links-bulk").await else {
+        return;
+    };
+    let out = w.id("ONLINE X0001234567", false);
+    let into = w.id("ONLINE X0001234567", true);
+    let later_out = w.id("Transfer to savings", false);
+    let later_in = w.id("Transfer from everyday", true);
+
+    // Suggestions show enough of each side to judge the pair, not the row.
+    let brief = call(
+        &w,
+        "suggest_household_transfers",
+        json!({"instanceId": w.instance, "from": "2026-01-01", "to": "2026-01-31",
+               "verbose": false}),
+    )
+    .await
+    .unwrap();
+    let side = &brief["suggestions"]["suggestions"][0]["fromTransaction"];
+    assert_eq!(side["id"], out.as_str());
+    assert!(side["description"].is_string());
+    assert!(side.get("provenance").is_none());
+
+    // Three pairs: two good ones, and one whose first side the first pair
+    // has just linked. It is refused on its own; the others stand.
+    let bulk = |pairs: Value| {
+        call(
+            &w,
+            "link_household_transfers",
+            json!({"instanceId": w.instance, "confidence": 95, "pairs": pairs}),
+        )
+    };
+    let links = bulk(json!([
+        {"txnId": out, "otherTxnId": into},
+        {"txnId": later_out, "otherTxnId": later_in, "confidence": 70},
+        {"txnId": out, "otherTxnId": later_in},
+    ]))
+    .await
+    .unwrap()["links"]
+        .clone();
+    assert_eq!(links["linked"], 2);
+    assert_eq!(links["unchanged"], 0);
+    assert_eq!(links["failed"], 1);
+    assert_eq!(links["results"][0]["changed"], true);
+    assert_eq!(links["results"][0]["error"], Value::Null);
+    assert_eq!(links["results"][2]["changed"], Value::Null);
+    assert!(links["results"][2]["error"].is_string());
+
+    // The call is safe to repeat.
+    let again = bulk(json!([{"txnId": out, "otherTxnId": into}]))
+        .await
+        .unwrap()["links"]
+        .clone();
+    assert_eq!(again["linked"], 0);
+    assert_eq!(again["unchanged"], 1);
+
+    // Each pair kept its own confidence, or took the call's.
+    let listed = call(
+        &w,
+        "list_household_transactions",
+        json!({"instanceId": w.instance, "from": "2026-01-01", "to": "2026-01-31"}),
+    )
+    .await
+    .unwrap();
+    let txn = |id: &str| {
+        listed["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(txn(&out)["transferTxnId"], into.as_str());
+    assert_eq!(prov(&txn(&out), "TRANSFER")["confidence"], 95);
+    assert_eq!(prov(&txn(&later_in), "TRANSFER")["confidence"], 70);
+
+    // A pair with no confidence anywhere is refused before anything is linked.
+    assert!(
+        call(
+            &w,
+            "link_household_transfers",
+            json!({"instanceId": w.instance, "pairs": [{"txnId": out, "otherTxnId": into}]}),
+        )
+        .await
+        .is_err()
+    );
+
+    // A write names the transaction it changed and no more, unless asked.
+    let proposed = call(
+        &w,
+        "propose_household_enrichment",
+        json!({"instanceId": w.instance, "verbose": false,
+               "proposals": [{"txnId": out, "tags": ["moved"], "confidence": 90}]}),
+    )
+    .await
+    .unwrap()["results"][0]
+        .clone();
+    assert_eq!(proposed["applied"], json!(["TAGS"]));
+    assert_eq!(proposed["transaction"], json!({"id": out}));
+    let relinked = call(
+        &w,
+        "link_household_transfer",
+        json!({"instanceId": w.instance, "txnId": out, "otherTxnId": into, "confidence": 95,
+               "verbose": false}),
+    )
+    .await
+    .unwrap()["link"]
+        .clone();
+    assert_eq!(relinked["changed"], false);
+    assert_eq!(relinked["transactions"][0], json!({"id": out}));
 }
