@@ -53,6 +53,11 @@ pub const CATEGORIES: &[Category] = &[
     c("utilities.water", "Utilities", "Water"),
     c("utilities.internet", "Utilities", "Internet"),
     c("utilities.phone", "Utilities", "Phone"),
+    c(
+        "utilities.subscriptions",
+        "Utilities",
+        "Software and service subscriptions",
+    ),
     c("food.groceries", "Food", "Groceries"),
     c("food.eating_out", "Food", "Restaurants and takeaway"),
     c("food.alcohol", "Food", "Alcohol"),
