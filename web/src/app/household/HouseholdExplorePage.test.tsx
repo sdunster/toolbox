@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, within, waitFor } from "@testing-library/react";
 import UserEvent from "@testing-library/user-event";
 import { setupServer } from "msw/node";
 import { graphql as mswGraphql, HttpResponse } from "msw";
@@ -319,8 +319,12 @@ describe("HouseholdExplorePage", () => {
     ).toHaveTextContent("$42 paid within them is counted outside");
 
     await user.selectOptions(screen.getByLabelText("Count"), "PAID");
-    expect(screen.getByTestId("search")).toHaveTextContent("?basis=paid");
+    // The URL follows in a transition, so wait for it.
+    await waitFor(() =>
+      expect(screen.getByTestId("search")).toHaveTextContent("?basis=paid"),
+    );
     await screen.findByText("Baseline spending");
+    await waitFor(() => expect(asked()).toMatchObject({ basis: "PAID" }));
     expect(asked()).toMatchObject({ basis: "PAID" });
   });
 });
