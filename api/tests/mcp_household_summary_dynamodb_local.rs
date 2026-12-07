@@ -293,6 +293,53 @@ async fn spending_is_summarised_and_the_remainder_reported() {
     assert_eq!(kind("REFUND")["moneyInCents"], 3_000);
     assert_eq!(kind("SPEND")["moneyOutCents"], 72_000);
 
+    // The lines behind those figures, as the web's explore page reads
+    // them: a split is its parts, the refund has its purchase's category
+    // and merchant, and the spending lines add up to the summary.
+    let lines = toolbox::graphql::household::spending_lines(
+        &*w.f.app,
+        &w.instance,
+        "2026-01-01",
+        "2026-02-28",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(lines.unconverted.is_empty());
+    assert_eq!(lines.lines.len(), 9);
+    let spent: i64 = lines
+        .lines
+        .iter()
+        .filter(|l| l.spending)
+        .map(|l| -l.amount_cents)
+        .sum();
+    assert_eq!(spent, 69_000);
+    let refund_line = lines
+        .lines
+        .iter()
+        .find(|l| l.transaction.id.as_str() == refund)
+        .unwrap();
+    assert_eq!(refund_line.category.as_deref(), Some("shopping.other"));
+    assert_eq!(
+        refund_line.merchant_id.as_ref().map(|m| m.as_str()),
+        Some(merchant.as_str())
+    );
+    assert_eq!(refund_line.amount_cents, 3_000);
+    let gift = lines
+        .lines
+        .iter()
+        .find(|l| l.category.as_deref() == Some("shopping.gifts"))
+        .unwrap();
+    assert_eq!((gift.part, gift.amount_cents), (Some(1), -3_000));
+    assert_eq!(gift.transaction.id.as_str(), shop);
+    assert!(
+        lines
+            .lines
+            .iter()
+            .filter(|l| l.event_id.is_some())
+            .all(|l| l.transaction.id.as_str() == flights)
+    );
+
     // Other groupings of the same spending.
     let by_group = summary(&w, json!({"groupBy": "CATEGORY_GROUP"}))
         .await

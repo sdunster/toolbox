@@ -243,19 +243,109 @@ fn category_group(category: &str) -> &str {
     category.split('.').next().unwrap_or(category)
 }
 
-fn passes(filter: &Filter, v: &Values) -> bool {
+fn passes(filter: &Filter, line: &Line<'_>) -> bool {
     let same = |want: &Option<String>, got: &Option<String>| {
         want.as_ref().is_none_or(|w| got.as_ref() == Some(w))
     };
     let category = filter.category.as_ref().is_none_or(|want| {
-        v.category
+        line.category
             .as_deref()
             .is_some_and(|c| c == want || category_group(c) == want)
     });
     category
-        && same(&filter.merchant_id, &v.merchant_id)
-        && same(&filter.beneficiary_person_id, &v.beneficiary_person_id)
-        && same(&filter.event_id, &v.event)
+        && same(&filter.merchant_id, &line.merchant_id)
+        && same(&filter.beneficiary_person_id, &line.beneficiary_person_id)
+        && same(&filter.event_id, &line.event_id)
+}
+
+/// One line a report counts — a transaction, or one part of a split one —
+/// with the values it ends up with and its amount in AUD.
+#[derive(Clone, Debug)]
+pub struct Line<'a> {
+    pub txn: &'a HouseholdTxn,
+    /// The part's position in the transaction's split, if it is split.
+    pub part: Option<usize>,
+    /// AUD cents, signed like the transaction (money out is negative).
+    pub cents: i64,
+    /// `None`: nobody has said what it is, so it is counted nowhere.
+    pub kind: Option<TxnKind>,
+    pub category: Option<String>,
+    pub merchant_id: Option<String>,
+    pub beneficiary_person_id: Option<String>,
+    pub event_id: Option<String>,
+    pub business: bool,
+}
+
+impl Line<'_> {
+    /// Whether it is spending at all: a `spend` or the `refund` that takes
+    /// one back — the household's or the business's.
+    pub fn is_spend_kind(&self) -> bool {
+        matches!(self.kind, Some(TxnKind::Spend | TxnKind::Refund))
+    }
+
+    /// Whether it counts in household spending (not the business's).
+    pub fn is_household_spending(&self) -> bool {
+        self.is_spend_kind() && !self.business
+    }
+}
+
+/// Every line of `txns` that has an amount in AUD, in the transactions'
+/// order, and what was left out for want of a rate.
+#[derive(Clone, Debug, Default)]
+pub struct Lines<'a> {
+    pub lines: Vec<Line<'a>>,
+    pub unconverted: Vec<Unconverted>,
+}
+
+/// The lines of `txns` (the period's; superseded ones are skipped).
+/// `purchases` holds the purchase of every linked refund among them, by
+/// id — those outside the period included. A zero amount with no kind is a
+/// bank notice nobody has labelled: no money to account for, so no line.
+pub fn spending_lines<'a>(
+    txns: &'a [HouseholdTxn],
+    purchases: &HashMap<String, HouseholdTxn>,
+    rates: &Rates,
+) -> Lines<'a> {
+    let mut out = Lines::default();
+    let mut unconverted: BTreeMap<String, Unconverted> = BTreeMap::new();
+    for txn in txns.iter().filter(|t| t.superseded_at.is_none()) {
+        let purchase = txn
+            .enrichment
+            .refund_of_txn_id
+            .as_ref()
+            .and_then(|id| purchases.get(id));
+        let split = !txn.enrichment.splits.is_empty();
+        for (i, (native, v)) in lines(txn, purchase).into_iter().enumerate() {
+            if v.kind.is_none() && native == 0 {
+                continue;
+            }
+            let Some(cents) = to_aud_cents(&txn.currency, native, &txn.posted_date, rates) else {
+                let u = unconverted
+                    .entry(txn.currency.clone())
+                    .or_insert_with(|| Unconverted {
+                        currency: txn.currency.clone(),
+                        count: 0,
+                        amount_cents: 0,
+                    });
+                u.count += 1;
+                u.amount_cents += native;
+                continue;
+            };
+            out.lines.push(Line {
+                txn,
+                part: split.then_some(i),
+                cents,
+                kind: v.kind,
+                category: v.category,
+                merchant_id: v.merchant_id,
+                beneficiary_person_id: v.beneficiary_person_id,
+                event_id: v.event,
+                business: v.business == Some(true),
+            });
+        }
+    }
+    out.unconverted = unconverted.into_values().collect();
+    out
 }
 
 /// Summarise `txns` (the period's, superseded ones already left out).
@@ -271,7 +361,6 @@ pub fn summarize(
     let mut out = Summary::default();
     let mut groups: BTreeMap<Option<String>, Group> = BTreeMap::new();
     let mut kinds: BTreeMap<u8, KindTotal> = BTreeMap::new();
-    let mut unconverted: BTreeMap<String, Unconverted> = BTreeMap::new();
     const ORDER: [TxnKind; 9] = [
         TxnKind::Spend,
         TxnKind::Refund,
@@ -283,100 +372,71 @@ pub fn summarize(
         TxnKind::Tax,
         TxnKind::Notice,
     ];
-    for txn in txns.iter().filter(|t| t.superseded_at.is_none()) {
-        if txn.amount_cents != 0
-            && enrich::needs_review(&txn.enrichment, enrich::DEFAULT_REVIEW_BELOW).is_some()
-        {
-            out.needs_review_count += 1;
+    out.needs_review_count = txns
+        .iter()
+        .filter(|t| {
+            t.superseded_at.is_none()
+                && t.amount_cents != 0
+                && enrich::needs_review(&t.enrichment, enrich::DEFAULT_REVIEW_BELOW).is_some()
+        })
+        .count() as u32;
+    let all = spending_lines(txns, purchases, rates);
+    out.unconverted = all.unconverted;
+    for line in &all.lines {
+        let cents = line.cents;
+        let Some(kind) = line.kind else {
+            out.unclassified.add(cents);
+            continue;
+        };
+        let position = ORDER.iter().position(|k| *k == kind).unwrap_or(0) as u8;
+        let total = kinds.entry(position).or_insert(KindTotal {
+            kind,
+            money_in_cents: 0,
+            money_out_cents: 0,
+            count: 0,
+        });
+        total.count += 1;
+        if cents >= 0 {
+            total.money_in_cents += cents;
+        } else {
+            total.money_out_cents -= cents;
         }
-        let purchase = txn
-            .enrichment
-            .refund_of_txn_id
-            .as_ref()
-            .and_then(|id| purchases.get(id));
-        for (native, v) in lines(txn, purchase) {
-            let Some(kind) = v.kind else {
-                // A zero amount with no kind is a bank notice nobody has
-                // labelled: no money to account for.
-                if native != 0 {
-                    match to_aud_cents(&txn.currency, native, &txn.posted_date, rates) {
-                        Some(cents) => out.unclassified.add(cents),
-                        None => {
-                            let u = unconverted.entry(txn.currency.clone()).or_insert_with(|| {
-                                Unconverted {
-                                    currency: txn.currency.clone(),
-                                    count: 0,
-                                    amount_cents: 0,
-                                }
-                            });
-                            u.count += 1;
-                            u.amount_cents += native;
-                        }
-                    }
-                }
-                continue;
-            };
-            let Some(cents) = to_aud_cents(&txn.currency, native, &txn.posted_date, rates) else {
-                let u = unconverted
-                    .entry(txn.currency.clone())
-                    .or_insert_with(|| Unconverted {
-                        currency: txn.currency.clone(),
-                        count: 0,
-                        amount_cents: 0,
-                    });
-                u.count += 1;
-                u.amount_cents += native;
-                continue;
-            };
-            let position = ORDER.iter().position(|k| *k == kind).unwrap_or(0) as u8;
-            let total = kinds.entry(position).or_insert(KindTotal {
-                kind,
-                money_in_cents: 0,
-                money_out_cents: 0,
-                count: 0,
-            });
-            total.count += 1;
-            if cents >= 0 {
-                total.money_in_cents += cents;
-            } else {
-                total.money_out_cents -= cents;
-            }
-            if !matches!(kind, TxnKind::Spend | TxnKind::Refund) || !passes(filter, &v) {
-                continue;
-            }
-            // Money out is spending; a refund's money in takes it back.
-            let spend = -cents;
-            if v.business == Some(true) {
-                out.business_spend_cents += spend;
-                continue;
-            }
-            let baseline = if v.event.is_some() { 0 } else { spend };
-            out.spend_cents += spend;
-            out.baseline_spend_cents += baseline;
-            if v.category.is_none() {
-                out.uncategorised_spend_cents += spend;
-            }
-            let key = match group_by {
-                GroupBy::Category => v.category.clone(),
-                GroupBy::CategoryGroup => {
-                    v.category.as_deref().map(|c| category_group(c).to_string())
-                }
-                GroupBy::Merchant => v.merchant_id.clone(),
-                GroupBy::Beneficiary => v.beneficiary_person_id.clone(),
-                GroupBy::Account => Some(txn.account_id.clone()),
-                GroupBy::Month => txn.posted_date.get(..7).map(str::to_string),
-                GroupBy::Event => v.event.clone(),
-            };
-            let g = groups.entry(key.clone()).or_insert(Group {
-                key,
-                spend_cents: 0,
-                baseline_spend_cents: 0,
-                count: 0,
-            });
-            g.spend_cents += spend;
-            g.baseline_spend_cents += baseline;
-            g.count += 1;
+        if !line.is_spend_kind() || !passes(filter, line) {
+            continue;
         }
+        // Money out is spending; a refund's money in takes it back.
+        let spend = -cents;
+        if line.business {
+            out.business_spend_cents += spend;
+            continue;
+        }
+        let baseline = if line.event_id.is_some() { 0 } else { spend };
+        out.spend_cents += spend;
+        out.baseline_spend_cents += baseline;
+        if line.category.is_none() {
+            out.uncategorised_spend_cents += spend;
+        }
+        let key = match group_by {
+            GroupBy::Category => line.category.clone(),
+            GroupBy::CategoryGroup => line
+                .category
+                .as_deref()
+                .map(|c| category_group(c).to_string()),
+            GroupBy::Merchant => line.merchant_id.clone(),
+            GroupBy::Beneficiary => line.beneficiary_person_id.clone(),
+            GroupBy::Account => Some(line.txn.account_id.clone()),
+            GroupBy::Month => line.txn.posted_date.get(..7).map(str::to_string),
+            GroupBy::Event => line.event_id.clone(),
+        };
+        let g = groups.entry(key.clone()).or_insert(Group {
+            key,
+            spend_cents: 0,
+            baseline_spend_cents: 0,
+            count: 0,
+        });
+        g.spend_cents += spend;
+        g.baseline_spend_cents += baseline;
+        g.count += 1;
     }
     out.groups = groups.into_values().collect();
     if group_by == GroupBy::Month {
@@ -386,7 +446,6 @@ pub fn summarize(
             .sort_by(|a, b| b.spend_cents.cmp(&a.spend_cents).then(a.key.cmp(&b.key)));
     }
     out.kinds = kinds.into_values().collect();
-    out.unconverted = unconverted.into_values().collect();
     out
 }
 
@@ -645,6 +704,75 @@ mod tests {
         );
         linked.enrichment.transfer_txn_id = Some("other".into());
         let txns = vec![shop, linked];
+
+        // The lines behind the figures: one per part, each with the values
+        // it ends up with, and they add up to the summary.
+        let all = spending_lines(&txns, &HashMap::new(), &[]);
+        let seen: Vec<_> = all
+            .lines
+            .iter()
+            .map(|l| {
+                (
+                    l.txn.id.as_str(),
+                    l.part,
+                    l.cents,
+                    l.kind,
+                    l.category.as_deref(),
+                    l.event_id.as_deref(),
+                    l.is_household_spending(),
+                )
+            })
+            .collect();
+        let spend = Some(TxnKind::Spend);
+        assert_eq!(
+            seen,
+            [
+                (
+                    "shop",
+                    Some(0),
+                    -7_000,
+                    spend,
+                    Some("food.groceries"),
+                    None,
+                    true
+                ),
+                (
+                    "shop",
+                    Some(1),
+                    -2_000,
+                    spend,
+                    Some("shopping.gifts"),
+                    Some("Birthday"),
+                    true
+                ),
+                (
+                    "shop",
+                    Some(2),
+                    -1_000,
+                    spend,
+                    Some("business.expenses"),
+                    None,
+                    false
+                ),
+                (
+                    "linked",
+                    None,
+                    -50_000,
+                    Some(TxnKind::Transfer),
+                    Some("other.misc"),
+                    None,
+                    false
+                ),
+            ]
+        );
+        assert_eq!(all.lines[0].beneficiary_person_id.as_deref(), Some("p1"));
+        let total: i64 = all
+            .lines
+            .iter()
+            .filter(|l| l.is_household_spending())
+            .map(|l| -l.cents)
+            .sum();
+        assert_eq!(total, run(&txns, GroupBy::Category).spend_cents);
 
         let s = run(&txns, GroupBy::Category);
         assert_eq!(

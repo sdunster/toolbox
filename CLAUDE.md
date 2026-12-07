@@ -677,6 +677,27 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     1,400 proposals are not confirmed one sentence at a time. It has no edit forms and must
     not grow any: changing a value is still a conversation with an AI client. Don't add
     other forms to the web app — add a tool.
+  - **The read-only pages are three.** `/app/household` lists what is in the database
+    (events with what each has cost over the last two years). `/app/household/explore`
+    is for looking around in the spending: by month (baseline and one-off events
+    stacked), category, event, merchant, beneficiary and account, each a list of buttons
+    that narrows all the others, a person-by-category table, and the lines behind the
+    selection underneath; its
+    state is in the URL, so other pages link into it (`?event=…`). **It adds up
+    `householdSpendingLines` and decides nothing itself**: that query returns every line
+    the summary counts — a transaction, or one part of a split one, with the values it
+    ends up with, its amount in AUD and a `spending` flag — from the same pure function
+    (`summary::spending_lines`, which `summarize` is built on), so the page's figures
+    can't drift from the summary's. Don't re-derive kind, refund inheritance or
+    conversion in the web. `/app/household/txn/:txnId` is one transaction — the bank's
+    facts, the meaning with who set each field, its split, links and history — and is
+    where every other page points when it names a transaction (a linked transfer or
+    refund is a link to that page). **A foreign amount shows a rough AUD equivalent**
+    (`lib/household.ts`'s `audEquivalentCents`, the rate on or before the date from
+    `householdFxRates`): a display mirror only, like `lib/money.ts` — the API's own
+    conversion is what totals use. Chart colours are the two `--color-chart-*` tokens
+    in `app.css` (validated light and dark); a new series needs a new validated token,
+    not a reused accent.
   - **Follow-up flags (`flagHouseholdFollowUp`/`clearHouseholdFollowUp`,
     `householdFollowUps`): "ask me about this one".** A person (from the review page) or an
     AI client on their word (`flag_household_follow_up`) marks a transaction, with an

@@ -40,10 +40,12 @@ const FINANCE_NAV_ITEMS = [
   { to: "/app/reports", label: "Reports" },
 ];
 // Household instances: a read-only view of the data the MCP tools write —
-// for checking what's in the database, not a UI for doing the work — plus
+// for checking what's in the database, not a UI for doing the work — the
+// explore page (spending by month, category, event…, also read-only), and
 // the review page, where a person confirms or flags what was proposed.
 const HOUSEHOLD_NAV_ITEMS = [
   { to: "/app/household", label: "Accounts" },
+  { to: "/app/household/explore", label: "Explore" },
   { to: "/app/household/review", label: "Review" },
 ];
 // `updateFinanceSettings` is owner-or-superuser in the API — hidden from an

@@ -21,7 +21,7 @@ use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::Handler as _;
 use crate::finance;
-use crate::household::{self, fx};
+use crate::household::{self, fx, summary};
 
 use super::auth::is_member;
 use super::error::ApiError;
@@ -3225,53 +3225,7 @@ pub async fn spending_summary<A: App + HasDb>(
     )
     .await?;
 
-    // The purchase of every linked refund, wherever it is dated.
-    let mut purchases: std::collections::HashMap<String, db::HouseholdTxn> = txns
-        .iter()
-        .filter(|t| !t.enrichment.refunded_by_txn_ids.is_empty())
-        .map(|t| (t.id.clone(), t.clone()))
-        .collect();
-    let mut missing: Vec<&str> = txns
-        .iter()
-        .filter_map(|t| t.enrichment.refund_of_txn_id.as_deref())
-        .filter(|id| !purchases.contains_key(*id))
-        .collect();
-    missing.sort_unstable();
-    missing.dedup();
-    for chunk in missing.chunks(100) {
-        for p in app
-            .db()
-            .get_household_txns(chunk)
-            .await?
-            .into_iter()
-            .flatten()
-        {
-            if p.instance_id == instance.id {
-                purchases.insert(p.id.clone(), p);
-            }
-        }
-    }
-
-    // Rates only when something needs converting, from a little before the
-    // period so its first days have a rate on or before them.
-    let rates: Vec<(String, u64)> = if txns.iter().any(|t| t.currency != summary::REPORT_CURRENCY) {
-        let first = txns.first().map_or(from, |t| t.posted_date.as_str());
-        let start = chrono::NaiveDate::parse_from_str(first, "%Y-%m-%d")
-            .map(|d| {
-                (d - chrono::Duration::days(14))
-                    .format("%Y-%m-%d")
-                    .to_string()
-            })
-            .unwrap_or_else(|_| first.to_string());
-        app.db()
-            .list_household_fx_rates(&instance.id, fx::PAIR_AUDUSD, &start, to)
-            .await?
-            .into_iter()
-            .map(|r| (r.date, r.rate_micros))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let (purchases, rates) = summary_inputs(app, &instance, &txns, from, to).await?;
 
     let result = summary::summarize(&txns, &purchases, &rates, group_by.into(), &pure_filter);
 
@@ -3378,6 +3332,147 @@ pub async fn spending_summary<A: App + HasDb>(
             })
             .collect(),
         needs_review_count: result.needs_review_count as i32,
+    })
+}
+
+/// What the summary needs beside the period's transactions: the purchase of
+/// every linked refund among them (wherever it is dated) and the AUD/USD
+/// rates, oldest first.
+async fn summary_inputs<A: App + HasDb>(
+    app: &A,
+    instance: &db::Instance,
+    txns: &[db::HouseholdTxn],
+    from: &str,
+    to: &str,
+) -> Result<(
+    std::collections::HashMap<String, db::HouseholdTxn>,
+    Vec<(String, u64)>,
+)> {
+    // The purchase of every linked refund, wherever it is dated.
+    let mut purchases: std::collections::HashMap<String, db::HouseholdTxn> = txns
+        .iter()
+        .filter(|t| !t.enrichment.refunded_by_txn_ids.is_empty())
+        .map(|t| (t.id.clone(), t.clone()))
+        .collect();
+    let mut missing: Vec<&str> = txns
+        .iter()
+        .filter_map(|t| t.enrichment.refund_of_txn_id.as_deref())
+        .filter(|id| !purchases.contains_key(*id))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    for chunk in missing.chunks(100) {
+        for p in app
+            .db()
+            .get_household_txns(chunk)
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            if p.instance_id == instance.id {
+                purchases.insert(p.id.clone(), p);
+            }
+        }
+    }
+
+    // Rates only when something needs converting, from a little before the
+    // period so its first days have a rate on or before them.
+    let rates: Vec<(String, u64)> = if txns.iter().any(|t| t.currency != summary::REPORT_CURRENCY) {
+        let first = txns.first().map_or(from, |t| t.posted_date.as_str());
+        let start = chrono::NaiveDate::parse_from_str(first, "%Y-%m-%d")
+            .map(|d| {
+                (d - chrono::Duration::days(14))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| first.to_string());
+        app.db()
+            .list_household_fx_rates(&instance.id, fx::PAIR_AUDUSD, &start, to)
+            .await?
+            .into_iter()
+            .map(|r| (r.date, r.rate_micros))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok((purchases, rates))
+}
+
+/// One line the spending figures count: a transaction, or one part of a
+/// split one, with the values it ends up with and its amount in AUD.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdSpendingLine {
+    pub transaction: HouseholdTransaction,
+    /// The part's position in the transaction's split; `null` when it
+    /// isn't split.
+    pub part: Option<i32>,
+    /// AUD cents, signed like the transaction (money out is negative),
+    /// converted at the rate on or before its date.
+    pub amount_cents: i64,
+    /// `null`: nobody has said what it is, so it is counted nowhere.
+    pub kind: Option<HouseholdTxnKind>,
+    /// After a split part's own values and, for a refund, its purchase's.
+    pub category: Option<String>,
+    pub merchant_id: Option<ID>,
+    pub beneficiary_person_id: Option<ID>,
+    pub event_id: Option<ID>,
+    /// The sole-trader business's, not the household's.
+    pub business: bool,
+    /// Counts in household spending: a `SPEND` or `REFUND` that isn't the
+    /// business's. Spending is the negative of `amountCents`.
+    pub spending: bool,
+}
+
+/// `householdSpendingLines`'s result.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdSpendingLines {
+    /// Oldest first.
+    pub lines: Vec<HouseholdSpendingLine>,
+    /// Lines left out for want of an exchange rate.
+    pub unconverted: Vec<HouseholdUnconverted>,
+}
+
+/// `householdSpendingLines`: the lines `householdSpendingSummary` adds up,
+/// one by one, from the same pure function — for a client that wants to
+/// group them several ways at once and show what is behind a figure.
+pub async fn spending_lines<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    from: &str,
+    to: &str,
+    account_id: Option<&str>,
+) -> Result<HouseholdSpendingLines> {
+    let instance = household_instance(app, instance_id).await?;
+    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
+    let (purchases, rates) = summary_inputs(app, &instance, &txns, from, to).await?;
+    let result = summary::spending_lines(&txns, &purchases, &rates);
+    Ok(HouseholdSpendingLines {
+        lines: result
+            .lines
+            .iter()
+            .map(|l| HouseholdSpendingLine {
+                transaction: l.txn.clone().into(),
+                part: l.part.map(|p| p as i32),
+                amount_cents: l.cents,
+                kind: l.kind.map(Into::into),
+                category: l.category.clone(),
+                merchant_id: l.merchant_id.clone().map(ID),
+                beneficiary_person_id: l.beneficiary_person_id.clone().map(ID),
+                event_id: l.event_id.clone().map(ID),
+                business: l.business,
+                spending: l.is_household_spending(),
+            })
+            .collect(),
+        unconverted: result
+            .unconverted
+            .into_iter()
+            .map(|u| HouseholdUnconverted {
+                currency: u.currency,
+                count: u.count as i32,
+                amount_cents: u.amount_cents,
+            })
+            .collect(),
     })
 }
 

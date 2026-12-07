@@ -21,6 +21,8 @@ import { FinanceSettingsPage } from "./finance/FinanceSettingsPage";
 import { ReportsPage } from "./finance/ReportsPage";
 import { HouseholdPage } from "./household/HouseholdPage";
 import { HouseholdReviewPage } from "./household/HouseholdReviewPage";
+import { HouseholdExplorePage } from "./household/HouseholdExplorePage";
+import { HouseholdTransactionPage } from "./household/HouseholdTransactionPage";
 import { useSelectedInstance } from "./SelectedInstanceContext";
 import { homePathForKind } from "./selectedInstance";
 
@@ -136,6 +138,11 @@ export default function AppRoute() {
           <Route path="finance-settings" element={<FinanceSettingsPage />} />
           <Route path="household" element={<HouseholdPage />} />
           <Route path="household/review" element={<HouseholdReviewPage />} />
+          <Route path="household/explore" element={<HouseholdExplorePage />} />
+          <Route
+            path="household/txn/:txnId"
+            element={<HouseholdTransactionPage />}
+          />
           <Route path="settings" element={<Settings />} />
           <Route
             path="admin/*"

@@ -29,8 +29,8 @@ use super::household::{
     HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdEvent,
     HouseholdFxRate, HouseholdImportBatch, HouseholdMerchant, HouseholdPerson,
     HouseholdReviewQueue, HouseholdRule, HouseholdRuleMatchInput, HouseholdRuleMatches,
-    HouseholdSpendingFilter, HouseholdSpendingGroupBy, HouseholdSpendingSummary,
-    HouseholdTransaction, HouseholdTransferSuggestions,
+    HouseholdSpendingFilter, HouseholdSpendingGroupBy, HouseholdSpendingLines,
+    HouseholdSpendingSummary, HouseholdTransaction, HouseholdTransferSuggestions,
 };
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3960,6 +3960,34 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<HouseholdSpendingSummary> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::spending_summary(&**app, instance_id.as_str(), &from, &to, group_by, &filter).await
+    }
+
+    /// The lines `householdSpendingSummary` adds up, one by one, for
+    /// `from..=to` (at most two years), oldest first: each transaction, or
+    /// each part of a split one, with the kind, category, merchant,
+    /// beneficiary and event it ends up with (a refund takes its
+    /// purchase's where it has none) and its amount in AUD. `spending`
+    /// marks the ones household spending counts. Lines with no exchange
+    /// rate are left out and reported in `unconverted`. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_spending_lines(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        from: String,
+        to: String,
+        account_id: Option<ID>,
+    ) -> Result<HouseholdSpendingLines> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::spending_lines(
+            &**app,
+            instance_id.as_str(),
+            &from,
+            &to,
+            account_id.as_ref().map(|a| a.as_str()),
+        )
+        .await
     }
 
     /// The review queue: transactions with no kind yet, or with a field

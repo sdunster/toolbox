@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<d8a0bfc7e38ecd65360f2472683645a1>>
+ * @generated SignedSource<<326f08bc33d67eadbf01546eae372cb7>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -14,6 +14,8 @@ export type HouseholdEnrichmentSource = "HUMAN" | "LLM" | "RULE" | "%future adde
 export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future added value";
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
 export type HouseholdReviewPageQuery$variables = {
+  fxFrom: string;
+  fxTo: string;
   instanceId: string;
 };
 export type HouseholdReviewPageQuery$data = {
@@ -71,6 +73,10 @@ export type HouseholdReviewPageQuery$data = {
     }>;
     readonly tags: ReadonlyArray<string>;
     readonly transferTxnId: string | null | undefined;
+  }>;
+  readonly householdFxRates: ReadonlyArray<{
+    readonly date: string;
+    readonly rate: string;
   }>;
   readonly householdMerchants: ReadonlyArray<{
     readonly id: string;
@@ -130,65 +136,73 @@ export type HouseholdReviewPageQuery = {
 };
 
 const node: ConcreteRequest = (function(){
-var v0 = [
-  {
-    "defaultValue": null,
-    "kind": "LocalArgument",
-    "name": "instanceId"
-  }
-],
+var v0 = {
+  "defaultValue": null,
+  "kind": "LocalArgument",
+  "name": "fxFrom"
+},
 v1 = {
+  "defaultValue": null,
+  "kind": "LocalArgument",
+  "name": "fxTo"
+},
+v2 = {
+  "defaultValue": null,
+  "kind": "LocalArgument",
+  "name": "instanceId"
+},
+v3 = {
   "kind": "Variable",
   "name": "instanceId",
   "variableName": "instanceId"
 },
-v2 = [
-  (v1/*: any*/)
+v4 = [
+  (v3/*: any*/)
 ],
-v3 = {
+v5 = {
   "alias": null,
   "args": null,
   "kind": "ScalarField",
   "name": "id",
   "storageKey": null
 },
-v4 = {
+v6 = {
   "alias": null,
   "args": null,
   "kind": "ScalarField",
   "name": "amountCents",
   "storageKey": null
 },
-v5 = {
+v7 = {
   "alias": null,
   "args": null,
   "kind": "ScalarField",
   "name": "kind",
   "storageKey": null
 },
-v6 = {
+v8 = {
   "alias": null,
   "args": null,
   "kind": "ScalarField",
   "name": "category",
   "storageKey": null
 },
-v7 = {
+v9 = {
   "alias": null,
   "args": null,
   "kind": "ScalarField",
   "name": "business",
   "storageKey": null
 },
-v8 = {
+v10 = {
   "alias": null,
   "args": null,
   "kind": "ScalarField",
   "name": "note",
   "storageKey": null
 },
-v9 = [
-  (v3/*: any*/),
+v11 = [
+  (v5/*: any*/),
   {
     "alias": null,
     "args": null,
@@ -203,7 +217,7 @@ v9 = [
     "name": "postedDate",
     "storageKey": null
   },
-  (v4/*: any*/),
+  (v6/*: any*/),
   {
     "alias": null,
     "args": null,
@@ -246,8 +260,8 @@ v9 = [
     "name": "bankMerchant",
     "storageKey": null
   },
-  (v5/*: any*/),
-  (v6/*: any*/),
+  (v7/*: any*/),
+  (v8/*: any*/),
   {
     "alias": null,
     "args": null,
@@ -276,7 +290,7 @@ v9 = [
     "name": "essential",
     "storageKey": null
   },
-  (v7/*: any*/),
+  (v9/*: any*/),
   {
     "alias": null,
     "args": null,
@@ -313,10 +327,10 @@ v9 = [
     "name": "splits",
     "plural": true,
     "selections": [
-      (v4/*: any*/),
-      (v8/*: any*/),
       (v6/*: any*/),
-      (v7/*: any*/)
+      (v10/*: any*/),
+      (v8/*: any*/),
+      (v9/*: any*/)
     ],
     "storageKey": null
   },
@@ -328,7 +342,7 @@ v9 = [
     "name": "financeLink",
     "plural": false,
     "selections": [
-      (v5/*: any*/),
+      (v7/*: any*/),
       {
         "alias": null,
         "args": null,
@@ -386,7 +400,7 @@ v9 = [
     "name": "followUp",
     "plural": false,
     "selections": [
-      (v8/*: any*/),
+      (v10/*: any*/),
       {
         "alias": null,
         "args": null,
@@ -398,8 +412,8 @@ v9 = [
     "storageKey": null
   }
 ],
-v10 = [
-  (v3/*: any*/),
+v12 = [
+  (v5/*: any*/),
   {
     "alias": null,
     "args": null,
@@ -408,33 +422,70 @@ v10 = [
     "storageKey": null
   }
 ],
-v11 = [
+v13 = [
   {
     "kind": "Literal",
     "name": "includeArchived",
     "value": true
   },
-  (v1/*: any*/)
+  (v3/*: any*/)
 ],
-v12 = [
+v14 = [
   {
     "alias": null,
-    "args": (v2/*: any*/),
-    "concreteType": "HouseholdTransaction",
+    "args": [
+      {
+        "kind": "Variable",
+        "name": "from",
+        "variableName": "fxFrom"
+      },
+      (v3/*: any*/),
+      {
+        "kind": "Variable",
+        "name": "to",
+        "variableName": "fxTo"
+      }
+    ],
+    "concreteType": "HouseholdFxRate",
     "kind": "LinkedField",
-    "name": "householdUnconfirmedTransactions",
+    "name": "householdFxRates",
     "plural": true,
-    "selections": (v9/*: any*/),
+    "selections": [
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "date",
+        "storageKey": null
+      },
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "rate",
+        "storageKey": null
+      }
+    ],
     "storageKey": null
   },
   {
     "alias": null,
-    "args": (v2/*: any*/),
+    "args": (v4/*: any*/),
+    "concreteType": "HouseholdTransaction",
+    "kind": "LinkedField",
+    "name": "householdUnconfirmedTransactions",
+    "plural": true,
+    "selections": (v11/*: any*/),
+    "storageKey": null
+  },
+  {
+    "alias": null,
+    "args": (v4/*: any*/),
     "concreteType": "HouseholdTransaction",
     "kind": "LinkedField",
     "name": "householdFollowUps",
     "plural": true,
-    "selections": (v9/*: any*/),
+    "selections": (v11/*: any*/),
     "storageKey": null
   },
   {
@@ -445,43 +496,43 @@ v12 = [
         "name": "includeClosed",
         "value": true
       },
-      (v1/*: any*/)
+      (v3/*: any*/)
     ],
     "concreteType": "HouseholdAccount",
     "kind": "LinkedField",
     "name": "householdAccounts",
     "plural": true,
-    "selections": (v10/*: any*/),
+    "selections": (v12/*: any*/),
     "storageKey": null
   },
   {
     "alias": null,
-    "args": (v11/*: any*/),
+    "args": (v13/*: any*/),
     "concreteType": "HouseholdPerson",
     "kind": "LinkedField",
     "name": "householdPeople",
     "plural": true,
-    "selections": (v10/*: any*/),
+    "selections": (v12/*: any*/),
     "storageKey": null
   },
   {
     "alias": null,
-    "args": (v2/*: any*/),
+    "args": (v4/*: any*/),
     "concreteType": "HouseholdMerchant",
     "kind": "LinkedField",
     "name": "householdMerchants",
     "plural": true,
-    "selections": (v10/*: any*/),
+    "selections": (v12/*: any*/),
     "storageKey": null
   },
   {
     "alias": null,
-    "args": (v11/*: any*/),
+    "args": (v13/*: any*/),
     "concreteType": "HouseholdEvent",
     "kind": "LinkedField",
     "name": "householdEvents",
     "plural": true,
-    "selections": (v10/*: any*/),
+    "selections": (v12/*: any*/),
     "storageKey": null
   },
   {
@@ -492,7 +543,7 @@ v12 = [
     "name": "householdCategories",
     "plural": true,
     "selections": [
-      (v3/*: any*/),
+      (v5/*: any*/),
       {
         "alias": null,
         "args": null,
@@ -506,34 +557,42 @@ v12 = [
 ];
 return {
   "fragment": {
-    "argumentDefinitions": (v0/*: any*/),
+    "argumentDefinitions": [
+      (v0/*: any*/),
+      (v1/*: any*/),
+      (v2/*: any*/)
+    ],
     "kind": "Fragment",
     "metadata": {
       "throwOnFieldError": true
     },
     "name": "HouseholdReviewPageQuery",
-    "selections": (v12/*: any*/),
+    "selections": (v14/*: any*/),
     "type": "QueryRoot",
     "abstractKey": null
   },
   "kind": "Request",
   "operation": {
-    "argumentDefinitions": (v0/*: any*/),
+    "argumentDefinitions": [
+      (v2/*: any*/),
+      (v0/*: any*/),
+      (v1/*: any*/)
+    ],
     "kind": "Operation",
     "name": "HouseholdReviewPageQuery",
-    "selections": (v12/*: any*/)
+    "selections": (v14/*: any*/)
   },
   "params": {
-    "cacheID": "1f9f318c014e1cd24bae507898a66c03",
+    "cacheID": "eb56ed6d371f1452aadc0d6102e97b44",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageQuery",
     "operationKind": "query",
-    "text": "query HouseholdReviewPageQuery(\n  $instanceId: ID!\n) {\n  householdUnconfirmedTransactions(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdFollowUps(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdAccounts(instanceId: $instanceId, includeClosed: true) {\n    id\n    name\n  }\n  householdPeople(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdMerchants(instanceId: $instanceId) {\n    id\n    name\n  }\n  householdEvents(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdCategories {\n    id\n    label\n  }\n}\n"
+    "text": "query HouseholdReviewPageQuery(\n  $instanceId: ID!\n  $fxFrom: String!\n  $fxTo: String!\n) {\n  householdFxRates(instanceId: $instanceId, from: $fxFrom, to: $fxTo) {\n    date\n    rate\n  }\n  householdUnconfirmedTransactions(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdFollowUps(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdAccounts(instanceId: $instanceId, includeClosed: true) {\n    id\n    name\n  }\n  householdPeople(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdMerchants(instanceId: $instanceId) {\n    id\n    name\n  }\n  householdEvents(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdCategories {\n    id\n    label\n  }\n}\n"
   }
 };
 })();
 
-(node as any).hash = "5f2b649ed9d0a83fb1d7a19c5b291ff3";
+(node as any).hash = "b5ea5153b1d3186e27ff8499ca38fc5b";
 
 export default node;

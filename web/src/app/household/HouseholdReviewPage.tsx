@@ -8,6 +8,7 @@ import {
 } from "react";
 import { graphql, useLazyLoadQuery, useMutation } from "react-relay";
 import { ErrorBoundary } from "react-error-boundary";
+import { Link } from "react-router";
 import type { HouseholdReviewPageQuery } from "./__generated__/HouseholdReviewPageQuery.graphql";
 import type { HouseholdReviewPageConfirmMutation } from "./__generated__/HouseholdReviewPageConfirmMutation.graphql";
 import type { HouseholdReviewPageFlagMutation } from "./__generated__/HouseholdReviewPageFlagMutation.graphql";
@@ -23,6 +24,13 @@ import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
 import {
+  audEquivalentCents,
+  isoDaysAgo,
+  KIND_LABELS,
+  txnPath,
+  type FxRate,
+} from "../../lib/household";
+import {
   chunks,
   groupForReview,
   isUnconfirmed,
@@ -31,7 +39,15 @@ import {
 } from "../../lib/householdReview";
 
 const householdReviewPageQuery = graphql`
-  query HouseholdReviewPageQuery($instanceId: ID!) @throwOnFieldError {
+  query HouseholdReviewPageQuery(
+    $instanceId: ID!
+    $fxFrom: String!
+    $fxTo: String!
+  ) @throwOnFieldError {
+    householdFxRates(instanceId: $instanceId, from: $fxFrom, to: $fxTo) {
+      date
+      rate
+    }
     householdUnconfirmedTransactions(instanceId: $instanceId) {
       ...HouseholdReviewTxn_txn @relay(mask: false)
     }
@@ -68,18 +84,6 @@ type Txn =
 const BATCH = 50;
 /** Below this a proposal is a guess (the API's own review threshold). */
 const UNSURE_BELOW = 80;
-
-const KIND_LABELS: Record<string, string> = {
-  SPEND: "Spending",
-  INCOME: "Income",
-  TRANSFER: "Transfer",
-  REFUND: "Refund",
-  FEE: "Bank fee",
-  INTEREST: "Interest",
-  INVESTMENT: "Investment",
-  TAX: "Tax",
-  NOTICE: "Bank notice",
-};
 
 type Filter = "all" | "unsure" | "sure";
 
@@ -174,20 +178,57 @@ const LinkedContext = createContext<{
   instanceId: string;
   known: ReadonlyMap<string, Txn>;
   account: ReadonlyMap<string, string>;
-}>({ instanceId: "", known: new Map(), account: new Map() });
+  /** AUD/USD rates, oldest first, for a rough AUD equivalent. */
+  rates: readonly FxRate[];
+}>({ instanceId: "", known: new Map(), account: new Map(), rates: [] });
 
 const detail = "text-xs text-ink-muted";
+
+/**
+ * A foreign amount's rough AUD equivalent, at the rate on or before the
+ * date — nothing for an AUD amount, or when no such rate is loaded.
+ */
+function Aud({
+  cents,
+  currency,
+  date,
+  block,
+}: {
+  cents: number;
+  currency: string;
+  date: string;
+  block?: boolean;
+}) {
+  const { rates } = use(LinkedContext);
+  if (currency === "AUD") return null;
+  const aud = audEquivalentCents(cents, currency, date, rates);
+  if (aud === null) return null;
+  return (
+    <span
+      className={`text-xs font-normal text-ink-muted ${block ? "block" : ""}`}
+    >
+      {block ? "" : " "}≈ {formatCents(aud)} AUD
+    </span>
+  );
+}
+
+const txnLink =
+  "text-accent underline-offset-2 hover:underline focus-visible:underline";
 
 function LinkedSummary({ label, t }: { label: string; t: Txn }) {
   const { account } = use(LinkedContext);
   return (
     <span className={detail}>
-      {label}: {account.get(t.accountId) ?? t.accountId} · {t.postedDate} ·{" "}
-      <span className="font-mono">
-        {formatCents(t.amountCents)}
-        {t.currency !== "AUD" ? ` ${t.currency}` : ""}
-      </span>{" "}
-      · {t.description}
+      {label}:{" "}
+      <Link to={txnPath(t.id)} className={txnLink}>
+        {account.get(t.accountId) ?? t.accountId} · {t.postedDate} ·{" "}
+        <span className="font-mono">
+          {formatCents(t.amountCents)}
+          {t.currency !== "AUD" ? ` ${t.currency}` : ""}
+        </span>{" "}
+        · {t.description}
+      </Link>
+      <Aud cents={t.amountCents} currency={t.currency} date={t.postedDate} />
     </span>
   );
 }
@@ -419,12 +460,20 @@ function TxnTable({
                 {names.account.get(t.accountId) ?? t.accountId}
               </td>
               <td className={td}>
-                {t.description}
+                <Link to={txnPath(t.id)} className={txnLink}>
+                  {t.description}
+                </Link>
                 <TxnDetails t={t} />
               </td>
               <td className={`${td} text-right font-mono whitespace-nowrap`}>
                 {formatCents(t.amountCents)}
                 {t.currency !== "AUD" ? ` ${t.currency}` : ""}
+                <Aud
+                  block
+                  cents={t.amountCents}
+                  currency={t.currency}
+                  date={t.postedDate}
+                />
               </td>
               {extra && <td className={td}>{extra.cell(t)}</td>}
               <td className={td}>
@@ -441,9 +490,15 @@ function TxnTable({
 }
 
 function Content({ instanceId }: { instanceId: string }) {
+  // Fixed for the life of the page so the query's variables stay stable:
+  // two years of rates, the most the API reads at once.
+  const [fxRange] = useState(() => ({
+    fxFrom: isoDaysAgo(730),
+    fxTo: isoDaysAgo(0),
+  }));
   const data = useRetryableLazyLoadQuery<HouseholdReviewPageQuery>(
     householdReviewPageQuery,
-    { instanceId },
+    { instanceId, ...fxRange },
     { fetchPolicy: "store-and-network" },
   );
   const [filter, setFilter] = useState<Filter>("all");
@@ -524,8 +579,16 @@ function Content({ instanceId }: { instanceId: string }) {
   }, [data]);
 
   const linked = useMemo(
-    () => ({ instanceId, known, account: names.account }),
-    [instanceId, known, names],
+    () => ({
+      instanceId,
+      known,
+      account: names.account,
+      rates: data.householdFxRates.map((r) => ({
+        date: r.date,
+        rate: r.rate,
+      })),
+    }),
+    [instanceId, known, names, data.householdFxRates],
   );
 
   const groups = useMemo(() => {
@@ -643,6 +706,13 @@ function Content({ instanceId }: { instanceId: string }) {
             <span className={`${chip} font-mono`}>
               {formatCents(g.totalCents)}
               {first.currency !== "AUD" ? ` ${first.currency}` : ""}
+              {g.txns.length === 1 && (
+                <Aud
+                  cents={first.amountCents}
+                  currency={first.currency}
+                  date={first.postedDate}
+                />
+              )}
             </span>
           </div>
         </div>

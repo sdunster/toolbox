@@ -1873,6 +1873,58 @@ enum HouseholdSpendingGroupBy {
 }
 
 """
+One line the spending figures count: a transaction, or one part of a
+split one, with the values it ends up with and its amount in AUD.
+"""
+type HouseholdSpendingLine {
+	transaction: HouseholdTransaction!
+	"""
+	The part's position in the transaction's split; `null` when it
+	isn't split.
+	"""
+	part: Int
+	"""
+	AUD cents, signed like the transaction (money out is negative),
+	converted at the rate on or before its date.
+	"""
+	amountCents: Int!
+	"""
+	`null`: nobody has said what it is, so it is counted nowhere.
+	"""
+	kind: HouseholdTxnKind
+	"""
+	After a split part's own values and, for a refund, its purchase's.
+	"""
+	category: String
+	merchantId: ID
+	beneficiaryPersonId: ID
+	eventId: ID
+	"""
+	The sole-trader business's, not the household's.
+	"""
+	business: Boolean!
+	"""
+	Counts in household spending: a `SPEND` or `REFUND` that isn't the
+	business's. Spending is the negative of `amountCents`.
+	"""
+	spending: Boolean!
+}
+
+"""
+`householdSpendingLines`'s result.
+"""
+type HouseholdSpendingLines {
+	"""
+	Oldest first.
+	"""
+	lines: [HouseholdSpendingLine!]!
+	"""
+	Lines left out for want of an exchange rate.
+	"""
+	unconverted: [HouseholdUnconverted!]!
+}
+
+"""
 `householdSpendingSummary`'s result. Every amount is AUD cents.
 """
 type HouseholdSpendingSummary {
@@ -4056,6 +4108,17 @@ type QueryRoot {
 	what the totals don't yet rest on. Member; refuses another kind.
 	"""
 	householdSpendingSummary(instanceId: ID!, from: String!, to: String!, groupBy: HouseholdSpendingGroupBy! = CATEGORY, filter: HouseholdSpendingFilter! = {accountId: null, category: null, merchantId: null, beneficiaryPersonId: null, eventId: null}): HouseholdSpendingSummary!
+	"""
+	The lines `householdSpendingSummary` adds up, one by one, for
+	`from..=to` (at most two years), oldest first: each transaction, or
+	each part of a split one, with the kind, category, merchant,
+	beneficiary and event it ends up with (a refund takes its
+	purchase's where it has none) and its amount in AUD. `spending`
+	marks the ones household spending counts. Lines with no exchange
+	rate are left out and reported in `unconverted`. Member; refuses
+	another kind.
+	"""
+	householdSpendingLines(instanceId: ID!, from: String!, to: String!, accountId: ID): HouseholdSpendingLines!
 	"""
 	The review queue: transactions with no kind yet, or with a field
 	proposed below `belowConfidence` that nobody has confirmed — oldest

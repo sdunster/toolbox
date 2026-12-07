@@ -33,6 +33,12 @@
   --color-accent: #2563eb;
   --color-accent-light: #60a5fa;
   --color-accent-dark: #1d4ed8;
+
+  /* Chart series, in a fixed order (never cycled): 1 is the default single
+   * hue, 2 the second series. Both validated against the surface for
+   * colour-vision separation, light and dark. */
+  --color-chart-1: #257de0;
+  --color-chart-2: #f47230;
 }
 
 /* Dark palette. Duplicated across the OS-preference media query and the
@@ -58,6 +64,8 @@
       --color-accent: #60a5fa;
       --color-accent-light: #93c5fd;
       --color-accent-dark: #3b82f6;
+      --color-chart-1: #338ced;
+      --color-chart-2: #e76624;
     }
   }
 
@@ -81,6 +89,8 @@
     --color-accent: #60a5fa;
     --color-accent-light: #93c5fd;
     --color-accent-dark: #3b82f6;
+    --color-chart-1: #338ced;
+    --color-chart-2: #e76624;
   }
 }
 

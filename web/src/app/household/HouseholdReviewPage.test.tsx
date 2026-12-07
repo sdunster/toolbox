@@ -83,6 +83,7 @@ function pageData(over: Record<string, unknown> = {}) {
       }),
     ],
     householdFollowUps: [],
+    householdFxRates: [{ date: "2026-01-02", rate: "0.5000" }],
     householdAccounts: [
       { __typename: "HouseholdAccount", id: "acc-1", name: "Everyday" },
     ],
@@ -121,6 +122,34 @@ function usePage(over: Record<string, unknown> = {}) {
 }
 
 describe("HouseholdReviewPage", () => {
+  it("shows a rough AUD equivalent beside a foreign amount", async () => {
+    usePage({
+      householdUnconfirmedTransactions: [
+        txn("card", { currency: "USD", description: "APPLE CARD SHOP" }),
+        // Before the first rate there is nothing to convert at.
+        txn("early", {
+          currency: "USD",
+          postedDate: "2026-01-01",
+          kind: "FEE",
+          description: "EARLY FEE",
+        }),
+        txn("local"),
+      ],
+    });
+    renderPage();
+    const usd = (
+      await screen.findByRole("link", { name: "APPLE CARD SHOP" })
+    ).closest("tr")!;
+    // USD 45.00 at 0.5 USD per AUD.
+    expect(usd).toHaveTextContent("-45.00 USD≈ -90.00 AUD");
+    expect(
+      screen.getByRole("link", { name: "EARLY FEE" }).closest("tr"),
+    ).not.toHaveTextContent("≈");
+    expect(
+      screen.getByRole("link", { name: "SHOP local" }).closest("tr"),
+    ).not.toHaveTextContent("≈");
+  });
+
   it("groups identical proposals, least certain first", async () => {
     usePage();
     renderPage();
@@ -397,9 +426,16 @@ describe("HouseholdReviewPage", () => {
       "Transfer from: Everyday · 2026-01-05 · -200.00 · TO SAVINGS",
     );
     // The refund's purchase is fetched by id.
-    expect(
-      await screen.findByText(/Refund of: Everyday · 2025-12-20/),
-    ).toHaveTextContent("SHOP PURCHASE");
+    const purchase = await screen.findByRole("link", {
+      name: "Everyday · 2025-12-20 · -15.00 · SHOP PURCHASE",
+    });
+    expect(purchase.closest("span")).toHaveTextContent(/^Refund of: Everyday/);
+    // Each linked transaction, and each row, leads to that transaction.
+    expect(purchase).toHaveAttribute("href", "/app/household/txn/bought");
+    expect(screen.getByRole("link", { name: "SHOP REFUND" })).toHaveAttribute(
+      "href",
+      "/app/household/txn/back",
+    );
     expect(asked).toEqual({ instanceId: "inst-home", ids: ["bought"] });
     expect(screen.getByText("SHOP REFUND").closest("td")).toHaveTextContent(
       "Proposed by a rule",
