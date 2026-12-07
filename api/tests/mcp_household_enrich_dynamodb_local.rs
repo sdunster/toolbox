@@ -454,6 +454,39 @@ async fn follow_ups(w: &World) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn transactions_are_read_by_id() {
+    let Some(w) = world().await else {
+        return;
+    };
+    let (a, b) = (w.txns[2].clone(), w.txns[0].clone());
+    let got = call(
+        &w,
+        "get_household_transactions",
+        json!({"instanceId": w.instance, "ids": [a, "no-such-id", b]}),
+    )
+    .await
+    .unwrap();
+    // In the order asked; an id the instance doesn't have is left out.
+    let ids: Vec<&str> = got["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [a.as_str(), b.as_str()]);
+
+    let too_many: Vec<String> = (0..101).map(|i| format!("x{i}")).collect();
+    let err = call(
+        &w,
+        "get_household_transactions",
+        json!({"instanceId": w.instance, "ids": too_many}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("at most 100"), "{err}");
+}
+
+#[tokio::test]
 async fn follow_up_flags() {
     let Some(w) = world().await else {
         return;

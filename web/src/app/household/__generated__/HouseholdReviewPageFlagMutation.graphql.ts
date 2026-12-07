@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<97e4407b662aff1d1b8a8fd7deba3b7e>>
+ * @generated SignedSource<<d589dc3c3c2090d0ed80b641b90b5098>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -10,6 +10,7 @@
 
 import { ConcreteRequest } from 'relay-runtime';
 export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "TAGS" | "TRANSFER" | "%future added value";
+export type HouseholdEnrichmentSource = "HUMAN" | "LLM" | "RULE" | "%future added value";
 export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future added value";
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
 export type HouseholdReviewPageFlagMutation$variables = {
@@ -21,6 +22,10 @@ export type HouseholdReviewPageFlagMutation$data = {
   readonly flagHouseholdFollowUp: ReadonlyArray<{
     readonly accountId: string;
     readonly amountCents: number;
+    readonly balanceAfterCents: number | null | undefined;
+    readonly bankCategory: string | null | undefined;
+    readonly bankMerchant: string | null | undefined;
+    readonly bankTxnType: string | null | undefined;
     readonly beneficiaryPersonId: string | null | undefined;
     readonly business: boolean | null | undefined;
     readonly category: string | null | undefined;
@@ -30,6 +35,7 @@ export type HouseholdReviewPageFlagMutation$data = {
     readonly event: string | null | undefined;
     readonly financeLink: {
       readonly kind: HouseholdFinanceLinkKind;
+      readonly recordId: string;
     } | null | undefined;
     readonly followUp: {
       readonly flaggedAt: number;
@@ -43,8 +49,10 @@ export type HouseholdReviewPageFlagMutation$data = {
       readonly confidence: number;
       readonly confirmed: boolean;
       readonly field: HouseholdEnrichmentField;
+      readonly source: HouseholdEnrichmentSource;
     }>;
     readonly refundOfTxnId: string | null | undefined;
+    readonly refundedByTxnIds: ReadonlyArray<string>;
     readonly splits: ReadonlyArray<{
       readonly amountCents: number;
       readonly business: boolean | null | undefined;
@@ -172,6 +180,34 @@ v8 = [
         "name": "description",
         "storageKey": null
       },
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "balanceAfterCents",
+        "storageKey": null
+      },
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "bankTxnType",
+        "storageKey": null
+      },
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "bankCategory",
+        "storageKey": null
+      },
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "bankMerchant",
+        "storageKey": null
+      },
       (v4/*: any*/),
       (v5/*: any*/),
       {
@@ -227,6 +263,13 @@ v8 = [
       {
         "alias": null,
         "args": null,
+        "kind": "ScalarField",
+        "name": "refundedByTxnIds",
+        "storageKey": null
+      },
+      {
+        "alias": null,
+        "args": null,
         "concreteType": "HouseholdTxnSplit",
         "kind": "LinkedField",
         "name": "splits",
@@ -247,7 +290,14 @@ v8 = [
         "name": "financeLink",
         "plural": false,
         "selections": [
-          (v4/*: any*/)
+          (v4/*: any*/),
+          {
+            "alias": null,
+            "args": null,
+            "kind": "ScalarField",
+            "name": "recordId",
+            "storageKey": null
+          }
         ],
         "storageKey": null
       },
@@ -264,6 +314,13 @@ v8 = [
             "args": null,
             "kind": "ScalarField",
             "name": "field",
+            "storageKey": null
+          },
+          {
+            "alias": null,
+            "args": null,
+            "kind": "ScalarField",
+            "name": "source",
             "storageKey": null
           },
           {
@@ -332,12 +389,12 @@ return {
     "selections": (v8/*: any*/)
   },
   "params": {
-    "cacheID": "d6409baeb4ab7de8cd86025f754fe12e",
+    "cacheID": "d943a5e3412900a224b38646b97e7565",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageFlagMutation",
     "operationKind": "mutation",
-    "text": "mutation HouseholdReviewPageFlagMutation(\n  $instanceId: ID!\n  $txnIds: [ID!]!\n  $note: String\n) {\n  flagHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds, note: $note) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n    }\n    provenance {\n      field\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
+    "text": "mutation HouseholdReviewPageFlagMutation(\n  $instanceId: ID!\n  $txnIds: [ID!]!\n  $note: String\n) {\n  flagHouseholdFollowUp(instanceId: $instanceId, txnIds: $txnIds, note: $note) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n}\n"
   }
 };
 })();

@@ -4013,6 +4013,13 @@ type QueryRoot {
 	"""
 	householdFollowUps(instanceId: ID!): [HouseholdTransaction!]!
 	"""
+	The instance's transactions with these ids (at most 100), in the
+	order asked — how a client reads the other side of a link
+	(`transferTxnId`, `refundOfTxnId`). An id that is missing or belongs
+	to another instance is left out. Member; refuses another kind.
+	"""
+	householdTransactionsById(instanceId: ID!, ids: [ID!]!): [HouseholdTransaction!]!
+	"""
 	Every change to one transaction's enrichment, newest first. Any
 	member; `NOT_FOUND` for a transaction that's missing or not yours.
 	"""

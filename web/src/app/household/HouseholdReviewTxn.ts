@@ -18,6 +18,10 @@ export const householdReviewTxnFragment = graphql`
     amountCents
     currency
     description
+    balanceAfterCents
+    bankTxnType
+    bankCategory
+    bankMerchant
     kind
     category
     merchantId
@@ -28,6 +32,7 @@ export const householdReviewTxnFragment = graphql`
     event
     transferTxnId
     refundOfTxnId
+    refundedByTxnIds
     splits {
       amountCents
       note
@@ -36,9 +41,11 @@ export const householdReviewTxnFragment = graphql`
     }
     financeLink {
       kind
+      recordId
     }
     provenance {
       field
+      source
       confidence
       confirmed
     }

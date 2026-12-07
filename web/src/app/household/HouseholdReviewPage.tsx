@@ -1,9 +1,19 @@
-import { Suspense, useMemo, useState, type ReactNode } from "react";
-import { graphql, useMutation } from "react-relay";
+import {
+  createContext,
+  Suspense,
+  use,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { graphql, useLazyLoadQuery, useMutation } from "react-relay";
+import { ErrorBoundary } from "react-error-boundary";
 import type { HouseholdReviewPageQuery } from "./__generated__/HouseholdReviewPageQuery.graphql";
 import type { HouseholdReviewPageConfirmMutation } from "./__generated__/HouseholdReviewPageConfirmMutation.graphql";
 import type { HouseholdReviewPageFlagMutation } from "./__generated__/HouseholdReviewPageFlagMutation.graphql";
 import type { HouseholdReviewPageClearMutation } from "./__generated__/HouseholdReviewPageClearMutation.graphql";
+import type { HouseholdReviewPageLinkedQuery } from "./__generated__/HouseholdReviewPageLinkedQuery.graphql";
+import type { HouseholdReviewPageInvoiceQuery } from "./__generated__/HouseholdReviewPageInvoiceQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -151,6 +161,170 @@ function Confidence({ min, max }: { min: number; max: number }) {
   );
 }
 
+/**
+ * What a row needs to show the other side of a link: every transaction the
+ * page already holds, by id, and the instance to fetch any other from.
+ */
+const LinkedContext = createContext<{
+  instanceId: string;
+  known: ReadonlyMap<string, Txn>;
+  account: ReadonlyMap<string, string>;
+}>({ instanceId: "", known: new Map(), account: new Map() });
+
+const detail = "text-xs text-ink-muted";
+
+function LinkedSummary({ label, t }: { label: string; t: Txn }) {
+  const { account } = use(LinkedContext);
+  return (
+    <span className={detail}>
+      {label}: {account.get(t.accountId) ?? t.accountId} · {t.postedDate} ·{" "}
+      <span className="font-mono">
+        {formatCents(t.amountCents)}
+        {t.currency !== "AUD" ? ` ${t.currency}` : ""}
+      </span>{" "}
+      · {t.description}
+    </span>
+  );
+}
+
+/** A linked transaction the page doesn't hold (it was confirmed earlier). */
+function FetchedLinked({ label, id }: { label: string; id: string }) {
+  const { instanceId } = use(LinkedContext);
+  const data = useLazyLoadQuery<HouseholdReviewPageLinkedQuery>(
+    graphql`
+      query HouseholdReviewPageLinkedQuery($instanceId: ID!, $ids: [ID!]!) {
+        householdTransactionsById(instanceId: $instanceId, ids: $ids) {
+          ...HouseholdReviewTxn_txn @relay(mask: false)
+        }
+      }
+    `,
+    { instanceId, ids: [id] },
+  );
+  const t = data.householdTransactionsById[0];
+  return t ? (
+    <LinkedSummary label={label} t={t} />
+  ) : (
+    <span className={detail}>
+      {label}: a transaction that is no longer there
+    </span>
+  );
+}
+
+/** The other side of a transfer or refund link, by id. */
+function Linked({ label, id }: { label: string; id: string }) {
+  const { known } = use(LinkedContext);
+  const t = known.get(id);
+  if (t) return <LinkedSummary label={label} t={t} />;
+  const unavailable = (
+    <span className={detail}>{label}: couldn&rsquo;t be loaded</span>
+  );
+  return (
+    <ErrorBoundary fallback={unavailable}>
+      <Suspense fallback={<span className={detail}>{label}: loading…</span>}>
+        <FetchedLinked label={label} id={id} />
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
+/**
+ * The invoice a payment is linked to, read through the finance API: it
+ * shows only for someone who is also a member of that finance instance.
+ */
+function LinkedInvoice({ id }: { id: string }) {
+  const data = useLazyLoadQuery<HouseholdReviewPageInvoiceQuery>(
+    graphql`
+      query HouseholdReviewPageInvoiceQuery($id: ID!) {
+        invoice(id: $id) {
+          id
+          displayNumber
+          issueDate
+          totalCents
+          currency
+          billTo {
+            name
+          }
+        }
+      }
+    `,
+    { id },
+  );
+  const inv = data.invoice;
+  if (!inv) {
+    return (
+      <span className={detail}>
+        Paid an invoice you can&rsquo;t see from this account
+      </span>
+    );
+  }
+  return (
+    <span className={detail}>
+      Paid invoice {inv.displayNumber ?? "(draft)"} · {inv.billTo.name}
+      {inv.issueDate ? ` · issued ${inv.issueDate}` : ""} ·{" "}
+      <span className="font-mono">
+        {formatCents(inv.totalCents)}
+        {inv.currency !== "AUD" ? ` ${inv.currency}` : ""}
+      </span>
+    </span>
+  );
+}
+
+const SOURCE_LABELS: Record<string, string> = {
+  LLM: "an AI client",
+  RULE: "a rule",
+  HUMAN: "you",
+};
+
+/** Everything else known about one transaction, under its description. */
+function TxnDetails({ t }: { t: Txn }) {
+  const sources = [
+    ...new Set(
+      t.provenance
+        .filter((p) => !p.confirmed)
+        .map((p) => SOURCE_LABELS[p.source] ?? p.source),
+    ),
+  ];
+  const bank = [
+    t.bankTxnType,
+    t.bankMerchant ? `Bank’s merchant: ${t.bankMerchant}` : null,
+    t.bankCategory ? `Bank’s category: ${t.bankCategory}` : null,
+    t.balanceAfterCents != null
+      ? `Balance after: ${formatCents(t.balanceAfterCents)}`
+      : null,
+    sources.length > 0 ? `Proposed by ${sources.join(" and ")}` : null,
+  ].filter((x): x is string => !!x);
+  const fallback = (
+    <span className={detail}>Linked invoice: couldn&rsquo;t be loaded</span>
+  );
+  return (
+    <div className="mt-1 flex flex-col gap-0.5">
+      {bank.length > 0 && <span className={detail}>{bank.join(" · ")}</span>}
+      {t.transferTxnId && (
+        <Linked
+          label={t.amountCents < 0 ? "Transfer to" : "Transfer from"}
+          id={t.transferTxnId}
+        />
+      )}
+      {t.refundOfTxnId && <Linked label="Refund of" id={t.refundOfTxnId} />}
+      {t.refundedByTxnIds.map((id) => (
+        <Linked key={id} label="Refunded by" id={id} />
+      ))}
+      {t.financeLink?.kind === "INVOICE_PAYMENT" && (
+        <ErrorBoundary fallback={fallback}>
+          <Suspense
+            fallback={<span className={detail}>Linked invoice: loading…</span>}
+          >
+            <LinkedInvoice id={t.financeLink.recordId} />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+      {t.financeLink?.kind === "EXPENSE" && (
+        <span className={detail}>Linked to a business expense</span>
+      )}
+    </div>
+  );
+}
+
 /** A "flag for follow-up" button that opens a one-line note before sending. */
 function FlagControl({
   label,
@@ -239,7 +413,10 @@ function TxnTable({
               <td className={`${td} whitespace-nowrap`}>
                 {names.account.get(t.accountId) ?? t.accountId}
               </td>
-              <td className={td}>{t.description}</td>
+              <td className={td}>
+                {t.description}
+                <TxnDetails t={t} />
+              </td>
               <td className={`${td} text-right font-mono whitespace-nowrap`}>
                 {formatCents(t.amountCents)}
                 {t.currency !== "AUD" ? ` ${t.currency}` : ""}
@@ -326,18 +503,24 @@ function Content({ instanceId }: { instanceId: string }) {
   // One list of everything either query returned. A mutation's result
   // updates these records in place, so a confirmed row stops being
   // "unconfirmed" and a flagged one gains its flag without a refetch.
-  const { waiting, flagged } = useMemo(() => {
+  const { waiting, flagged, known } = useMemo(() => {
     const byId = new Map<string, Txn>();
     for (const t of data.householdUnconfirmedTransactions) byId.set(t.id, t);
     for (const t of data.householdFollowUps) byId.set(t.id, t);
     const all = [...byId.values()];
     return {
+      known: byId as ReadonlyMap<string, Txn>,
       waiting: all.filter((t) => !t.followUp && isUnconfirmed(t)),
       flagged: all
         .filter((t) => t.followUp)
         .sort((a, b) => a.postedDate.localeCompare(b.postedDate)),
     };
   }, [data]);
+
+  const linked = useMemo(
+    () => ({ instanceId, known, account: names.account }),
+    [instanceId, known, names],
+  );
 
   const groups = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -515,120 +698,122 @@ function Content({ instanceId }: { instanceId: string }) {
   }
 
   return (
-    <div className="flex flex-col gap-8">
-      <section className="flex flex-col gap-3">
-        <h1 className="text-xl font-semibold text-ink-strong">Review</h1>
-        <p className="text-sm text-ink-muted">
-          What an AI client or a rule has proposed for your transactions,
-          grouped where the proposal is the same. Confirming makes the values
-          yours: no later proposal will change them. If a proposal is wrong or
-          you&rsquo;d rather talk it through, flag it for follow-up and the AI
-          client will ask you about it.
-        </p>
-        <p className="text-sm text-ink">
-          <strong>{waiting.length}</strong> waiting to be confirmed
-          {flagged.length > 0 && (
-            <>
-              {" · "}
-              <strong>{flagged.length}</strong> flagged for follow-up
-            </>
-          )}
-          {busy && <span className="text-ink-muted"> · {busy}</span>}
-        </p>
-        {error && (
-          <p role="alert" className="text-sm text-red-700 dark:text-red-400">
-            {error}
+    <LinkedContext value={linked}>
+      <div className="flex flex-col gap-8">
+        <section className="flex flex-col gap-3">
+          <h1 className="text-xl font-semibold text-ink-strong">Review</h1>
+          <p className="text-sm text-ink-muted">
+            What an AI client or a rule has proposed for your transactions,
+            grouped where the proposal is the same. Confirming makes the values
+            yours: no later proposal will change them. If a proposal is wrong or
+            you&rsquo;d rather talk it through, flag it for follow-up and the AI
+            client will ask you about it.
           </p>
-        )}
-      </section>
+          <p className="text-sm text-ink">
+            <strong>{waiting.length}</strong> waiting to be confirmed
+            {flagged.length > 0 && (
+              <>
+                {" · "}
+                <strong>{flagged.length}</strong> flagged for follow-up
+              </>
+            )}
+            {busy && <span className="text-ink-muted"> · {busy}</span>}
+          </p>
+          {error && (
+            <p role="alert" className="text-sm text-red-700 dark:text-red-400">
+              {error}
+            </p>
+          )}
+        </section>
 
-      {flagged.length > 0 && (
+        {flagged.length > 0 && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-lg font-semibold text-ink-strong">
+              Flagged for follow-up
+            </h2>
+            <TxnTable
+              txns={flagged}
+              names={names}
+              extra={{
+                heading: "Proposed, and your note",
+                cell: (t) => (
+                  <div className="flex flex-col gap-1">
+                    <Meaning t={t} names={names} />
+                    {t.followUp && (
+                      <span className="text-xs text-ink-muted">
+                        Flagged{" "}
+                        {new Date(
+                          t.followUp.flaggedAt * 1000,
+                        ).toLocaleDateString()}
+                        {t.followUp.note ? ` — ${t.followUp.note}` : ""}
+                      </span>
+                    )}
+                  </div>
+                ),
+              }}
+              actions={(t) => (
+                <Button
+                  variant="secondary"
+                  className={smallButton}
+                  disabled={working}
+                  onClick={() => unflag([t.id])}
+                >
+                  Remove flag
+                </Button>
+              )}
+            />
+          </section>
+        )}
+
         <section className="flex flex-col gap-3">
           <h2 className="text-lg font-semibold text-ink-strong">
-            Flagged for follow-up
+            Waiting to be confirmed
           </h2>
-          <TxnTable
-            txns={flagged}
-            names={names}
-            extra={{
-              heading: "Proposed, and your note",
-              cell: (t) => (
-                <div className="flex flex-col gap-1">
-                  <Meaning t={t} names={names} />
-                  {t.followUp && (
-                    <span className="text-xs text-ink-muted">
-                      Flagged{" "}
-                      {new Date(
-                        t.followUp.flaggedAt * 1000,
-                      ).toLocaleDateString()}
-                      {t.followUp.note ? ` — ${t.followUp.note}` : ""}
-                    </span>
-                  )}
-                </div>
-              ),
-            }}
-            actions={(t) => (
-              <Button
-                variant="secondary"
-                className={smallButton}
-                disabled={working}
-                onClick={() => unflag([t.id])}
-              >
-                Remove flag
-              </Button>
-            )}
-          />
-        </section>
-      )}
-
-      <section className="flex flex-col gap-3">
-        <h2 className="text-lg font-semibold text-ink-strong">
-          Waiting to be confirmed
-        </h2>
-        <div className="flex flex-wrap items-center gap-3">
-          <div role="group" aria-label="Show" className="flex gap-1">
-            {(
-              [
-                ["all", "All"],
-                ["unsure", `Unsure (below ${UNSURE_BELOW})`],
-                ["sure", `Confident (${UNSURE_BELOW}+)`],
-              ] as const
-            ).map(([value, label]) => (
-              <Button
-                key={value}
-                variant={filter === value ? "primary" : "secondary"}
-                className={smallButton}
-                aria-pressed={filter === value}
-                onClick={() => setFilter(value)}
-              >
-                {label}
-              </Button>
-            ))}
+          <div className="flex flex-wrap items-center gap-3">
+            <div role="group" aria-label="Show" className="flex gap-1">
+              {(
+                [
+                  ["all", "All"],
+                  ["unsure", `Unsure (below ${UNSURE_BELOW})`],
+                  ["sure", `Confident (${UNSURE_BELOW}+)`],
+                ] as const
+              ).map(([value, label]) => (
+                <Button
+                  key={value}
+                  variant={filter === value ? "primary" : "secondary"}
+                  className={smallButton}
+                  aria-pressed={filter === value}
+                  onClick={() => setFilter(value)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+            <TextInput
+              type="search"
+              aria-label="Search bank descriptions"
+              placeholder="Search bank descriptions"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-64"
+            />
+            <span className="text-sm text-ink-muted">
+              {shownCount} transactions in {groups.length}{" "}
+              {groups.length === 1 ? "group" : "groups"}, least certain first
+            </span>
           </div>
-          <TextInput
-            type="search"
-            aria-label="Search bank descriptions"
-            placeholder="Search bank descriptions"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-64"
-          />
-          <span className="text-sm text-ink-muted">
-            {shownCount} transactions in {groups.length}{" "}
-            {groups.length === 1 ? "group" : "groups"}, least certain first
-          </span>
-        </div>
-        {groups.length === 0 ? (
-          <p className="text-sm text-ink-muted">
-            {waiting.length === 0
-              ? "Nothing is waiting to be confirmed."
-              : "Nothing matches."}
-          </p>
-        ) : (
-          <ul className="flex flex-col gap-3">{groups.map(renderGroup)}</ul>
-        )}
-      </section>
-    </div>
+          {groups.length === 0 ? (
+            <p className="text-sm text-ink-muted">
+              {waiting.length === 0
+                ? "Nothing is waiting to be confirmed."
+                : "Nothing matches."}
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-3">{groups.map(renderGroup)}</ul>
+          )}
+        </section>
+      </div>
+    </LinkedContext>
   );
 }
 

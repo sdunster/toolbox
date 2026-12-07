@@ -2234,6 +2234,33 @@ pub async fn follow_ups<A: App + HasDb>(
         .collect())
 }
 
+/// The most transactions `householdTransactionsById` reads in one call.
+pub const MAX_TXNS_BY_ID: usize = 100;
+
+/// `householdTransactionsById`: the instance's transactions with these ids,
+/// in the order asked. An id that is missing, or another instance's, is left
+/// out — the two are not told apart.
+pub async fn transactions_by_id<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    ids: &[ID],
+) -> Result<Vec<HouseholdTransaction>> {
+    let instance = household_instance(app, instance_id).await?;
+    if ids.len() > MAX_TXNS_BY_ID {
+        return Err(anyhow!("at most {MAX_TXNS_BY_ID} transactions in one call"));
+    }
+    let keys: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
+    Ok(app
+        .db()
+        .get_household_txns(&keys)
+        .await?
+        .into_iter()
+        .flatten()
+        .filter(|t| t.instance_id == instance.id)
+        .map(Into::into)
+        .collect())
+}
+
 /// `flagHouseholdFollowUp` (`note` given or not) and
 /// `clearHouseholdFollowUp` (`flag` false): the whole list is checked
 /// before anything is written, then each transaction is its own versioned

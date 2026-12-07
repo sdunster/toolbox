@@ -953,6 +953,24 @@ pub fn catalogue() -> Vec<Value> {
             "annotations": { "title": "List transactions flagged for follow-up", "readOnlyHint": true, "idempotentHint": true },
         }),
         json!({
+            "name": "get_household_transactions",
+            "title": "Get transactions by id",
+            "description": "Read up to 100 transactions of a HOUSEHOLD instance by `id`, in \
+                the order asked - e.g. the other side of a link (`transferTxnId`, \
+                `refundOfTxnId`, `refundedByTxnIds`). An id that doesn't exist in this \
+                instance is simply left out. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "ids": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "string" } },
+                },
+                "required": ["instanceId", "ids"],
+            },
+            "outputSchema": wrap("transactions", json!({ "type": "array", "items": txn_schema() })),
+            "annotations": { "title": "Get transactions by id", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
             "name": "flag_household_follow_up",
             "title": "Flag transactions for follow-up",
             "description": "Mark up to 50 transactions of a HOUSEHOLD instance as needing a \
@@ -1900,6 +1918,25 @@ where
             rename(
                 ctx.run(&doc, json!({ "instanceId": instance_id })).await,
                 "householdFollowUps",
+                "transactions",
+            )
+        }
+        "get_household_transactions" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let Some(ids) = arguments.get("ids").filter(|v| v.is_array()) else {
+                return Some(missing_argument("ids"));
+            };
+            let doc = format!(
+                "query McpTxnsById($instanceId: ID!, $ids: [ID!]!) {{ \
+                 householdTransactionsById(instanceId: $instanceId, ids: $ids) \
+                 {{ {TXN_FIELDS} }} }}"
+            );
+            rename(
+                ctx.run(&doc, json!({ "instanceId": instance_id, "ids": ids }))
+                    .await,
+                "householdTransactionsById",
                 "transactions",
             )
         }

@@ -3998,6 +3998,21 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         hh::follow_ups(&**app, instance_id.as_str()).await
     }
 
+    /// The instance's transactions with these ids (at most 100), in the
+    /// order asked — how a client reads the other side of a link
+    /// (`transferTxnId`, `refundOfTxnId`). An id that is missing or belongs
+    /// to another instance is left out. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_transactions_by_id(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        ids: Vec<ID>,
+    ) -> Result<Vec<HouseholdTransaction>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::transactions_by_id(&**app, instance_id.as_str(), &ids).await
+    }
+
     /// Every change to one transaction's enrichment, newest first. Any
     /// member; `NOT_FOUND` for a transaction that's missing or not yours.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]

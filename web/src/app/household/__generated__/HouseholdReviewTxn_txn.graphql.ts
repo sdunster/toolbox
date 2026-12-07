@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<962f3488ba61821d38f2cee38c139225>>
+ * @generated SignedSource<<70bf44445b4c98e48dd1ead3c3935a05>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -10,12 +10,17 @@
 
 import { ReaderFragment } from 'relay-runtime';
 export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "TAGS" | "TRANSFER" | "%future added value";
+export type HouseholdEnrichmentSource = "HUMAN" | "LLM" | "RULE" | "%future added value";
 export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future added value";
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
 import { FragmentRefs } from "relay-runtime";
 export type HouseholdReviewTxn_txn$data = {
   readonly accountId: string;
   readonly amountCents: number;
+  readonly balanceAfterCents: number | null | undefined;
+  readonly bankCategory: string | null | undefined;
+  readonly bankMerchant: string | null | undefined;
+  readonly bankTxnType: string | null | undefined;
   readonly beneficiaryPersonId: string | null | undefined;
   readonly business: boolean | null | undefined;
   readonly category: string | null | undefined;
@@ -25,6 +30,7 @@ export type HouseholdReviewTxn_txn$data = {
   readonly event: string | null | undefined;
   readonly financeLink: {
     readonly kind: HouseholdFinanceLinkKind;
+    readonly recordId: string;
   } | null | undefined;
   readonly followUp: {
     readonly flaggedAt: number;
@@ -38,8 +44,10 @@ export type HouseholdReviewTxn_txn$data = {
     readonly confidence: number;
     readonly confirmed: boolean;
     readonly field: HouseholdEnrichmentField;
+    readonly source: HouseholdEnrichmentSource;
   }>;
   readonly refundOfTxnId: string | null | undefined;
+  readonly refundedByTxnIds: ReadonlyArray<string>;
   readonly splits: ReadonlyArray<{
     readonly amountCents: number;
     readonly business: boolean | null | undefined;
@@ -133,6 +141,34 @@ return {
       "name": "description",
       "storageKey": null
     },
+    {
+      "alias": null,
+      "args": null,
+      "kind": "ScalarField",
+      "name": "balanceAfterCents",
+      "storageKey": null
+    },
+    {
+      "alias": null,
+      "args": null,
+      "kind": "ScalarField",
+      "name": "bankTxnType",
+      "storageKey": null
+    },
+    {
+      "alias": null,
+      "args": null,
+      "kind": "ScalarField",
+      "name": "bankCategory",
+      "storageKey": null
+    },
+    {
+      "alias": null,
+      "args": null,
+      "kind": "ScalarField",
+      "name": "bankMerchant",
+      "storageKey": null
+    },
     (v1/*: any*/),
     (v2/*: any*/),
     {
@@ -188,6 +224,13 @@ return {
     {
       "alias": null,
       "args": null,
+      "kind": "ScalarField",
+      "name": "refundedByTxnIds",
+      "storageKey": null
+    },
+    {
+      "alias": null,
+      "args": null,
       "concreteType": "HouseholdTxnSplit",
       "kind": "LinkedField",
       "name": "splits",
@@ -208,7 +251,14 @@ return {
       "name": "financeLink",
       "plural": false,
       "selections": [
-        (v1/*: any*/)
+        (v1/*: any*/),
+        {
+          "alias": null,
+          "args": null,
+          "kind": "ScalarField",
+          "name": "recordId",
+          "storageKey": null
+        }
       ],
       "storageKey": null
     },
@@ -225,6 +275,13 @@ return {
           "args": null,
           "kind": "ScalarField",
           "name": "field",
+          "storageKey": null
+        },
+        {
+          "alias": null,
+          "args": null,
+          "kind": "ScalarField",
+          "name": "source",
           "storageKey": null
         },
         {
@@ -269,6 +326,6 @@ return {
 };
 })();
 
-(node as any).hash = "0ff9cb8592c9107faad78ea28b31295d";
+(node as any).hash = "1248af6a0f4fa4cad2b40648e07b9dec";
 
 export default node;

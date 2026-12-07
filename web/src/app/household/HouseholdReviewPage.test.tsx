@@ -35,6 +35,10 @@ function txn(id: string, over: Record<string, unknown> = {}) {
     amountCents: -4500,
     currency: "AUD",
     description: `SHOP ${id}`,
+    balanceAfterCents: null,
+    bankTxnType: null,
+    bankCategory: null,
+    bankMerchant: null,
     kind: "SPEND",
     category: "food.groceries",
     merchantId: null,
@@ -45,11 +49,12 @@ function txn(id: string, over: Record<string, unknown> = {}) {
     event: null,
     transferTxnId: null,
     refundOfTxnId: null,
+    refundedByTxnIds: [],
     splits: [],
     financeLink: null,
     provenance: [
-      { field: "KIND", confidence: 90, confirmed: false },
-      { field: "CATEGORY", confidence: 90, confirmed: false },
+      { field: "KIND", source: "LLM", confidence: 90, confirmed: false },
+      { field: "CATEGORY", source: "LLM", confidence: 90, confirmed: false },
     ],
     followUp: null,
     ...over,
@@ -57,8 +62,8 @@ function txn(id: string, over: Record<string, unknown> = {}) {
 }
 
 const confirmedProvenance = [
-  { field: "KIND", confidence: 90, confirmed: true },
-  { field: "CATEGORY", confidence: 90, confirmed: true },
+  { field: "KIND", source: "LLM", confidence: 90, confirmed: true },
+  { field: "CATEGORY", source: "LLM", confidence: 90, confirmed: true },
 ];
 
 function pageData(over: Record<string, unknown> = {}) {
@@ -72,7 +77,9 @@ function pageData(over: Record<string, unknown> = {}) {
         merchantId: "m-acme",
         amountCents: 500000,
         description: "ACME PTY LTD SALARY",
-        provenance: [{ field: "KIND", confidence: 60, confirmed: false }],
+        provenance: [
+          { field: "KIND", source: "LLM", confidence: 60, confirmed: false },
+        ],
       }),
     ],
     householdFollowUps: [],
@@ -190,7 +197,12 @@ describe("HouseholdReviewPage", () => {
                   amountCents: 500000,
                   description: "ACME PTY LTD SALARY",
                   provenance: [
-                    { field: "KIND", confidence: 60, confirmed: false },
+                    {
+                      field: "KIND",
+                      source: "LLM",
+                      confidence: 60,
+                      confirmed: false,
+                    },
                   ],
                   followUp: { note: "bonus?", flaggedAt: 1_780_000_000 },
                 }),
@@ -274,5 +286,127 @@ describe("HouseholdReviewPage", () => {
     expect(
       await screen.findByText("Nothing is waiting to be confirmed."),
     ).toBeInTheDocument();
+  });
+
+  it("shows the bank's details and the other side of a link", async () => {
+    const transfer = [
+      { field: "KIND", source: "LLM", confidence: 97, confirmed: false },
+    ];
+    usePage({
+      householdAccounts: [
+        { __typename: "HouseholdAccount", id: "acc-1", name: "Everyday" },
+        { __typename: "HouseholdAccount", id: "acc-2", name: "Savings" },
+      ],
+      householdUnconfirmedTransactions: [
+        txn("out", {
+          kind: "TRANSFER",
+          category: null,
+          amountCents: -20000,
+          description: "TO SAVINGS",
+          transferTxnId: "in",
+          bankTxnType: "TRANSFER DEBIT",
+          bankCategory: "Internal transfers",
+          balanceAfterCents: 123456,
+          provenance: transfer,
+        }),
+        txn("in", {
+          kind: "TRANSFER",
+          category: null,
+          accountId: "acc-2",
+          amountCents: 20000,
+          description: "FROM EVERYDAY",
+          transferTxnId: "out",
+          provenance: transfer,
+        }),
+        // Its purchase was confirmed earlier, so the page doesn't hold it.
+        txn("back", {
+          kind: "REFUND",
+          amountCents: 1500,
+          description: "SHOP REFUND",
+          refundOfTxnId: "bought",
+          provenance: [
+            {
+              field: "KIND",
+              source: "RULE",
+              confidence: 100,
+              confirmed: false,
+            },
+          ],
+        }),
+        txn("paid", {
+          kind: "INCOME",
+          category: null,
+          amountCents: 200000,
+          description: "CLIENT PTY LTD",
+          financeLink: { kind: "INVOICE_PAYMENT", recordId: "inv-1" },
+          provenance: [
+            { field: "KIND", source: "LLM", confidence: 92, confirmed: false },
+          ],
+        }),
+      ],
+    });
+    let asked: unknown;
+    server.use(
+      relayEndpoint.query("HouseholdReviewPageLinkedQuery", ({ variables }) => {
+        asked = variables;
+        return HttpResponse.json({
+          data: {
+            householdTransactionsById: [
+              txn("bought", {
+                postedDate: "2025-12-20",
+                amountCents: -1500,
+                description: "SHOP PURCHASE",
+                provenance: confirmedProvenance,
+              }),
+            ],
+          },
+        });
+      }),
+      relayEndpoint.query("HouseholdReviewPageInvoiceQuery", () =>
+        HttpResponse.json({
+          data: {
+            invoice: {
+              __typename: "Invoice",
+              id: "inv-1",
+              displayNumber: "012",
+              issueDate: "2026-01-02",
+              totalCents: 200000,
+              currency: "AUD",
+              billTo: { name: "Client Pty Ltd" },
+            },
+          },
+        }),
+      ),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    await user.click(
+      await screen.findByRole("button", { name: "Show transactions" }),
+    );
+    const out = screen.getByText("TO SAVINGS").closest("td")!;
+    expect(out).toHaveTextContent(
+      "TRANSFER DEBIT · Bank’s category: Internal transfers · Balance after: 1,234.56 · Proposed by an AI client",
+    );
+    expect(out).toHaveTextContent(
+      "Transfer to: Savings · 2026-01-05 · 200.00 · FROM EVERYDAY",
+    );
+    expect(
+      screen.getAllByText("FROM EVERYDAY")[0].closest("td"),
+    ).toHaveTextContent(
+      "Transfer from: Everyday · 2026-01-05 · -200.00 · TO SAVINGS",
+    );
+    // The refund's purchase is fetched by id.
+    expect(
+      await screen.findByText(/Refund of: Everyday · 2025-12-20/),
+    ).toHaveTextContent("SHOP PURCHASE");
+    expect(asked).toEqual({ instanceId: "inst-home", ids: ["bought"] });
+    expect(screen.getByText("SHOP REFUND").closest("td")).toHaveTextContent(
+      "Proposed by a rule",
+    );
+    expect(
+      await screen.findByText(
+        /Paid invoice 012 · Client Pty Ltd · issued 2026-01-02/,
+      ),
+    ).toHaveTextContent("2,000.00");
   });
 });

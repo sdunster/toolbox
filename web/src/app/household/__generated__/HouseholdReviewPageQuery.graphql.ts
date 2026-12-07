@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<9fe97bb877b9bf8e04ca5fbe8d45c622>>
+ * @generated SignedSource<<fabc42effbbecb99e65b6a5bf2495b63>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -10,6 +10,7 @@
 
 import { ConcreteRequest } from 'relay-runtime';
 export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "TAGS" | "TRANSFER" | "%future added value";
+export type HouseholdEnrichmentSource = "HUMAN" | "LLM" | "RULE" | "%future added value";
 export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future added value";
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
 export type HouseholdReviewPageQuery$variables = {
@@ -27,6 +28,10 @@ export type HouseholdReviewPageQuery$data = {
   readonly householdFollowUps: ReadonlyArray<{
     readonly accountId: string;
     readonly amountCents: number;
+    readonly balanceAfterCents: number | null | undefined;
+    readonly bankCategory: string | null | undefined;
+    readonly bankMerchant: string | null | undefined;
+    readonly bankTxnType: string | null | undefined;
     readonly beneficiaryPersonId: string | null | undefined;
     readonly business: boolean | null | undefined;
     readonly category: string | null | undefined;
@@ -36,6 +41,7 @@ export type HouseholdReviewPageQuery$data = {
     readonly event: string | null | undefined;
     readonly financeLink: {
       readonly kind: HouseholdFinanceLinkKind;
+      readonly recordId: string;
     } | null | undefined;
     readonly followUp: {
       readonly flaggedAt: number;
@@ -49,8 +55,10 @@ export type HouseholdReviewPageQuery$data = {
       readonly confidence: number;
       readonly confirmed: boolean;
       readonly field: HouseholdEnrichmentField;
+      readonly source: HouseholdEnrichmentSource;
     }>;
     readonly refundOfTxnId: string | null | undefined;
+    readonly refundedByTxnIds: ReadonlyArray<string>;
     readonly splits: ReadonlyArray<{
       readonly amountCents: number;
       readonly business: boolean | null | undefined;
@@ -71,6 +79,10 @@ export type HouseholdReviewPageQuery$data = {
   readonly householdUnconfirmedTransactions: ReadonlyArray<{
     readonly accountId: string;
     readonly amountCents: number;
+    readonly balanceAfterCents: number | null | undefined;
+    readonly bankCategory: string | null | undefined;
+    readonly bankMerchant: string | null | undefined;
+    readonly bankTxnType: string | null | undefined;
     readonly beneficiaryPersonId: string | null | undefined;
     readonly business: boolean | null | undefined;
     readonly category: string | null | undefined;
@@ -80,6 +92,7 @@ export type HouseholdReviewPageQuery$data = {
     readonly event: string | null | undefined;
     readonly financeLink: {
       readonly kind: HouseholdFinanceLinkKind;
+      readonly recordId: string;
     } | null | undefined;
     readonly followUp: {
       readonly flaggedAt: number;
@@ -93,8 +106,10 @@ export type HouseholdReviewPageQuery$data = {
       readonly confidence: number;
       readonly confirmed: boolean;
       readonly field: HouseholdEnrichmentField;
+      readonly source: HouseholdEnrichmentSource;
     }>;
     readonly refundOfTxnId: string | null | undefined;
+    readonly refundedByTxnIds: ReadonlyArray<string>;
     readonly splits: ReadonlyArray<{
       readonly amountCents: number;
       readonly business: boolean | null | undefined;
@@ -199,6 +214,34 @@ v9 = [
     "name": "description",
     "storageKey": null
   },
+  {
+    "alias": null,
+    "args": null,
+    "kind": "ScalarField",
+    "name": "balanceAfterCents",
+    "storageKey": null
+  },
+  {
+    "alias": null,
+    "args": null,
+    "kind": "ScalarField",
+    "name": "bankTxnType",
+    "storageKey": null
+  },
+  {
+    "alias": null,
+    "args": null,
+    "kind": "ScalarField",
+    "name": "bankCategory",
+    "storageKey": null
+  },
+  {
+    "alias": null,
+    "args": null,
+    "kind": "ScalarField",
+    "name": "bankMerchant",
+    "storageKey": null
+  },
   (v5/*: any*/),
   (v6/*: any*/),
   {
@@ -254,6 +297,13 @@ v9 = [
   {
     "alias": null,
     "args": null,
+    "kind": "ScalarField",
+    "name": "refundedByTxnIds",
+    "storageKey": null
+  },
+  {
+    "alias": null,
+    "args": null,
     "concreteType": "HouseholdTxnSplit",
     "kind": "LinkedField",
     "name": "splits",
@@ -274,7 +324,14 @@ v9 = [
     "name": "financeLink",
     "plural": false,
     "selections": [
-      (v5/*: any*/)
+      (v5/*: any*/),
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "recordId",
+        "storageKey": null
+      }
     ],
     "storageKey": null
   },
@@ -291,6 +348,13 @@ v9 = [
         "args": null,
         "kind": "ScalarField",
         "name": "field",
+        "storageKey": null
+      },
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "source",
         "storageKey": null
       },
       {
@@ -445,12 +509,12 @@ return {
     "selections": (v11/*: any*/)
   },
   "params": {
-    "cacheID": "913238d1f17432f380e3a125eef714bf",
+    "cacheID": "11320440e9d6617a9149beff75927a50",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageQuery",
     "operationKind": "query",
-    "text": "query HouseholdReviewPageQuery(\n  $instanceId: ID!\n) {\n  householdUnconfirmedTransactions(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n    }\n    provenance {\n      field\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdFollowUps(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n    }\n    provenance {\n      field\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdAccounts(instanceId: $instanceId, includeClosed: true) {\n    id\n    name\n  }\n  householdPeople(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdMerchants(instanceId: $instanceId) {\n    id\n    name\n  }\n  householdCategories {\n    id\n    label\n  }\n}\n"
+    "text": "query HouseholdReviewPageQuery(\n  $instanceId: ID!\n) {\n  householdUnconfirmedTransactions(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdFollowUps(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    event\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdAccounts(instanceId: $instanceId, includeClosed: true) {\n    id\n    name\n  }\n  householdPeople(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdMerchants(instanceId: $instanceId) {\n    id\n    name\n  }\n  householdCategories {\n    id\n    label\n  }\n}\n"
   }
 };
 })();

@@ -668,7 +668,11 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     the web app has a **read-only** view (`/app/household`) for seeing what's in the
     database, and **one page that writes**: `/app/household/review`, where a person confirms
     what was proposed (`confirmHouseholdEnrichment` with no values — "what's there is right",
-    a whole group of identical proposals at a time) or flags it for follow-up (below). That
+    a whole group of identical proposals at a time) or flags it for follow-up (below). Each
+    row shows what the bank said (its type, category, balance after), who proposed the values,
+    and what it is linked to: the other side of a transfer or refund (from the page's own
+    rows, else `householdTransactionsById`) and a linked invoice, read through the finance
+    API's `invoice(id)` so only a member of that finance instance sees it. That
     page exists because confirming is the one step that must be the person's own, and
     1,400 proposals are not confirmed one sentence at a time. It has no edit forms and must
     not grow any: changing a value is still a conversation with an AI client. Don't add
