@@ -889,6 +889,63 @@ Append-only history of every change to a transaction's enrichment, written in th
 
 ---
 
+### `{prefix}_household_receipt`
+
+The evidence for one household transaction (see CLAUDE.md's "Receipts" entry): a file, what it
+says, or both. Attached to an imported transaction and a provisional one alike. Never deleted.
+
+| Attribute | Type | Role                                         |
+| --------- | ---- | -------------------------------------------- |
+| `id`      | S    | Hash key (PK)                                |
+| `txn_id`  | S    | GSI hash key — the transaction it belongs to |
+
+**GSIs:** `txn_id-index` (ALL) — one transaction's receipts (at most 10 live ones).
+
+**Non-obvious attributes:**
+
+- `instance_id` (S), `created_at`, `updated_at` (N), `created_by_user_id` (S).
+- The file, all four absent for a receipt that is its text alone: `s3_key` (S —
+  `household-receipts/{instance_id}/{nanoid}/{filename}` in the mail bucket, kept for good),
+  `filename`, `content_type` (S), `size` (N, a reserved word).
+- What it says, each optional: `text` (S, a reserved word — the transcription, ≤ 20,000 chars),
+  `merchant_name`, `purchased_on` (S), `total_cents` (N — a magnitude, as printed), `currency` (S).
+- `item_count` (N, absent = 0) — how many `household_receipt_item` rows it has, `{id}#001`….
+- `removed_at` (N) — set when it is taken off its transaction: kept, out of every listing and
+  search.
+- `origin_txn_id` (S) — the provisional transaction it arrived on, once that was matched and the
+  receipt moved to the bank transaction; where it returns if the match is undone.
+
+---
+
+### `{prefix}_household_receipt_item`
+
+One line of a receipt's item list. The list is replaced whole and adds up to the receipt's
+`total_cents`. Evidence only: no report reads it (a transaction's split is what counts).
+
+| Attribute     | Type | Role                                      |
+| ------------- | ---- | ----------------------------------------- |
+| `id`          | S    | Hash key (PK) — `{receipt_id}#{line:03}`  |
+| `instance_id` | S    | GSI hash key                              |
+| `date_key`    | S    | GSI sort key — `{date}#{id}`              |
+
+**GSIs:** `instance_id-date_key-index` (ALL) — an instance's lines by date; a search by name
+queries a date range with a `contains(name_norm, …)` filter per word, so it reads the whole range.
+
+**Non-obvious attributes:**
+
+- `receipt_id` (S), `line` (N, 1-based), `date` (S — the receipt's `purchased_on`, else its
+  transaction's posted date when the list was written).
+- `kind` (S, a reserved word) — `product` | `discount` | `tax` | `tip` | `surcharge` | `shipping` |
+  `rounding` | `other`. `name` (S, a reserved word), `name_norm` (S — uppercased, whitespace
+  collapsed, like `household_txn.description_norm`).
+- `amount_cents` (N — as printed: positive for something charged, negative for a discount);
+  `quantity_hundredths`, `unit_price_cents` (N), `unit` (S, a reserved word) — all optional.
+- A line's row can outlive its receipt's list for a moment (the list is put, then lines past the
+  new count deleted, then `item_count` written — not one transaction, repeatable): readers ignore
+  a line numbered past its receipt's `item_count`.
+
+---
+
 ### `{prefix}_household_balance_check`
 
 A closing balance someone read off a statement for one household account on one day (see

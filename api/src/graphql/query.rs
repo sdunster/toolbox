@@ -33,6 +33,9 @@ use super::household::{
     HouseholdSpendingLines, HouseholdSpendingSummary, HouseholdTransaction,
     HouseholdTransferSuggestions,
 };
+use super::household_receipts::{
+    self as hr, HouseholdReceipt, HouseholdReceiptFile, HouseholdReceiptItemMatches,
+};
 use super::pagination::{build_connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
 use crate::finance::{self, money, report, vehicle};
@@ -4075,6 +4078,77 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdTransaction>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::transactions_by_id(&**app, instance_id.as_str(), &ids).await
+    }
+
+    /// The receipts attached to these transactions (at most 100), each with
+    /// its item list — files, what they say, and the lines on them. A
+    /// transaction of another instance simply has none. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_receipts(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_ids: Vec<ID>,
+    ) -> Result<Vec<HouseholdReceipt>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hr::receipts(&**app, instance_id.as_str(), &txn_ids).await
+    }
+
+    /// One receipt with its item list. `NOT_FOUND` for a receipt that's
+    /// missing, removed or another instance's. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_receipt(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        receipt_id: ID,
+    ) -> Result<HouseholdReceipt> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hr::receipt(&**app, instance_id.as_str(), receipt_id.as_str()).await
+    }
+
+    /// A short-lived download link for a receipt's file and, with `inline`,
+    /// the file itself as base64 when it is at most 3 MB. `NOT_FOUND` for a
+    /// receipt that's missing, removed or another instance's. Member;
+    /// refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_receipt_file(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        receipt_id: ID,
+        #[graphql(default = false)] inline: bool,
+    ) -> Result<HouseholdReceiptFile> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hr::receipt_file(&**app, instance_id.as_str(), receipt_id.as_str(), inline).await
+    }
+
+    /// Search the lines of every attached receipt by name: a line matches
+    /// when its name contains every word of `query` (ignoring case), dated
+    /// `from..=to` — at most two years, by default the two years to today —
+    /// newest first, at most `limit` (50; 200 at most). Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_receipt_items(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        query: String,
+        from: Option<String>,
+        to: Option<String>,
+        limit: Option<i32>,
+    ) -> Result<HouseholdReceiptItemMatches> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hr::search_items(
+            &**app,
+            instance_id.as_str(),
+            &query,
+            from.as_deref(),
+            to.as_deref(),
+            limit,
+        )
+        .await
     }
 
     /// Every change to one transaction's enrichment, newest first. Any

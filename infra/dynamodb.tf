@@ -1437,6 +1437,85 @@ resource "aws_dynamodb_table" "household_balance_check" {
   }
 }
 
+# ── household_receipt / household_receipt_item ───────────────────────────────
+# The evidence for a household transaction: a file in the mail bucket under
+# `household-receipts/`, what it says, and the lines on it. A receipt moves
+# with its transaction (`txn_id`) when a provisional one is matched to its
+# bank transaction; nothing is deleted (`removed_at`).
+
+resource "aws_dynamodb_table" "household_receipt" {
+  name                        = "${var.db_prefix}_household_receipt"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "txn_id"
+    type = "S"
+  }
+
+  # One transaction's receipts. ALL, unpaginated (at most 10 live ones).
+  global_secondary_index {
+    name = "txn_id-index"
+    key_schema {
+      attribute_name = "txn_id"
+      key_type       = "HASH"
+    }
+    projection_type = "ALL"
+  }
+}
+
+# One line of a receipt: `id` is `{receipt_id}#{line}`, so a receipt's list is
+# read by key and replaced whole. `date_key` is `{date}#{id}`.
+resource "aws_dynamodb_table" "household_receipt_item" {
+  name                        = "${var.db_prefix}_household_receipt_item"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+  attribute {
+    name = "date_key"
+    type = "S"
+  }
+
+  # An instance's receipt lines by date: a search by name reads a date range
+  # and filters on `name_norm`.
+  global_secondary_index {
+    name = "instance_id-date_key-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "date_key"
+      key_type       = "RANGE"
+    }
+    projection_type = "ALL"
+  }
+}
+
 # ── household_merchant ───────────────────────────────────────────────────────
 # Who a household's transactions were with, under one name however the bank
 # words it. A transaction's enrichment refers to one by id.

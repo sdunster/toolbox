@@ -594,6 +594,62 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn put_household_receipt(&self, _r: &db::HouseholdReceipt) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn get_household_receipts<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdReceipt>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_receipts_by_txn(
+        &self,
+        _txn_id: &str,
+    ) -> db::Result<Vec<db::HouseholdReceipt>> {
+        Self::unsupported()
+    }
+
+    async fn update_household_receipt_details(
+        &self,
+        _id: &str,
+        _details: &db::ReceiptDetails,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn remove_household_receipt(&self, _id: &str, _removed_at: u64) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn set_household_receipt_items(
+        &self,
+        _receipt: &db::HouseholdReceipt,
+        _items: &[db::HouseholdReceiptItem],
+        _total_cents: i64,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn get_household_receipt_items<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdReceiptItem>>> {
+        Self::unsupported()
+    }
+
+    async fn search_household_receipt_items(
+        &self,
+        _instance_id: &str,
+        _from: &str,
+        _to: &str,
+        _tokens: &[String],
+    ) -> db::Result<Vec<db::HouseholdReceiptItem>> {
+        Self::unsupported()
+    }
+
     async fn put_household_fx_rates(
         &self,
         _instance_id: &str,

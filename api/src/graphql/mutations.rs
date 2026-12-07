@@ -42,6 +42,10 @@ use super::household::{
     HouseholdMerchant, HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
     HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction,
 };
+use super::household_receipts::{
+    self as hr, HouseholdItemGroupInput, HouseholdItemSplitResult, HouseholdReceipt,
+    HouseholdReceiptDetailsInput, HouseholdReceiptItemInput, HouseholdReceiptUpload,
+};
 use super::query::{
     ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
     Client, ClientInput, CreateProjectInput, CreatedApiToken, Expense, ExpenseInput,
@@ -4979,6 +4983,173 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             instance_id.as_str(),
             txn_id.as_str(),
             &parts,
+            confidence,
+        )
+        .await
+    }
+
+    /// Mint a presigned PUT for a receipt's file, at
+    /// `household-receipts/{instanceId}/{random}/{filename}`. PUT the file
+    /// there with the same `Content-Type`, then call
+    /// `attachHouseholdReceipt` with the returned key. A PDF, an image
+    /// (JPEG, PNG, WebP, GIF, HEIC) or an emailed receipt (text, HTML, the
+    /// message); at most 20 MB. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_receipt_upload(
+        &self,
+        instance_id: ID,
+        txn_id: ID,
+        filename: String,
+        content_type: String,
+    ) -> Result<HouseholdReceiptUpload> {
+        hr::create_upload(
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            &filename,
+            &content_type,
+        )
+        .await
+    }
+
+    /// Record a receipt on a transaction — imported or provisional: a file
+    /// uploaded to a `key` from `createHouseholdReceiptUpload` (with its
+    /// `contentType`), what the receipt says (`details`), or both; one of
+    /// the two is required. At most 10 a transaction. Refused (`FORBIDDEN`)
+    /// for a key outside this household, a file that isn't there yet, or
+    /// one over 20 MB. The file is kept for good. Member; refuses another
+    /// kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn attach_household_receipt(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        key: Option<String>,
+        content_type: Option<String>,
+        details: Option<HouseholdReceiptDetailsInput>,
+    ) -> Result<HouseholdReceipt> {
+        hr::attach(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            key.as_deref(),
+            content_type.as_deref(),
+            details.as_ref(),
+        )
+        .await
+    }
+
+    /// The same in one call for a small file: `contentBase64` is the file
+    /// itself, at most 3 MB decoded. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_household_receipt(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        filename: String,
+        content_type: String,
+        content_base64: String,
+        details: Option<HouseholdReceiptDetailsInput>,
+    ) -> Result<HouseholdReceipt> {
+        hr::upload_inline(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            &filename,
+            &content_type,
+            &content_base64,
+            details.as_ref(),
+        )
+        .await
+    }
+
+    /// Replace what a receipt says (a full replace: a part left out is
+    /// removed). Its total can't change while it has items. Member;
+    /// refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn update_household_receipt(
+        &self,
+        instance_id: ID,
+        receipt_id: ID,
+        details: HouseholdReceiptDetailsInput,
+    ) -> Result<HouseholdReceipt> {
+        hr::update_details(
+            &*self.app,
+            instance_id.as_str(),
+            receipt_id.as_str(),
+            &details,
+        )
+        .await
+    }
+
+    /// Take a receipt off its transaction. Nothing is deleted: the row and
+    /// the file are kept, out of every listing and search. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn remove_household_receipt(&self, instance_id: ID, receipt_id: ID) -> Result<bool> {
+        hr::remove(&*self.app, instance_id.as_str(), receipt_id.as_str()).await
+    }
+
+    /// Replace a receipt's item list: every line that makes up its total,
+    /// in order. The lines must add up to `totalCents` exactly (a discount
+    /// is a negative line; tax, a tip or a surcharge is a line only when
+    /// it is added on top), and that becomes the receipt's total. At most
+    /// 200 lines. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn set_household_receipt_items(
+        &self,
+        instance_id: ID,
+        receipt_id: ID,
+        items: Vec<HouseholdReceiptItemInput>,
+        total_cents: i64,
+    ) -> Result<HouseholdReceipt> {
+        hr::set_items(
+            &*self.app,
+            instance_id.as_str(),
+            receipt_id.as_str(),
+            &items,
+            total_cents,
+        )
+        .await
+    }
+
+    /// Split a transaction by the lines of one of its receipts: each group
+    /// of lines becomes a part carrying the group's values, and the product
+    /// lines no group names become one more part with the transaction's
+    /// own. Lines that aren't products (tax, a tip, a discount, shipping)
+    /// are shared over the products in proportion unless a group names
+    /// them. The parts add up to the transaction's amount exactly; where
+    /// the receipt's total differs from it, they are scaled to it only
+    /// with `allowScaling`. Otherwise exactly `splitHouseholdTransaction`:
+    /// a proposal with a confidence, leaving a confirmed split alone.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    #[allow(clippy::too_many_arguments)]
+    async fn split_household_transaction_by_items(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        receipt_id: ID,
+        groups: Vec<HouseholdItemGroupInput>,
+        remainder_note: Option<String>,
+        #[graphql(default = false)] allow_scaling: bool,
+        confidence: i32,
+    ) -> Result<HouseholdItemSplitResult> {
+        hr::split_by_items(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            receipt_id.as_str(),
+            &groups,
+            remainder_note.as_deref(),
+            allow_scaling,
             confidence,
         )
         .await

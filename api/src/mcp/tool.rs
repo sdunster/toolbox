@@ -61,6 +61,10 @@ where
 #[derive(Debug)]
 pub enum ToolOutcome {
     Ok(Value),
+    /// Data plus further content blocks after its text (an image, an
+    /// embedded file) — what a tool that returns a file itself uses. The
+    /// blocks are in `content` only, never in `structuredContent`.
+    OkWithContent(Value, Vec<Value>),
     Error(Vec<String>),
 }
 
@@ -71,6 +75,16 @@ impl ToolOutcome {
                 let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
                 json!({
                     "content": [{ "type": "text", "text": text }],
+                    "structuredContent": data,
+                    "isError": false,
+                })
+            }
+            ToolOutcome::OkWithContent(data, blocks) => {
+                let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                let mut content = vec![json!({ "type": "text", "text": text })];
+                content.extend(blocks);
+                json!({
+                    "content": content,
                     "structuredContent": data,
                     "isError": false,
                 })

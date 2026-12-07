@@ -27,6 +27,7 @@ pub mod dataloader;
 pub mod error;
 pub mod finance;
 pub mod household;
+pub mod household_receipts;
 pub mod mutations;
 pub mod pagination;
 pub mod query;

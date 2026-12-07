@@ -41,6 +41,12 @@
 #                                                   (createExpenseReceiptUpload)
 #                                                   — kept, like the PDFs:
 #                                                   it backs a tax claim.
+#   household-receipts/{instance_id}/{nanoid}/{filename}
+#                                                   a household transaction's
+#                                                   receipt
+#                                                   (createHouseholdReceiptUpload,
+#                                                   uploadHouseholdReceipt) —
+#                                                   kept for good.
 
 resource "aws_s3_bucket" "mail" {
   bucket = "toolbox-mail-${var.aws_account_id}"

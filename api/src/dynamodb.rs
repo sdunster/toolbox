@@ -739,6 +739,76 @@ impl TryInto<db::HouseholdEnrichmentEvent> for Item {
     }
 }
 
+impl TryInto<db::HouseholdReceipt> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdReceipt, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdReceipt missing {f}");
+        let file = match self.string_field("s3_key")? {
+            Some(s3_key) => Some(db::ReceiptFile {
+                s3_key,
+                filename: self.string_field("filename")?.unwrap_or_default(),
+                content_type: self.string_field("content_type")?.unwrap_or_default(),
+                size: self.i64_field("size")?.unwrap_or(0) as u64,
+            }),
+            None => None,
+        };
+        Ok(db::HouseholdReceipt {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            txn_id: self.string_field("txn_id")?.ok_or_else(|| need("txn_id"))?,
+            file,
+            details: db::ReceiptDetails {
+                text: self.string_field("text")?,
+                merchant_name: self.string_field("merchant_name")?,
+                purchased_on: self.string_field("purchased_on")?,
+                total_cents: self.i64_field("total_cents")?,
+                currency: self.string_field("currency")?,
+            },
+            item_count: self.i64_field("item_count")?.unwrap_or(0) as u32,
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+            updated_at: self
+                .i64_field("updated_at")?
+                .ok_or_else(|| need("updated_at"))? as u64,
+            created_by_user_id: self.string_field("created_by_user_id")?,
+            removed_at: self.i64_field("removed_at")?.map(|v| v as u64),
+            origin_txn_id: self.string_field("origin_txn_id")?,
+        })
+    }
+}
+
+impl TryInto<db::HouseholdReceiptItem> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdReceiptItem, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdReceiptItem missing {f}");
+        let kind = self.string_field("kind")?.ok_or_else(|| need("kind"))?;
+        Ok(db::HouseholdReceiptItem {
+            id: self.id()?,
+            instance_id: self
+                .string_field("instance_id")?
+                .ok_or_else(|| need("instance_id"))?,
+            receipt_id: self
+                .string_field("receipt_id")?
+                .ok_or_else(|| need("receipt_id"))?,
+            line: self.i64_field("line")?.ok_or_else(|| need("line"))? as u32,
+            date: self.string_field("date")?.ok_or_else(|| need("date"))?,
+            kind: db::ReceiptLineKind::parse(&kind)
+                .ok_or_else(|| anyhow!("unrecognized receipt line kind: {kind}"))?,
+            name: self.string_field("name")?.ok_or_else(|| need("name"))?,
+            name_norm: self.string_field("name_norm")?.unwrap_or_default(),
+            quantity_hundredths: self.i64_field("quantity_hundredths")?,
+            unit: self.string_field("unit")?,
+            unit_price_cents: self.i64_field("unit_price_cents")?,
+            amount_cents: self
+                .i64_field("amount_cents")?
+                .ok_or_else(|| need("amount_cents"))?,
+        })
+    }
+}
+
 impl TryInto<db::HouseholdBalanceCheck> for Item {
     type Error = HydrationError;
     fn try_into(self) -> Result<db::HouseholdBalanceCheck, Self::Error> {
@@ -1881,6 +1951,53 @@ fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
     item
 }
 
+/// A receipt's details as `(name, placeholder, value)` for a full replace:
+/// an absent part is an absent attribute. `text` is aliased (a reserved
+/// word).
+fn receipt_detail_attributes(
+    d: &db::ReceiptDetails,
+) -> Vec<(&'static str, &'static str, Option<AttributeValue>)> {
+    let s = |v: &Option<String>| v.as_ref().map(|v| AttributeValue::S(v.clone()));
+    vec![
+        ("#text", ":text", s(&d.text)),
+        ("merchant_name", ":merchant_name", s(&d.merchant_name)),
+        ("purchased_on", ":purchased_on", s(&d.purchased_on)),
+        (
+            "total_cents",
+            ":total_cents",
+            d.total_cents.map(|v| AttributeValue::N(v.to_string())),
+        ),
+        ("currency", ":currency", s(&d.currency)),
+    ]
+}
+
+fn household_receipt_item_item(i: &db::HouseholdReceiptItem) -> HashMap<String, AttributeValue> {
+    let str_ = |v: &str| AttributeValue::S(v.to_string());
+    let num = |v: i64| AttributeValue::N(v.to_string());
+    let mut item = HashMap::from([
+        ("id".to_string(), str_(&i.id)),
+        ("instance_id".to_string(), str_(&i.instance_id)),
+        ("receipt_id".to_string(), str_(&i.receipt_id)),
+        ("line".to_string(), num(i.line.into())),
+        ("date".to_string(), str_(&i.date)),
+        ("date_key".to_string(), str_(&i.date_key())),
+        ("kind".to_string(), str_(i.kind.as_str())),
+        ("name".to_string(), str_(&i.name)),
+        ("name_norm".to_string(), str_(&i.name_norm)),
+        ("amount_cents".to_string(), num(i.amount_cents)),
+    ]);
+    if let Some(q) = i.quantity_hundredths {
+        item.insert("quantity_hundredths".to_string(), num(q));
+    }
+    if let Some(u) = &i.unit {
+        item.insert("unit".to_string(), str_(u));
+    }
+    if let Some(p) = i.unit_price_cents {
+        item.insert("unit_price_cents".to_string(), num(p));
+    }
+    item
+}
+
 /// `household_txn.spread_end`: the last day any spread of the transaction
 /// covers, present only while it has one — the sort key of the sparse
 /// `instance_id-spread_end-index`. Written by every enrichment write.
@@ -1926,6 +2043,7 @@ fn unaliased(name: &str) -> &str {
         "#n" => "name",
         "#k" => "kind",
         "#st" => "status",
+        "#text" => "text",
         other => other,
     }
 }
@@ -5277,6 +5395,190 @@ impl db::Handler for Handler {
             .await
             .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
         Ok(())
+    }
+
+    // ── household receipts ────────────────────────────────────────────────
+
+    async fn put_household_receipt(&self, r: &db::HouseholdReceipt) -> db::Result<()> {
+        self.ensure_writable()?;
+        let s = |v: &str| Some(AttributeValue::S(v.to_string()));
+        let mut attrs = vec![("txn_id", ":txn_id", s(&r.txn_id))];
+        attrs.extend(receipt_detail_attributes(&r.details));
+        if let Some(f) = &r.file {
+            attrs.push(("s3_key", ":s3_key", s(&f.s3_key)));
+            attrs.push(("filename", ":filename", s(&f.filename)));
+            attrs.push(("content_type", ":content_type", s(&f.content_type)));
+            attrs.push(("size", ":size", Some(AttributeValue::N(f.size.to_string()))));
+        }
+        attrs.push((
+            "created_by_user_id",
+            ":created_by",
+            r.created_by_user_id.as_deref().and_then(s),
+        ));
+        attrs.push((
+            "origin_txn_id",
+            ":origin",
+            r.origin_txn_id.as_deref().and_then(s),
+        ));
+        let item = self.new_row_item(&r.id, &r.instance_id, r.created_at, attrs);
+        self.put_new_row("household_receipt", "put_household_receipt", item)
+            .await
+    }
+
+    async fn get_household_receipts<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdReceipt>>> {
+        self.get_records_consistent("household_receipt", ids).await
+    }
+
+    async fn list_household_receipts_by_txn(
+        &self,
+        txn_id: &str,
+    ) -> db::Result<Vec<db::HouseholdReceipt>> {
+        let mut receipts: Vec<db::HouseholdReceipt> =
+            query_all("list_household_receipts_by_txn", || {
+                self.client
+                    .query()
+                    .table_name(self.table_name("household_receipt"))
+                    .index_name("txn_id-index")
+                    .key_condition_expression("txn_id = :txn_id")
+                    .expression_attribute_values(":txn_id", AttributeValue::S(txn_id.to_string()))
+            })
+            .await?;
+        receipts.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(receipts)
+    }
+
+    async fn update_household_receipt_details(
+        &self,
+        id: &str,
+        details: &db::ReceiptDetails,
+    ) -> db::Result<()> {
+        self.replace_row_attributes(
+            "household_receipt",
+            "update_household_receipt_details",
+            id,
+            "HouseholdReceipt",
+            receipt_detail_attributes(details),
+        )
+        .await
+    }
+
+    async fn remove_household_receipt(&self, id: &str, removed_at: u64) -> db::Result<()> {
+        self.ensure_writable()?;
+        let resp = self
+            .client
+            .update_item()
+            .table_name(self.table_name("household_receipt"))
+            .key("id", AttributeValue::S(id.to_string()))
+            .condition_expression("attribute_exists(id)")
+            .update_expression("SET removed_at = if_not_exists(removed_at, :at)")
+            .expression_attribute_values(":at", AttributeValue::N(removed_at.to_string()))
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| map_update_err(e, format!("HouseholdReceipt {id}")))?;
+        record_capacity(
+            "remove_household_receipt",
+            resp.consumed_capacity(),
+            CapKind::Write,
+        );
+        Ok(())
+    }
+
+    async fn set_household_receipt_items(
+        &self,
+        receipt: &db::HouseholdReceipt,
+        items: &[db::HouseholdReceiptItem],
+        total_cents: i64,
+    ) -> db::Result<()> {
+        self.ensure_writable()?;
+        self.batch_put_items(
+            "household_receipt_item",
+            "set_household_receipt_items",
+            items.iter().map(household_receipt_item_item).collect(),
+        )
+        .await?;
+        for line in (items.len() as u32 + 1)..=receipt.item_count {
+            self.client
+                .delete_item()
+                .table_name(self.table_name("household_receipt_item"))
+                .key(
+                    "id",
+                    AttributeValue::S(db::HouseholdReceiptItem::id_for(&receipt.id, line)),
+                )
+                .send()
+                .await
+                .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        }
+        let resp = self
+            .client
+            .update_item()
+            .table_name(self.table_name("household_receipt"))
+            .key("id", AttributeValue::S(receipt.id.clone()))
+            .condition_expression("attribute_exists(id)")
+            .update_expression(
+                "SET item_count = :n, total_cents = :total, updated_at = :updated_at",
+            )
+            .expression_attribute_values(":n", AttributeValue::N(items.len().to_string()))
+            .expression_attribute_values(":total", AttributeValue::N(total_cents.to_string()))
+            .expression_attribute_values(
+                ":updated_at",
+                AttributeValue::N(crate::clock::now_sec().to_string()),
+            )
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| map_update_err(e, format!("HouseholdReceipt {}", receipt.id)))?;
+        record_capacity(
+            "set_household_receipt_items",
+            resp.consumed_capacity(),
+            CapKind::Write,
+        );
+        Ok(())
+    }
+
+    async fn get_household_receipt_items<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdReceiptItem>>> {
+        self.get_records_consistent("household_receipt_item", ids)
+            .await
+    }
+
+    async fn search_household_receipt_items(
+        &self,
+        instance_id: &str,
+        from: &str,
+        to: &str,
+        tokens: &[String],
+    ) -> db::Result<Vec<db::HouseholdReceiptItem>> {
+        let filter = (0..tokens.len())
+            .map(|i| format!("contains(name_norm, :t{i})"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        // `{to}~` sorts after every `{to}#…`.
+        let hi = format!("{to}~");
+        query_all("search_household_receipt_items", || {
+            let mut q = self
+                .client
+                .query()
+                .table_name(self.table_name("household_receipt_item"))
+                .index_name("instance_id-date_key-index")
+                .key_condition_expression("instance_id = :i AND date_key BETWEEN :lo AND :hi")
+                .expression_attribute_values(":i", AttributeValue::S(instance_id.to_string()))
+                .expression_attribute_values(":lo", AttributeValue::S(from.to_string()))
+                .expression_attribute_values(":hi", AttributeValue::S(hi.clone()));
+            if !filter.is_empty() {
+                q = q.filter_expression(filter.clone());
+            }
+            for (i, t) in tokens.iter().enumerate() {
+                q = q.expression_attribute_values(format!(":t{i}"), AttributeValue::S(t.clone()));
+            }
+            q
+        })
+        .await
     }
 
     // ── household_fx_rate ─────────────────────────────────────────────────

@@ -39,6 +39,12 @@
 //!   expense's receipt, uploaded straight to its final key by a presigned
 //!   PUT (`createExpenseReceiptUpload`) and recorded by
 //!   `attachExpenseReceipt`. Kept, like the PDFs.
+//! - `household-receipts/{instance_id}/{nanoid}/{filename}` — a household
+//!   transaction's receipt (`createHouseholdReceiptUpload` then
+//!   `attachHouseholdReceipt`, or `uploadHouseholdReceipt` for a small one
+//!   sent inline). Per instance, not per transaction: the receipt row
+//!   moves when a provisional transaction is matched, the file doesn't.
+//!   Kept for good, even once the receipt is removed.
 //!
 //! One thing lives in a **second, public bucket** instead (`EMAIL_ASSETS_BUCKET`,
 //! served by the web CloudFront distribution under `/email-assets/*`):

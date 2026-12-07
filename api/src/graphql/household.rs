@@ -300,7 +300,10 @@ impl<A: App + HasDb + Send + Sync + 'static> HouseholdAccount<A> {
 /// The instance, refused unless it's a household one: `NOT_FOUND` when
 /// missing, a validation error for another kind (`require_instance_kind`).
 /// The caller's `Member` guard has already run.
-async fn household_instance<A: App + HasDb>(app: &A, instance_id: &str) -> Result<db::Instance> {
+pub(super) async fn household_instance<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<db::Instance> {
     let instance = app
         .db()
         .get_instances(&[instance_id])
@@ -2291,7 +2294,7 @@ async fn write_enrichment<A: App + HasDb>(
     .into())
 }
 
-fn caller_user_id<'a>(ctx: &'a Context<'_>) -> Option<&'a str> {
+pub(super) fn caller_user_id<'a>(ctx: &'a Context<'_>) -> Option<&'a str> {
     match ctx.data_opt::<AuthInfo>() {
         Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
         _ => None,
@@ -2785,7 +2788,7 @@ const MAX_SUGGESTION_LIMIT: i32 = 200;
 
 /// A live (not superseded-checked) transaction of `instance`, `NOT_FOUND`
 /// when it's missing or another instance's.
-async fn instance_txn<A: App + HasDb>(
+pub(super) async fn instance_txn<A: App + HasDb>(
     app: &A,
     instance: &db::Instance,
     id: &str,

@@ -217,7 +217,7 @@ fn is_verbose(arguments: &Value) -> bool {
 /// unless the caller asked for `verbose`. A backfill writes thousands of
 /// rows, and echoing each one back (about 1 KB) is most of what it costs an
 /// AI client.
-fn written_txn_fields(arguments: &Value) -> &'static str {
+pub(super) fn written_txn_fields(arguments: &Value) -> &'static str {
     if is_verbose(arguments) {
         TXN_FIELDS
     } else {
@@ -225,7 +225,7 @@ fn written_txn_fields(arguments: &Value) -> &'static str {
     }
 }
 
-fn verbose_prop() -> Value {
+pub(super) fn verbose_prop() -> Value {
     json!({ "type": "boolean", "default": false, "description": "Return each transaction \
         in full. By default only its `id` comes back (with applied/skipped/changed), which is \
         what you want when working through many." })
@@ -385,7 +385,7 @@ fn link_result_schema() -> Value {
 }
 
 /// The enrichment values a proposal or a confirmation may set.
-fn enrichment_props() -> serde_json::Map<String, Value> {
+pub(super) fn enrichment_props() -> serde_json::Map<String, Value> {
     let props = json!({
         "txnId": { "type": "string" },
         "kind": { "type": "string", "enum": TXN_KINDS, "description": "What it is for \
@@ -439,7 +439,7 @@ fn spread_prop() -> Value {
         } })
 }
 
-fn enrichment_result_schema() -> Value {
+pub(super) fn enrichment_result_schema() -> Value {
     let fields =
         json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } });
     json!({ "type": "array", "items": { "type": "object", "properties": {

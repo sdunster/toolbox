@@ -15,6 +15,7 @@ pub mod import;
 pub mod links;
 pub mod nab;
 pub mod ofx;
+pub mod receipt;
 pub mod rules;
 pub mod spread;
 pub mod statement;
