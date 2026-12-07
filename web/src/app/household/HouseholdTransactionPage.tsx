@@ -14,8 +14,10 @@ import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import {
   audEquivalentCents,
+  daysInclusive,
   KIND_LABELS,
   sourceLabel,
+  spreadLabel,
   txnPath,
 } from "../../lib/household";
 
@@ -43,6 +45,10 @@ const householdTransactionPageQuery = graphql`
       essential
       business
       eventId
+      spread {
+        from
+        to
+      }
       transferTxnId
       refundOfTxnId
       refundedByTxnIds
@@ -55,6 +61,10 @@ const householdTransactionPageQuery = graphql`
         beneficiaryPersonId
         business
         eventId
+        spread {
+          from
+          to
+        }
       }
       financeLink {
         kind
@@ -113,6 +123,7 @@ const FIELD_LABELS: Record<string, string> = {
   REFUND: "Refund link",
   SPLITS: "Split",
   FINANCE: "Finance link",
+  SPREAD: "Spread",
 };
 
 const ACTION_LABELS: Record<string, string> = {
@@ -491,6 +502,19 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
               "Business",
               t.business ? "Yes — the business’s, not the household’s" : null,
             ],
+            [
+              "Spread",
+              t.spread && (
+                <>
+                  {t.spread.from} to {t.spread.to}
+                  <span className="block text-ink-muted">
+                    {spreadLabel(t.spread, t.postedDate)}: counted over these{" "}
+                    {daysInclusive(t.spread.from, t.spread.to)} days, not on the
+                    day it was paid.
+                  </span>
+                </>
+              ),
+            ],
             ["Tags", t.tags.map((tag) => `#${tag}`).join(" ")],
           ]}
         />
@@ -557,6 +581,8 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
                         s.eventId &&
                           `event ${eventName.get(s.eventId) ?? s.eventId}`,
                         s.business && "business",
+                        s.spread &&
+                          `spread over ${s.spread.from} to ${s.spread.to}`,
                       ]
                         .filter(Boolean)
                         .join(" · ")}

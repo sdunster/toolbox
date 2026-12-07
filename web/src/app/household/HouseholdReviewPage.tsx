@@ -27,6 +27,7 @@ import {
   audEquivalentCents,
   isoDaysAgo,
   KIND_LABELS,
+  spreadLabel,
   txnPath,
   type FxRate,
 } from "../../lib/household";
@@ -115,6 +116,7 @@ function Meaning({ t, names }: { t: Txn; names: Names }) {
       ? `For ${names.person.get(t.beneficiaryPersonId) ?? t.beneficiaryPersonId}`
       : null,
     t.eventId ? `Event: ${names.event.get(t.eventId) ?? t.eventId}` : null,
+    t.spread ? spreadLabel(t.spread, t.postedDate) : null,
     t.business ? "Business" : null,
     t.essential === true ? "Essential" : null,
     t.essential === false ? "Discretionary" : null,
@@ -345,6 +347,11 @@ function TxnDetails({ t }: { t: Txn }) {
   return (
     <div className="mt-1 flex flex-col gap-0.5">
       {bank.length > 0 && <span className={detail}>{bank.join(" · ")}</span>}
+      {t.spread && (
+        <span className={detail}>
+          Counted over {t.spread.from} to {t.spread.to}
+        </span>
+      )}
       {t.transferTxnId && (
         <Linked
           label={t.amountCents < 0 ? "Transfer to" : "Transfer from"}

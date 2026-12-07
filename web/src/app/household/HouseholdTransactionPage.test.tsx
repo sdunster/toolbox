@@ -48,6 +48,7 @@ function txn(over: Record<string, unknown> = {}) {
     essential: null,
     business: null,
     eventId: "ev-1",
+    spread: { from: "2026-01-05", to: "2027-01-04" },
     transferTxnId: null,
     refundOfTxnId: null,
     refundedByTxnIds: ["r1"],
@@ -190,6 +191,10 @@ describe("HouseholdTransactionPage", () => {
       "/app/household/explore?period=24m&event=ev-1",
     );
     expect(event.closest("dd")).toHaveTextContent("Everything in March");
+    // What it covers, when that is more than the day it was paid.
+    const spread = screen.getByText(/counted over these 365 days/);
+    expect(spread).toHaveTextContent("Spread over the 12 months from payment");
+    expect(spread.closest("dd")).toHaveTextContent("2026-01-05 to 2027-01-04");
     // Who set each field.
     expect(screen.getByText("a rule (Hotels)")).toBeInTheDocument();
     expect(screen.getByText("Not yet")).toBeInTheDocument();

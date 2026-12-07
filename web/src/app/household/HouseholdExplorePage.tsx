@@ -7,7 +7,12 @@ import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
-import { isoDaysAgo, KIND_LABELS, txnPath } from "../../lib/household";
+import {
+  daysInclusive,
+  isoDaysAgo,
+  KIND_LABELS,
+  txnPath,
+} from "../../lib/household";
 import {
   axisLabel,
   axisTicks,
@@ -17,6 +22,7 @@ import {
   filterLines,
   groupBy,
   lineAmount,
+  lineKey,
   monthLabel,
   monthsBetween,
   monthShortLabel,
@@ -24,6 +30,7 @@ import {
   NONE,
   PERIODS,
   periodRange,
+  spreadInCents,
   wholeDollars,
   type Dimension,
   type ExploreFilters,
@@ -38,10 +45,24 @@ const householdExplorePageQuery = graphql`
     $instanceId: ID!
     $from: String!
     $to: String!
+    $basis: HouseholdSpendingBasis!
   ) @throwOnFieldError {
-    householdSpendingLines(instanceId: $instanceId, from: $from, to: $to) {
+    householdSpendingLines(
+      instanceId: $instanceId
+      from: $from
+      to: $to
+      basis: $basis
+    ) {
+      spreadOutCents
       lines {
         part
+        date
+        spread {
+          from
+          to
+          until
+          wholeAmountCents
+        }
         amountCents
         kind
         category
@@ -103,6 +124,9 @@ const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
 const td = "px-3 py-2 align-top text-sm text-ink";
 const linkButton =
   "text-sm text-accent underline-offset-2 hover:underline focus-visible:underline";
+
+/** When a payment that covers a period is counted. */
+type Basis = "SPREAD" | "PAID";
 
 function isPeriod(id: string | null): id is PeriodId {
   return PERIODS.some((p) => p.id === id);
@@ -520,7 +544,16 @@ function toLine(l: ApiLine): ExploreLine {
   return {
     txnId: l.transaction.id,
     part: l.part ?? null,
-    date: l.transaction.postedDate,
+    date: l.date,
+    paidDate: l.transaction.postedDate,
+    spread: l.spread
+      ? {
+          from: l.spread.from,
+          to: l.spread.to,
+          until: l.spread.until,
+          wholeCents: l.spread.wholeAmountCents,
+        }
+      : null,
     cents: l.amountCents,
     kind: l.kind ?? null,
     category: l.category ?? null,
@@ -536,6 +569,7 @@ function toLine(l: ApiLine): ExploreLine {
 function Content({
   instanceId,
   period,
+  basis,
   filters,
   setParam,
   setFilters,
@@ -543,6 +577,7 @@ function Content({
 }: {
   instanceId: string;
   period: PeriodId;
+  basis: Basis;
   filters: ExploreFilters;
   setParam: (key: Dimension | "kind", value: string | undefined) => void;
   /** Several filters in one step; `undefined` removes one. */
@@ -555,7 +590,7 @@ function Content({
   const range = periodRange(period, today);
   const data = useRetryableLazyLoadQuery<HouseholdExplorePageQuery>(
     householdExplorePageQuery,
-    { instanceId, ...range },
+    { instanceId, ...range, basis },
     { fetchPolicy: "store-and-network" },
   );
   const [shown, setShown] = useState(PAGE);
@@ -700,8 +735,12 @@ function Content({
     }),
   ];
   const txnByLine = new Map(
-    apiLines.map((l) => [`${l.transaction.id}#${l.part ?? ""}`, l]),
+    apiLines.map((l) => [l.transaction.id, l.transaction]),
   );
+  // What the spreads moved across the period's edges, so a total can be
+  // read knowing it.
+  const spreadIn = spreadInCents(lines, range.from, range.to);
+  const spreadOut = data.householdSpendingLines.spreadOutCents;
   const table = [...matching].sort(
     (a, b) => b.date.localeCompare(a.date) || a.cents - b.cents,
   );
@@ -796,6 +835,22 @@ function Content({
                   u.count === 1 ? "line has" : "lines have"
                 } no exchange rate (${formatCents(u.amountCents)} ${u.currency})`,
             ),
+          ]
+            .filter(Boolean)
+            .join("; ")}
+          .
+        </p>
+      )}
+
+      {(spreadIn !== 0 || spreadOut !== 0) && (
+        <p className="text-sm text-ink-muted">
+          Payments that cover a period are counted over its days, not when they
+          were paid:{" "}
+          {[
+            spreadIn !== 0 &&
+              `${wholeDollars(spreadIn)} of this spending was paid outside these dates`,
+            spreadOut !== 0 &&
+              `${wholeDollars(spreadOut)} paid within them is counted outside`,
           ]
             .filter(Boolean)
             .join("; ")}
@@ -1129,7 +1184,7 @@ function Content({
         <p className="text-sm text-ink-muted">
           {table.length} {table.length === 1 ? "line" : "lines"} behind the
           figures above, newest first, in AUD. A split transaction is one line
-          per part.
+          per part, and a payment spread over a period one line per month.
         </p>
         {table.length > 0 && (
           <div className="overflow-x-auto rounded-lg border border-line">
@@ -1154,10 +1209,9 @@ function Content({
               </thead>
               <tbody className="divide-y divide-line-faint">
                 {table.slice(0, shown).map((l) => {
-                  const api = txnByLine.get(`${l.txnId}#${l.part ?? ""}`);
-                  const t = api?.transaction;
+                  const t = txnByLine.get(l.txnId);
                   return (
-                    <tr key={`${l.txnId}#${l.part ?? ""}`}>
+                    <tr key={lineKey(l)}>
                       <td className={`${td} whitespace-nowrap`}>{l.date}</td>
                       <td className={td}>
                         <Link to={txnPath(l.txnId)} className={linkButton}>
@@ -1166,6 +1220,15 @@ function Content({
                         {l.part !== null && (
                           <span className="ml-2 text-xs text-ink-muted">
                             part {l.part + 1} of a split
+                          </span>
+                        )}
+                        {l.spread && (
+                          <span className="block text-xs text-ink-muted">
+                            {daysInclusive(l.date, l.spread.until)} of the{" "}
+                            {daysInclusive(l.spread.from, l.spread.to)} days
+                            that {formatCents(l.spread.wholeCents)} paid on{" "}
+                            {l.paidDate} covers ({l.spread.from} to{" "}
+                            {l.spread.to})
                           </span>
                         )}
                       </td>
@@ -1196,11 +1259,14 @@ function Content({
                         className={`${td} text-right whitespace-nowrap tabular-nums`}
                       >
                         {formatCents(l.cents)}
-                        {t && t.currency !== "AUD" && l.part === null && (
-                          <span className="block text-xs text-ink-muted">
-                            {formatCents(t.amountCents)} {t.currency}
-                          </span>
-                        )}
+                        {t &&
+                          t.currency !== "AUD" &&
+                          l.part === null &&
+                          !l.spread && (
+                            <span className="block text-xs text-ink-muted">
+                              {formatCents(t.amountCents)} {t.currency}
+                            </span>
+                          )}
                       </td>
                     </tr>
                   );
@@ -1237,6 +1303,7 @@ export function HouseholdExplorePage() {
   const [params, setParams] = useSearchParams();
   const periodParam = params.get("period");
   const period: PeriodId = isPeriod(periodParam) ? periodParam : "12m";
+  const basis: Basis = params.get("basis") === "paid" ? "PAID" : "SPREAD";
   const filters: ExploreFilters = {};
   for (const d of DIMENSIONS) {
     const v = params.get(d);
@@ -1272,7 +1339,13 @@ export function HouseholdExplorePage() {
     );
   };
   const clearFilters = () => {
-    setParams(period === "12m" ? {} : { period }, { replace: true });
+    setParams(
+      {
+        ...(period === "12m" ? {} : { period }),
+        ...(basis === "PAID" ? { basis: "paid" } : {}),
+      },
+      { replace: true },
+    );
   };
 
   return (
@@ -1287,38 +1360,58 @@ export function HouseholdExplorePage() {
                 rest of the page; click it again to let go.
               </p>
             </div>
-            <label className="flex items-center gap-2 text-sm text-ink-muted">
-              Period
-              <select
-                value={period}
-                onChange={(e) => {
-                  setParams(
-                    (prev) => {
-                      const next = new URLSearchParams(prev);
-                      next.set("period", e.target.value);
-                      // A month outside the new period would match nothing.
-                      next.delete("month");
-                      return next;
-                    },
-                    { replace: true },
-                  );
-                }}
-                className="rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink"
-              >
-                {PERIODS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-sm text-ink-muted">
+                Count
+                <select
+                  value={basis}
+                  onChange={(e) => {
+                    setParam(
+                      "basis",
+                      e.target.value === "PAID" ? "paid" : undefined,
+                    );
+                  }}
+                  title="A payment that covers a period — a year's insurance — can be counted over those days, or all on the day it was paid"
+                  className="rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink"
+                >
+                  <option value="SPREAD">Over the period covered</option>
+                  <option value="PAID">When paid</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-2 text-sm text-ink-muted">
+                Period
+                <select
+                  value={period}
+                  onChange={(e) => {
+                    setParams(
+                      (prev) => {
+                        const next = new URLSearchParams(prev);
+                        next.set("period", e.target.value);
+                        // A month outside the new period would match nothing.
+                        next.delete("month");
+                        return next;
+                      },
+                      { replace: true },
+                    );
+                  }}
+                  className="rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink"
+                >
+                  {PERIODS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
           </div>
           <RelayErrorBoundary canRetry>
             <Suspense fallback={<LoadingIndicator />}>
               <Content
-                key={`${instance.id}:${period}`}
+                key={`${instance.id}:${period}:${basis}`}
                 instanceId={instance.id}
                 period={period}
+                basis={basis}
                 filters={filters}
                 setParam={setParam}
                 setFilters={setFilters}

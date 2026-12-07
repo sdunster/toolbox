@@ -21,6 +21,7 @@ function txn(over: Partial<ReviewTxn> & { id: string }): ReviewTxn {
     essential: null,
     business: null,
     eventId: null,
+    spread: null,
     transferTxnId: null,
     refundOfTxnId: null,
     splits: [],
@@ -73,6 +74,7 @@ describe("reviewGroupKey", () => {
       txn({ id: "b", merchantId: "m1" }),
       txn({ id: "b", eventId: "ev1" }),
       txn({ id: "b", essential: false }),
+      txn({ id: "b", spread: { from: "2026-01-05", to: "2027-01-04" } }),
       txn({ id: "b", transferTxnId: "t9" }),
       txn({ id: "b", financeLink: { kind: "EXPENSE" } }),
       txn({ id: "b", currency: "USD" }),
@@ -80,6 +82,20 @@ describe("reviewGroupKey", () => {
     ]) {
       expect(reviewGroupKey(other)).not.toBe(base);
     }
+    // Spread the same way from their own dates, two payments are one group.
+    expect(
+      reviewGroupKey(
+        txn({ id: "a", spread: { from: "2026-01-05", to: "2027-01-04" } }),
+      ),
+    ).toBe(
+      reviewGroupKey(
+        txn({
+          id: "b",
+          postedDate: "2025-03-01",
+          spread: { from: "2025-03-01", to: "2026-02-28" },
+        }),
+      ),
+    );
     // Two splits never share a group, even with the same values.
     expect(reviewGroupKey(txn({ id: "b", splits: [{}] }))).not.toBe(
       reviewGroupKey(txn({ id: "c", splits: [{}] })),

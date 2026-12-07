@@ -69,3 +69,44 @@ export function audEquivalentCents(
   if (!Number.isFinite(rate) || rate <= 0) return null;
   return Math.round(amountCents / rate);
 }
+
+/** The days a payment covers, both inclusive (`YYYY-MM-DD`). */
+export interface Spread {
+  readonly from: string;
+  readonly to: string;
+}
+
+/** How many days `from..=to` is; 0 for anything that isn't two dates in order. */
+export function daysInclusive(from: string, to: string): number {
+  const a = Date.parse(`${from}T00:00:00Z`);
+  const b = Date.parse(`${to}T00:00:00Z`);
+  if (Number.isNaN(a) || Number.isNaN(b) || b < a) return 0;
+  return Math.round((b - a) / 86_400_000) + 1;
+}
+
+function monthsLabel(days: number): string {
+  const months = Math.max(1, Math.round(days / 30.44));
+  return months === 1 ? "month" : `${months} months`;
+}
+
+/**
+ * How a spread sits against the day it was paid, as a short key: forward
+ * from it or back to it by about so many months, or its own dates. Two
+ * payments with the same shape were spread the same way.
+ */
+export function spreadShape(spread: Spread, postedDate: string): string {
+  const months = monthsLabel(daysInclusive(spread.from, spread.to));
+  if (spread.from === postedDate) return `forward:${months}`;
+  if (spread.to === postedDate) return `back:${months}`;
+  return `${spread.from}:${spread.to}`;
+}
+
+/** "Spread over the 12 months from payment", or its dates when it isn't that. */
+export function spreadLabel(spread: Spread, postedDate: string): string {
+  const months = monthsLabel(daysInclusive(spread.from, spread.to));
+  if (spread.from === postedDate) {
+    return `Spread over the ${months} from payment`;
+  }
+  if (spread.to === postedDate) return `Spread over the ${months} to payment`;
+  return `Spread over ${spread.from} to ${spread.to}`;
+}

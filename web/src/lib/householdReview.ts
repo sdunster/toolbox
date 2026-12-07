@@ -4,6 +4,8 @@
  * decision rather than 60.
  */
 
+import { spreadShape } from "./household";
+
 export interface ReviewProvenance {
   readonly field: string;
   readonly confidence: number;
@@ -23,6 +25,8 @@ export interface ReviewTxn {
   readonly essential: boolean | null | undefined;
   readonly business: boolean | null | undefined;
   readonly eventId: string | null | undefined;
+  readonly spread:
+    { readonly from: string; readonly to: string } | null | undefined;
   readonly transferTxnId: string | null | undefined;
   readonly refundOfTxnId: string | null | undefined;
   readonly splits: readonly unknown[];
@@ -58,6 +62,8 @@ export function reviewGroupKey(t: ReviewTxn): string {
     t.essential ?? null,
     t.business ?? null,
     t.eventId ?? null,
+    // Spread the same way against its own date, not on the same days.
+    t.spread ? spreadShape(t.spread, t.postedDate) : null,
     t.transferTxnId ? "transfer" : null,
     t.refundOfTxnId ? "refund" : null,
     t.financeLink?.kind ?? null,

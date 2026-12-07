@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<107dc8a83dfc418b958fe2d6df2b1f9d>>
+ * @generated SignedSource<<d4755db0edae281cd0eb2af2265548f8>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -9,7 +9,7 @@
 // @ts-nocheck
 
 import { ReaderFragment } from 'relay-runtime';
-export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "TAGS" | "TRANSFER" | "%future added value";
+export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "SPREAD" | "TAGS" | "TRANSFER" | "%future added value";
 export type HouseholdEnrichmentSource = "HUMAN" | "LLM" | "RULE" | "%future added value";
 export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future added value";
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
@@ -54,6 +54,10 @@ export type HouseholdReviewTxn_txn$data = {
     readonly category: string | null | undefined;
     readonly note: string | null | undefined;
   }>;
+  readonly spread: {
+    readonly from: string;
+    readonly to: string;
+  } | null | undefined;
   readonly tags: ReadonlyArray<string>;
   readonly transferTxnId: string | null | undefined;
   readonly " $fragmentType": "HouseholdReviewTxn_txn";
@@ -210,6 +214,31 @@ return {
     {
       "alias": null,
       "args": null,
+      "concreteType": "HouseholdSpread",
+      "kind": "LinkedField",
+      "name": "spread",
+      "plural": false,
+      "selections": [
+        {
+          "alias": null,
+          "args": null,
+          "kind": "ScalarField",
+          "name": "from",
+          "storageKey": null
+        },
+        {
+          "alias": null,
+          "args": null,
+          "kind": "ScalarField",
+          "name": "to",
+          "storageKey": null
+        }
+      ],
+      "storageKey": null
+    },
+    {
+      "alias": null,
+      "args": null,
       "kind": "ScalarField",
       "name": "transferTxnId",
       "storageKey": null
@@ -326,6 +355,6 @@ return {
 };
 })();
 
-(node as any).hash = "8b9291a4814189d59b5b43ffd70b1bd5";
+(node as any).hash = "e2295e8069514cbd760378db2ac8f680";
 
 export default node;

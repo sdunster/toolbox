@@ -30,6 +30,10 @@ export const householdReviewTxnFragment = graphql`
     essential
     business
     eventId
+    spread {
+      from
+      to
+    }
     transferTxnId
     refundOfTxnId
     refundedByTxnIds

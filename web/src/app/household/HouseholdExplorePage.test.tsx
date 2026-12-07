@@ -32,6 +32,8 @@ const MONTH = new Date().toISOString().slice(0, 7);
 function line(id: string, amountCents: number, over: object = {}) {
   return {
     part: null,
+    date: `${MONTH}-01`,
+    spread: null,
     amountCents,
     kind: "SPEND",
     category: "food.groceries",
@@ -53,7 +55,7 @@ function line(id: string, amountCents: number, over: object = {}) {
   };
 }
 
-function usePage() {
+function usePage(extra: object[] = [], spreadOutCents = 0) {
   let asked: unknown;
   server.use(
     relayEndpoint.query("HouseholdExplorePageQuery", ({ variables }) => {
@@ -61,7 +63,9 @@ function usePage() {
       return HttpResponse.json({
         data: {
           householdSpendingLines: {
+            spreadOutCents,
             lines: [
+              ...extra,
               line("shop", -10000),
               line("cafe", -2000, {
                 category: "food.eating_out",
@@ -267,5 +271,54 @@ describe("HouseholdExplorePage", () => {
     );
     expect(tile("Spending")).toHaveTextContent("$0");
     expect(tile("Baseline per month")).toHaveTextContent("One month");
+  });
+
+  it("shows a spread payment's month, and counts as paid when asked", async () => {
+    // A year's insurance paid long before the period: this month's share.
+    const asked = usePage(
+      [
+        line("insurance", -15000, {
+          category: "food.groceries",
+          spread: {
+            from: "2020-03-14",
+            to: "2099-03-13",
+            until: `${MONTH}-28`,
+            wholeAmountCents: -182500,
+          },
+          transaction: {
+            __typename: "HouseholdTransaction",
+            id: "insurance",
+            postedDate: "2020-03-14",
+            description: "ROW insurance",
+            accountId: "acc-1",
+            amountCents: -182500,
+            currency: "AUD",
+          },
+        }),
+      ],
+      4200,
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    expect(await screen.findByText("Baseline spending")).toBeInTheDocument();
+    expect(asked()).toMatchObject({ basis: "SPREAD" });
+    expect(tile("Spending")).toHaveTextContent("$770");
+    // The line says what it is a part of.
+    const row = screen
+      .getByRole("link", { name: "ROW insurance" })
+      .closest("tr")!;
+    expect(row).toHaveTextContent("28 of the");
+    expect(row).toHaveTextContent(
+      "days that -1,825.00 paid on 2020-03-14 covers",
+    );
+    // And the page says what the spreads moved across its edges.
+    expect(
+      screen.getByText(/\$150 of this spending was paid outside these dates/),
+    ).toHaveTextContent("$42 paid within them is counted outside");
+
+    await user.selectOptions(screen.getByLabelText("Count"), "PAID");
+    expect(screen.getByTestId("search")).toHaveTextContent("?basis=paid");
+    await screen.findByText("Baseline spending");
+    expect(asked()).toMatchObject({ basis: "PAID" });
   });
 });

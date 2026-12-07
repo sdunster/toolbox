@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<3311c5c3703e87f883e49cd0c8c3db46>>
+ * @generated SignedSource<<7f1fd5b94be0566fe504c49be1356709>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -9,7 +9,7 @@
 // @ts-nocheck
 
 import { ConcreteRequest } from 'relay-runtime';
-export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "TAGS" | "TRANSFER" | "%future added value";
+export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "SPREAD" | "TAGS" | "TRANSFER" | "%future added value";
 export type HouseholdEnrichmentSource = "HUMAN" | "LLM" | "RULE" | "%future added value";
 export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future added value";
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
@@ -22,8 +22,15 @@ export type HouseholdEnrichmentConfirmation = {
   eventId?: string | null | undefined;
   kind?: HouseholdTxnKind | null | undefined;
   merchantId?: string | null | undefined;
+  spread?: HouseholdSpreadInput | null | undefined;
   tags?: ReadonlyArray<string> | null | undefined;
   txnId: string;
+};
+export type HouseholdSpreadInput = {
+  backward?: boolean | null | undefined;
+  from?: string | null | undefined;
+  months?: number | null | undefined;
+  to?: string | null | undefined;
 };
 export type HouseholdReviewPageConfirmMutation$variables = {
   confirmations: ReadonlyArray<HouseholdEnrichmentConfirmation>;
@@ -71,6 +78,10 @@ export type HouseholdReviewPageConfirmMutation$data = {
         readonly category: string | null | undefined;
         readonly note: string | null | undefined;
       }>;
+      readonly spread: {
+        readonly from: string;
+        readonly to: string;
+      } | null | undefined;
       readonly tags: ReadonlyArray<string>;
       readonly transferTxnId: string | null | undefined;
     };
@@ -260,6 +271,31 @@ v7 = [
           {
             "alias": null,
             "args": null,
+            "concreteType": "HouseholdSpread",
+            "kind": "LinkedField",
+            "name": "spread",
+            "plural": false,
+            "selections": [
+              {
+                "alias": null,
+                "args": null,
+                "kind": "ScalarField",
+                "name": "from",
+                "storageKey": null
+              },
+              {
+                "alias": null,
+                "args": null,
+                "kind": "ScalarField",
+                "name": "to",
+                "storageKey": null
+              }
+            ],
+            "storageKey": null
+          },
+          {
+            "alias": null,
+            "args": null,
             "kind": "ScalarField",
             "name": "transferTxnId",
             "storageKey": null
@@ -401,12 +437,12 @@ return {
     "selections": (v7/*: any*/)
   },
   "params": {
-    "cacheID": "90c2c68b19003348135f184fa51c4b8e",
+    "cacheID": "ed895ed07cfc886d907424eec3d75c92",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageConfirmMutation",
     "operationKind": "mutation",
-    "text": "mutation HouseholdReviewPageConfirmMutation(\n  $instanceId: ID!\n  $confirmations: [HouseholdEnrichmentConfirmation!]!\n) {\n  confirmHouseholdEnrichment(instanceId: $instanceId, confirmations: $confirmations) {\n    transaction {\n      id\n      accountId\n      postedDate\n      amountCents\n      currency\n      description\n      balanceAfterCents\n      bankTxnType\n      bankCategory\n      bankMerchant\n      kind\n      category\n      merchantId\n      tags\n      beneficiaryPersonId\n      essential\n      business\n      eventId\n      transferTxnId\n      refundOfTxnId\n      refundedByTxnIds\n      splits {\n        amountCents\n        note\n        category\n        business\n      }\n      financeLink {\n        kind\n        recordId\n      }\n      provenance {\n        field\n        source\n        confidence\n        confirmed\n      }\n      followUp {\n        note\n        flaggedAt\n      }\n    }\n  }\n}\n"
+    "text": "mutation HouseholdReviewPageConfirmMutation(\n  $instanceId: ID!\n  $confirmations: [HouseholdEnrichmentConfirmation!]!\n) {\n  confirmHouseholdEnrichment(instanceId: $instanceId, confirmations: $confirmations) {\n    transaction {\n      id\n      accountId\n      postedDate\n      amountCents\n      currency\n      description\n      balanceAfterCents\n      bankTxnType\n      bankCategory\n      bankMerchant\n      kind\n      category\n      merchantId\n      tags\n      beneficiaryPersonId\n      essential\n      business\n      eventId\n      spread {\n        from\n        to\n      }\n      transferTxnId\n      refundOfTxnId\n      refundedByTxnIds\n      splits {\n        amountCents\n        note\n        category\n        business\n      }\n      financeLink {\n        kind\n        recordId\n      }\n      provenance {\n        field\n        source\n        confidence\n        confirmed\n      }\n      followUp {\n        note\n        flaggedAt\n      }\n    }\n  }\n}\n"
   }
 };
 })();

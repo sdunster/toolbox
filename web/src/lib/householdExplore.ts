@@ -3,7 +3,9 @@
  * its spending summary counts (`householdSpendingLines`, already in AUD
  * with the values each line ends up with), and the page groups the same
  * lines several ways at once. Nothing here decides what counts as
- * spending — that is the line's own `spending` flag.
+ * spending — that is the line's own `spending` flag — or when: a payment
+ * with a spread arrives as one line per month it covers, each dated in that
+ * month, and the page groups by that date.
  */
 
 export interface ExploreLine {
@@ -11,8 +13,23 @@ export interface ExploreLine {
   readonly txnId: string;
   /** The split part's position, if the transaction is split. */
   readonly part: number | null;
-  /** `YYYY-MM-DD`. */
+  /**
+   * The day the line is counted on (`YYYY-MM-DD`): when it was paid, or
+   * the first day of a spread payment's stretch.
+   */
   readonly date: string;
+  /** The day the transaction was paid. */
+  readonly paidDate: string;
+  /** Set when the line is one month's stretch of a spread payment. */
+  readonly spread: {
+    /** The whole spread, both inclusive. */
+    readonly from: string;
+    readonly to: string;
+    /** The last of this line's days (the first is `date`). */
+    readonly until: string;
+    /** The whole payment, or part of a split one, in AUD cents. */
+    readonly wholeCents: number;
+  } | null;
   /** AUD cents, signed like the transaction (money out is negative). */
   readonly cents: number;
   readonly kind: string | null;
@@ -162,6 +179,26 @@ export function crossTab(
     cols: groupBy(lines, colOf, amountOf),
     cell: (row, col) => cells.get(id(row, col)) ?? 0,
   };
+}
+
+/** What tells a line from every other: a spread payment is several. */
+export function lineKey(line: ExploreLine): string {
+  return `${line.txnId}#${line.part ?? ""}#${line.date}`;
+}
+
+/**
+ * What the lines count from payments made outside `from..=to`: spending
+ * that a spread carried into the period. (What it carried out is the API's
+ * `spreadOutCents` — those days are in no line.)
+ */
+export function spreadInCents(
+  lines: readonly ExploreLine[],
+  from: string,
+  to: string,
+): number {
+  return lines
+    .filter((l) => l.spending && (l.paidDate < from || l.paidDate > to))
+    .reduce((sum, l) => sum - l.cents, 0);
 }
 
 /** `food` of `food.groceries`. */

@@ -7,19 +7,28 @@ import {
   filterLines,
   groupBy,
   lineAmount,
+  lineKey,
   monthsBetween,
   monthTotals,
   NONE,
   periodRange,
+  spreadInCents,
   type ExploreLine,
 } from "./householdExplore";
-import { audEquivalentCents } from "./household";
+import {
+  audEquivalentCents,
+  daysInclusive,
+  spreadLabel,
+  spreadShape,
+} from "./household";
 
 function line(over: Partial<ExploreLine>): ExploreLine {
   return {
     txnId: "t",
     part: null,
     date: "2026-01-10",
+    paidDate: "2026-01-10",
+    spread: null,
     cents: -1000,
     kind: "SPEND",
     category: "food.groceries",
@@ -216,5 +225,73 @@ describe("audEquivalentCents", () => {
     expect(audEquivalentCents(-1000, "USD", "2026-01-05", rates)).toBe(-2000);
     expect(audEquivalentCents(1000, "USD", "2026-01-01", rates)).toBeNull();
     expect(audEquivalentCents(1000, "EUR", "2026-01-05", rates)).toBeNull();
+  });
+});
+
+describe("spread payments", () => {
+  // A year's insurance paid on 14 March, as the API hands it over: one
+  // line per month, each dated in the month it counts in.
+  const spread = {
+    from: "2026-03-14",
+    to: "2027-03-13",
+    until: "2026-04-30",
+    wholeCents: -182_500,
+  };
+  const lines = [
+    line({
+      txnId: "ins",
+      date: "2026-04-01",
+      paidDate: "2026-03-14",
+      spread,
+      cents: -15_000,
+    }),
+    line({
+      txnId: "ins",
+      date: "2026-05-01",
+      paidDate: "2026-03-14",
+      spread: { ...spread, until: "2026-05-31" },
+      cents: -15_500,
+    }),
+    line({ txnId: "shop", date: "2026-04-02", paidDate: "2026-04-02" }),
+  ];
+
+  it("groups a stretch under the month it is counted in", () => {
+    const totals = monthTotals(lines, ["2026-03", "2026-04", "2026-05"], (l) =>
+      lineAmount(l, {}),
+    );
+    expect(totals.map((t) => t.baseline)).toEqual([0, 16_000, 15_500]);
+    expect(filterLines(lines, { month: "2026-05" })).toHaveLength(1);
+  });
+
+  it("tells one transaction's stretches apart", () => {
+    expect(new Set(lines.map(lineKey)).size).toBe(3);
+  });
+
+  it("adds up what came from payments outside the period", () => {
+    expect(spreadInCents(lines, "2026-04-01", "2026-05-31")).toBe(30_500);
+    expect(spreadInCents(lines, "2026-03-01", "2026-05-31")).toBe(0);
+  });
+
+  it("describes a spread against the day it was paid", () => {
+    const year = { from: "2026-03-14", to: "2027-03-13" };
+    expect(daysInclusive(year.from, year.to)).toBe(365);
+    expect(daysInclusive("2026-03-14", "2026-03-13")).toBe(0);
+    expect(spreadLabel(year, "2026-03-14")).toBe(
+      "Spread over the 12 months from payment",
+    );
+    const quarter = { from: "2026-04-06", to: "2026-07-05" };
+    expect(spreadLabel(quarter, "2026-07-05")).toBe(
+      "Spread over the 3 months to payment",
+    );
+    expect(spreadLabel(quarter, "2026-07-20")).toBe(
+      "Spread over 2026-04-06 to 2026-07-05",
+    );
+    // Two payments spread the same way share a shape, whatever their dates.
+    expect(spreadShape(year, "2026-03-14")).toBe(
+      spreadShape({ from: "2025-01-01", to: "2025-12-31" }, "2025-01-01"),
+    );
+    expect(spreadShape(year, "2026-03-14")).not.toBe(
+      spreadShape(quarter, "2026-07-05"),
+    );
   });
 });

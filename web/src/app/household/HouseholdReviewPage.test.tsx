@@ -47,6 +47,7 @@ function txn(id: string, over: Record<string, unknown> = {}) {
     essential: null,
     business: null,
     eventId: null,
+    spread: null,
     transferTxnId: null,
     refundOfTxnId: null,
     refundedByTxnIds: [],
