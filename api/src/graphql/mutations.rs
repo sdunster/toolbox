@@ -4961,6 +4961,36 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         .await
     }
 
+    /// Record what one transaction in another currency (a US card used in
+    /// Australia) came to in AUD, exactly, as a receipt or purchase
+    /// confirmation says: `audCents`, a positive magnitude whatever the
+    /// transaction's sign. Reports then use it in place of a figure
+    /// converted at the day's rate, and the parts of a split share it in
+    /// proportion. A proposal (source `LLM`, unconfirmed, with a 0–100
+    /// confidence) that replaces an unconfirmed amount and leaves a
+    /// confirmed one alone (`skipped`). To remove it,
+    /// `confirmHouseholdEnrichment` with `clear: [AUD_AMOUNT]`. Refuses a
+    /// transaction already in AUD. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn set_household_aud_amount(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        aud_cents: i64,
+        confidence: i32,
+    ) -> Result<HouseholdEnrichmentResult> {
+        hh::set_aud_amount(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            aud_cents,
+            confidence,
+        )
+        .await
+    }
+
     /// Split one transaction into 2–20 parts that add up to its amount
     /// exactly, each signed like it and carrying the enrichment values that
     /// differ from the transaction's own (a supermarket shop that was part

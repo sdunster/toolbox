@@ -330,6 +330,7 @@ pub fn copy_field(to: &mut TxnEnrichment, from: &TxnEnrichment, field: Field) {
         Field::Splits => to.splits = from.splits.clone(),
         Field::Finance => to.finance_link = from.finance_link.clone(),
         Field::Spread => to.spread = from.spread.clone(),
+        Field::AudAmount => to.aud_cents = from.aud_cents,
         // Never carried: `check_pair` refuses a linked provisional.
         Field::Transfer | Field::Refund => {}
     }
@@ -387,7 +388,12 @@ fn scale_splits(parts: &[TxnSplit], from: i64, to: i64) -> Option<Vec<TxnSplit>>
 /// imported transaction that a person set or confirmed is kept, and so is
 /// a kind its refund link pins. Each field arrives with its own provenance,
 /// so what was unconfirmed is still in the review queue afterwards.
-pub fn merge(provisional: &HouseholdTxn, bank: &HouseholdTxn) -> Merged {
+///
+/// **A purchase entered in AUD and matched to a transaction in another
+/// currency gives it its exact AUD amount** (`enrich::set_aud_amount`, at
+/// the match's `confidence`): the receipt's figure is what the purchase
+/// came to in AUD, which no exchange rate reproduces.
+pub fn merge(provisional: &HouseholdTxn, bank: &HouseholdTxn, confidence: u8) -> Merged {
     let (from, current) = (&provisional.enrichment, &bank.enrichment);
     let mut enrichment = current.clone();
     let (mut taken, mut kept) = (Vec::new(), Vec::new());
@@ -426,6 +432,16 @@ pub fn merge(provisional: &HouseholdTxn, bank: &HouseholdTxn) -> Merged {
         }
         if enrichment != before {
             taken.push(field);
+        }
+    }
+    if provisional.currency == "AUD" && bank.currency != "AUD" && provisional.amount_cents != 0 {
+        match enrich::set_aud_amount(&enrichment, provisional.amount_cents.abs(), confidence) {
+            enrich::AudOutcome::Applied(e) => {
+                enrichment = *e;
+                taken.push(Field::AudAmount);
+            }
+            enrich::AudOutcome::Skipped => kept.push(Field::AudAmount),
+            enrich::AudOutcome::Unchanged => {}
         }
     }
     if enrichment.follow_up.is_none() {
@@ -696,7 +712,7 @@ mod tests {
             prov(EnrichmentSource::Rule, false),
         );
 
-        let m = merge(&p, &b);
+        let m = merge(&p, &b, 90);
         assert_eq!(m.taken, vec![Field::Kind, Field::Category, Field::Tags]);
         assert_eq!(m.kept, vec![Field::Merchant]);
         assert_eq!(m.enrichment.category.as_deref(), Some("home.maintenance"));
@@ -715,10 +731,10 @@ mod tests {
             Field::Category,
             prov(EnrichmentSource::Rule, true),
         );
-        assert!(merge(&p, &b).kept.contains(&Field::Category));
+        assert!(merge(&p, &b, 90).kept.contains(&Field::Category));
         // Nothing to bring: nothing changes.
         let empty = provisional("p2", "2026-01-10", -3300);
-        let m = merge(&empty, &b);
+        let m = merge(&empty, &b, 90);
         assert_eq!(m.enrichment, b.enrichment);
         assert!(m.taken.is_empty() && m.kept.is_empty());
     }
@@ -741,11 +757,11 @@ mod tests {
             prov(EnrichmentSource::Llm, false),
         );
         // The same amount: carried as it is.
-        let m = merge(&p, &bank("b1", "a1", "2026-01-12", -3000));
+        let m = merge(&p, &bank("b1", "a1", "2026-01-12", -3000), 90);
         assert_eq!(m.enrichment.splits, p.enrichment.splits);
         assert!(!m.splits_scaled && !m.splits_dropped);
         // A surcharge on the card: scaled, still adding up.
-        let m = merge(&p, &bank("b2", "a1", "2026-01-12", -3045));
+        let m = merge(&p, &bank("b2", "a1", "2026-01-12", -3045), 90);
         let amounts: Vec<i64> = m.enrichment.splits.iter().map(|s| s.amount_cents).collect();
         assert_eq!(amounts, vec![-1015, -2030]);
         assert_eq!(m.enrichment.splits[1].values.category.as_deref(), Some("b"));
@@ -754,13 +770,13 @@ mod tests {
         // A refund's parts are money in, and scale the same way.
         let mut refund = provisional("p3", "2026-01-10", 3000);
         refund.enrichment.splits = vec![part(1000, "a"), part(2000, "b")];
-        let m = merge(&refund, &bank("b3", "a1", "2026-01-12", 2999));
+        let m = merge(&refund, &bank("b3", "a1", "2026-01-12", 2999), 90);
         let amounts: Vec<i64> = m.enrichment.splits.iter().map(|s| s.amount_cents).collect();
         assert_eq!(amounts, vec![1000, 1999]);
         // A part that would round to nothing: the split stays behind.
         let mut tiny = provisional("p4", "2026-01-10", -3000);
         tiny.enrichment.splits = vec![part(-1, "a"), part(-2999, "b")];
-        let m = merge(&tiny, &bank("b4", "a1", "2026-01-12", -100));
+        let m = merge(&tiny, &bank("b4", "a1", "2026-01-12", -100), 90);
         assert!(m.enrichment.splits.is_empty());
         assert!(m.splits_dropped && m.taken.is_empty());
         // A confirmed split on the imported side is the person's.
@@ -771,8 +787,37 @@ mod tests {
             Field::Splits,
             prov(EnrichmentSource::Llm, true),
         );
-        let m = merge(&p, &b);
+        let m = merge(&p, &b, 90);
         assert_eq!(m.kept, vec![Field::Splits]);
         assert_eq!(m.enrichment.splits, b.enrichment.splits);
+    }
+
+    #[test]
+    fn an_aud_receipt_gives_a_foreign_card_its_exact_amount() {
+        // Bought for A$33.00 on a USD card that later shows US$21.45.
+        let p = provisional("p1", "2026-01-10", -3300);
+        let mut b = bank("b1", "a1", "2026-01-12", -2145);
+        b.currency = "USD".into();
+        let m = merge(&p, &b, 85);
+        assert_eq!(m.enrichment.aud_cents, Some(3300));
+        assert_eq!(m.taken, vec![Field::AudAmount]);
+        let set = &m.enrichment.prov["aud_amount"];
+        assert_eq!(
+            (set.source, set.confidence, set.confirmed),
+            (EnrichmentSource::Llm, 85, false)
+        );
+        // An amount a person confirmed on the imported side stays.
+        b.enrichment.aud_cents = Some(3299);
+        b.enrichment = with(
+            b.enrichment,
+            Field::AudAmount,
+            prov(EnrichmentSource::Llm, true),
+        );
+        let m = merge(&p, &b, 85);
+        assert_eq!(m.enrichment.aud_cents, Some(3299));
+        assert_eq!(m.kept, vec![Field::AudAmount]);
+        // The same currency on both sides: nothing to add.
+        let m = merge(&p, &bank("b2", "a1", "2026-01-12", -3300), 85);
+        assert_eq!(m.enrichment.aud_cents, None);
     }
 }

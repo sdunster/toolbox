@@ -14,6 +14,9 @@
 //!   it takes its linked purchase's, so it nets against the same group.
 //! - Amounts are converted to AUD at the rate on or before the posted date
 //!   (`fx`). A line with no rate is left out and reported in `unconverted`.
+//!   **A transaction that carries its exact AUD amount** (`aud_cents`, off
+//!   a receipt — `enrich::set_aud_amount`) uses that instead, rate or no
+//!   rate; the parts of a split share it in proportion.
 //! - `business` lines are the sole-trader business's, not the household's:
 //!   totalled apart, in no group.
 //! - A line with an `event` (a trip, a build) is spending, but not
@@ -402,7 +405,11 @@ pub fn spending_lines<'a>(
             .and_then(|id| purchases.get(id));
         let split = !txn.enrichment.splits.is_empty();
         let paid_in_period = period.holds(&txn.posted_date);
+        // How much of the transaction the parts before this one took.
+        let mut through = 0i64;
         for (i, (native, v)) in lines(txn, purchase).into_iter().enumerate() {
+            let before = through;
+            through += native;
             if v.kind.is_none() && native == 0 {
                 continue;
             }
@@ -418,7 +425,10 @@ pub fn spending_lines<'a>(
             if !paid_in_period && stretches.is_empty() {
                 continue;
             }
-            let Some(cents) = to_aud_cents(&txn.currency, native, &txn.posted_date, rates) else {
+            // What a receipt says it came to in AUD beats a converted figure.
+            let converted = enrich::exact_aud_cents(txn, before, native)
+                .or_else(|| to_aud_cents(&txn.currency, native, &txn.posted_date, rates));
+            let Some(cents) = converted else {
                 let u = unconverted
                     .entry(txn.currency.clone())
                     .or_insert_with(|| Unconverted {
@@ -1049,6 +1059,85 @@ mod tests {
                 amount_cents: -4_000
             }]
         );
+    }
+
+    #[test]
+    fn an_exact_aud_amount_beats_the_rate() {
+        // 0.5 USD per AUD: US$10.00 would convert to A$20.00.
+        let rates = vec![("2026-03-02".to_string(), 500_000)];
+        let usd = |id: &str, date: &str, amount, e: TxnEnrichment| {
+            let mut t = txn(id, date, amount, e);
+            t.currency = "USD".into();
+            t
+        };
+        let exact = |aud: i64, e: TxnEnrichment| TxnEnrichment {
+            aud_cents: Some(aud),
+            ..e
+        };
+        let groceries = e(TxnKind::Spend, Some("food.groceries"));
+        // Three parts of US$10.00 sharing A$15.01: 3.33 + 3.33 + 3.34 in
+        // USD, 5.00 + 5.00 + 5.01 in AUD — they add up to the receipt.
+        let part = |amount_cents, category: &str| TxnSplit {
+            amount_cents,
+            note: None,
+            values: EnrichmentPatch {
+                category: Some(category.into()),
+                ..Default::default()
+            },
+        };
+        let split = TxnEnrichment {
+            splits: vec![
+                part(-333, "food.groceries"),
+                part(-333, "home.other"),
+                part(-334, "food.eating_out"),
+            ],
+            ..exact(1_501, groceries.clone())
+        };
+        let txns = vec![
+            usd("rated", "2026-03-03", -1_000, groceries.clone()),
+            usd(
+                "receipt",
+                "2026-03-03",
+                -1_000,
+                exact(1_537, groceries.clone()),
+            ),
+            // Before the first rate: only the receipt makes it countable.
+            usd(
+                "early",
+                "2026-03-01",
+                -1_000,
+                exact(1_600, groceries.clone()),
+            ),
+            usd(
+                "refund",
+                "2026-03-04",
+                500,
+                exact(770, e(TxnKind::Refund, Some("food.groceries"))),
+            ),
+            usd("split", "2026-03-05", -1_000, split),
+            // An AUD transaction never uses one, however it got there.
+            txn("aud", "2026-03-06", -100, exact(999, groceries)),
+        ];
+        let all = spending_lines(&txns, &HashMap::new(), &rates, &ALL);
+        let cents: Vec<(&str, i64)> = all
+            .lines
+            .iter()
+            .map(|l| (l.txn.id.as_str(), l.cents))
+            .collect();
+        assert_eq!(
+            cents,
+            [
+                ("early", -1_600),
+                ("rated", -2_000),
+                ("receipt", -1_537),
+                ("refund", 770),
+                ("split", -500),
+                ("split", -500),
+                ("split", -501),
+                ("aud", -100),
+            ]
+        );
+        assert!(all.unconverted.is_empty());
     }
 
     fn spread_e(category: &str, from: &str, to: &str) -> TxnEnrichment {

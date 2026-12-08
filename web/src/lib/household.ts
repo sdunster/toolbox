@@ -70,6 +70,24 @@ export function audEquivalentCents(
   return Math.round(amountCents / rate);
 }
 
+/**
+ * A foreign transaction's exact AUD amount, signed like the transaction —
+ * `audCents` is the magnitude a receipt or purchase confirmation gave
+ * (`setHouseholdAudAmount`). `null` when it has none, and then
+ * [`audEquivalentCents`] is the best there is.
+ */
+export function exactAudCents(
+  amountCents: number,
+  audCents: number | null | undefined,
+): number | null {
+  if (audCents == null) return null;
+  return amountCents < 0 ? -audCents : audCents;
+}
+
+/** Said beside an exact AUD amount, where there is room for a hint. */
+export const EXACT_AUD_HINT =
+  "The exact amount in AUD, from a receipt or purchase confirmation";
+
 /** The days a payment covers, both inclusive (`YYYY-MM-DD`). */
 export interface Spread {
   readonly from: string;

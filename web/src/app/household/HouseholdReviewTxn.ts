@@ -34,6 +34,7 @@ export const householdReviewTxnFragment = graphql`
       from
       to
     }
+    audCents
     transferTxnId
     refundOfTxnId
     refundedByTxnIds

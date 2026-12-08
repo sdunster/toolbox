@@ -1272,6 +1272,10 @@ enum HouseholdEnrichmentField {
 	The days it covers (`spread`).
 	"""
 	SPREAD
+	"""
+	What it came to in AUD, exactly (`audCents`).
+	"""
+	AUD_AMOUNT
 }
 
 """
@@ -1418,6 +1422,14 @@ type HouseholdEnrichmentValues {
 	months from that transaction's date.
 	"""
 	spreadMonths: HouseholdSpreadMonths
+	"""
+	On a transaction in another currency: what it came to in AUD,
+	exactly, as a receipt or purchase confirmation says
+	(`setHouseholdAudAmount`). A magnitude, always positive — the sign
+	is `amountCents`'s. Reports use it in place of a converted figure.
+	Never on a rule's `set`.
+	"""
+	audCents: Int
 }
 
 """
@@ -2715,6 +2727,14 @@ type HouseholdTransaction {
 	months from that transaction's date.
 	"""
 	spreadMonths: HouseholdSpreadMonths
+	"""
+	On a transaction in another currency: what it came to in AUD,
+	exactly, as a receipt or purchase confirmation says
+	(`setHouseholdAudAmount`). A magnitude, always positive — the sign
+	is `amountCents`'s. Reports use it in place of a converted figure.
+	Never on a rule's `set`.
+	"""
+	audCents: Int
 	"""
 	The other side of a transfer between two of the household's
 	accounts (`linkHouseholdTransfer`); that transaction names this one.
@@ -4075,6 +4095,19 @@ type MutationRoot {
 	with `clear: [FINANCE]`. Member; refuses another kind.
 	"""
 	linkHouseholdFinanceRecord(instanceId: ID!, txnId: ID!, kind: HouseholdFinanceLinkKind!, recordId: ID!, confidence: Int!): HouseholdEnrichmentResult!
+	"""
+	Record what one transaction in another currency (a US card used in
+	Australia) came to in AUD, exactly, as a receipt or purchase
+	confirmation says: `audCents`, a positive magnitude whatever the
+	transaction's sign. Reports then use it in place of a figure
+	converted at the day's rate, and the parts of a split share it in
+	proportion. A proposal (source `LLM`, unconfirmed, with a 0–100
+	confidence) that replaces an unconfirmed amount and leaves a
+	confirmed one alone (`skipped`). To remove it,
+	`confirmHouseholdEnrichment` with `clear: [AUD_AMOUNT]`. Refuses a
+	transaction already in AUD. Member; refuses another kind.
+	"""
+	setHouseholdAudAmount(instanceId: ID!, txnId: ID!, audCents: Int!, confidence: Int!): HouseholdEnrichmentResult!
 	"""
 	Split one transaction into 2–20 parts that add up to its amount
 	exactly, each signed like it and carrying the enrichment values that

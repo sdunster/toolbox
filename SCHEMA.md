@@ -772,8 +772,10 @@ were posted, and checks where each starts from the row itself.
   plus the values that differ from the row's own, summing to `amount_cents`), and
   `finance_link` (`{instance_id, kind, id}`: the finalized invoice this money paid, `kind`
   `invoice_payment`, or the expense it was, `kind` `expense`, in a finance instance — ids
-  only, nothing of the record copied). `prov` keys
-  `transfer`, `refund`, `splits` and `finance` say who proposed each. `follow_up`
+  only, nothing of the record copied), and `aud_cents` (on a row in another currency: what
+  it came to in AUD, exactly, off a receipt — a positive magnitude, signed like the row;
+  reports use it in place of a converted figure). `prov` keys
+  `transfer`, `refund`, `splits`, `finance` and `aud_amount` say who proposed each. `follow_up`
   (`{note?, flagged_at, flagged_by_user_id?}`) is a person's "ask me about this one" mark —
   not an enrichment field: it has no `prov` entry, and no proposal, rule or confirmation
   touches it. The only part of

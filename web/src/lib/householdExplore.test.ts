@@ -18,6 +18,7 @@ import {
 import {
   audEquivalentCents,
   daysInclusive,
+  exactAudCents,
   spreadLabel,
   spreadShape,
 } from "./household";
@@ -225,6 +226,15 @@ describe("audEquivalentCents", () => {
     expect(audEquivalentCents(-1000, "USD", "2026-01-05", rates)).toBe(-2000);
     expect(audEquivalentCents(1000, "USD", "2026-01-01", rates)).toBeNull();
     expect(audEquivalentCents(1000, "EUR", "2026-01-05", rates)).toBeNull();
+  });
+});
+
+describe("exactAudCents", () => {
+  it("signs a receipt's AUD amount like the transaction", () => {
+    expect(exactAudCents(-1000, 1537)).toBe(-1537);
+    expect(exactAudCents(500, 770)).toBe(770);
+    expect(exactAudCents(-1000, null)).toBeNull();
+    expect(exactAudCents(-1000, undefined)).toBeNull();
   });
 });
 

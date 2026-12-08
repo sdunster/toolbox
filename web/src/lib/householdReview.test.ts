@@ -78,6 +78,7 @@ describe("reviewGroupKey", () => {
       txn({ id: "b", transferTxnId: "t9" }),
       txn({ id: "b", financeLink: { kind: "EXPENSE" } }),
       txn({ id: "b", currency: "USD" }),
+      txn({ id: "b", audCents: 1537 }),
       txn({ id: "b", splits: [{}, {}] }),
     ]) {
       expect(reviewGroupKey(other)).not.toBe(base);

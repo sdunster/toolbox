@@ -61,6 +61,7 @@ function txn(over: Record<string, unknown> = {}) {
     refundedByTxnIds: ["r1"],
     splits: [],
     financeLink: null,
+    audCents: null,
     provenance: [
       {
         field: "KIND",
@@ -220,6 +221,18 @@ describe("HouseholdTransactionPage", () => {
     expect(
       await screen.findByRole("cell", { name: "Confirmed" }),
     ).toBeInTheDocument();
+  });
+
+  it("shows the exact AUD amount instead of an estimate when it has one", async () => {
+    usePage(true, { audCents: 7123 });
+    renderPage();
+    expect(
+      await screen.findByRole("heading", { name: "HOTEL EXAMPLE" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/-71\.23 AUD/).closest("dd")).toHaveTextContent(
+      "-71.23 AUD (exactly, from a receipt or purchase confirmation)",
+    );
+    expect(screen.queryByText(/About/)).not.toBeInTheDocument();
   });
 
   it("says so when there is no such transaction", async () => {

@@ -51,10 +51,12 @@ pub enum Field {
     Finance,
     /// The days it covers (`household::spread`).
     Spread,
+    /// What it came to in AUD, exactly ([`set_aud_amount`]).
+    AudAmount,
 }
 
 impl Field {
-    pub const ALL: [Field; 13] = [
+    pub const ALL: [Field; 14] = [
         Field::Kind,
         Field::Category,
         Field::Merchant,
@@ -68,6 +70,7 @@ impl Field {
         Field::Splits,
         Field::Finance,
         Field::Spread,
+        Field::AudAmount,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -85,6 +88,7 @@ impl Field {
             Field::Splits => "splits",
             Field::Finance => "finance",
             Field::Spread => "spread",
+            Field::AudAmount => "aud_amount",
         }
     }
 
@@ -111,8 +115,13 @@ impl Patch {
                 Field::Business => self.business.is_some(),
                 Field::Event => self.event_id.is_some(),
                 Field::Spread => self.spread.is_some(),
-                // Links and splits are never part of a patch.
-                Field::Transfer | Field::Refund | Field::Splits | Field::Finance => false,
+                // Links, splits and an exact AUD amount are never part of a
+                // patch: each is about one whole transaction.
+                Field::Transfer
+                | Field::Refund
+                | Field::Splits
+                | Field::Finance
+                | Field::AudAmount => false,
             })
             .collect()
     }
@@ -129,7 +138,8 @@ impl Patch {
             Field::Business => self.business = from.business,
             Field::Event => self.event_id = from.event_id.clone(),
             Field::Spread => self.spread = from.spread.clone(),
-            Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
+            Field::Transfer | Field::Refund | Field::Splits | Field::Finance | Field::AudAmount => {
+            }
         }
     }
 
@@ -252,6 +262,7 @@ pub fn is_set(e: &TxnEnrichment, field: Field) -> bool {
         Field::Splits => !e.splits.is_empty(),
         Field::Finance => e.finance_link.is_some(),
         Field::Spread => e.spread.is_some(),
+        Field::AudAmount => e.aud_cents.is_some(),
     }
 }
 
@@ -279,8 +290,9 @@ fn set(e: &mut TxnEnrichment, field: Field, p: &Patch) {
         Field::Event => e.event_id = p.event_id.clone(),
         // Dates only: a caller resolves months first (`Patch::resolve_spread`).
         Field::Spread => e.spread = p.spread.as_ref().and_then(SpreadSpec::dates).cloned(),
-        // Set by `household::links` only; a patch never carries them.
-        Field::Transfer | Field::Refund | Field::Splits | Field::Finance => {}
+        // Set by `household::links` and [`set_aud_amount`] only; a patch
+        // never carries them.
+        Field::Transfer | Field::Refund | Field::Splits | Field::Finance | Field::AudAmount => {}
     }
 }
 
@@ -291,6 +303,9 @@ fn unset(e: &mut TxnEnrichment, field: Field) {
     }
     if field == Field::Finance {
         e.finance_link = None;
+    }
+    if field == Field::AudAmount {
+        e.aud_cents = None;
     }
     e.prov.remove(field.as_str());
 }
@@ -444,6 +459,93 @@ pub fn apply_confirmation(
         }
     }
     Ok((e, changed))
+}
+
+/// The largest exact AUD amount: a guard against a slipped decimal point.
+pub const MAX_AUD_CENTS: i64 = 1_000_000_000;
+
+/// Whether `txn` can carry an exact AUD amount of `aud_cents`: it is in
+/// another currency, it moved money, and the amount is a positive
+/// magnitude (the sign is the transaction's own).
+pub fn check_aud_amount(txn: &crate::db::HouseholdTxn, aud_cents: i64) -> Result<(), String> {
+    if txn.currency == "AUD" {
+        return Err("the transaction is already in AUD".into());
+    }
+    if txn.amount_cents == 0 {
+        return Err("the transaction has no amount to give in AUD".into());
+    }
+    if !(1..=MAX_AUD_CENTS).contains(&aud_cents) {
+        return Err(format!(
+            "audCents is the amount in AUD cents, above 0 and at most {MAX_AUD_CENTS} \
+             (never negative: the transaction's own sign is used)"
+        ));
+    }
+    Ok(())
+}
+
+/// What [`set_aud_amount`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudOutcome {
+    /// The amount was set (unconfirmed).
+    Applied(Box<TxnEnrichment>),
+    /// The same amount was already there.
+    Unchanged,
+    /// A person set or confirmed the existing amount: left alone.
+    Skipped,
+}
+
+/// Propose what a transaction in another currency came to in AUD, exactly
+/// — read off a receipt or a purchase confirmation — replacing an
+/// unconfirmed amount. Like a link, it is about the whole transaction, so
+/// it is no part of a [`Patch`]: a rule can't set one and a split part
+/// can't carry one (a part takes its share). Removed by a confirmation's
+/// `clear`.
+pub fn set_aud_amount(e: &TxnEnrichment, aud_cents: i64, confidence: u8) -> AudOutcome {
+    let key = Field::AudAmount.as_str();
+    let prov = FieldProvenance {
+        source: EnrichmentSource::Llm,
+        confidence: confidence.min(100),
+        confirmed: false,
+        rule_id: None,
+    };
+    if e.aud_cents == Some(aud_cents) && e.prov.get(key).is_some_and(|p| p.confirmed || *p == prov)
+    {
+        return AudOutcome::Unchanged;
+    }
+    if e.prov.get(key).is_some_and(|p| p.confirmed) {
+        return AudOutcome::Skipped;
+    }
+    let mut next = e.clone();
+    next.aud_cents = Some(aud_cents);
+    next.prov.insert(key.into(), prov);
+    AudOutcome::Applied(Box::new(next))
+}
+
+/// The exact AUD amount of `native_cents` of a transaction — all of it, or
+/// the part of a split that follows `before_cents` of it — when the
+/// transaction carries one: signed like the transaction, and shared pro
+/// rata as the difference of a cumulative figure (half away from zero), so
+/// the parts of a split add up to the amount given exactly. `None` when
+/// there is no exact amount to use.
+pub fn exact_aud_cents(
+    txn: &crate::db::HouseholdTxn,
+    before_cents: i64,
+    native_cents: i64,
+) -> Option<i64> {
+    let aud = txn.enrichment.aud_cents?;
+    if txn.currency == "AUD" || txn.amount_cents == 0 {
+        return None;
+    }
+    let total = i128::from(txn.amount_cents);
+    let signed = i128::from(aud) * total.signum();
+    let through = |native: i64| -> i128 {
+        // `native` runs from 0 to `total`, so its share of the amount is
+        // never negative: the result takes the transaction's sign.
+        let n = (i128::from(native) * signed).abs();
+        let q = (n + total.abs() / 2) / total.abs();
+        if signed >= 0 { q } else { -q }
+    };
+    Some((through(before_cents + native_cents) - through(before_cents)) as i64)
 }
 
 /// Why a transaction is in the review queue.
@@ -1084,5 +1186,91 @@ mod tests {
             serde_json::from_str::<crate::db::TxnSplit>(&json).unwrap(),
             part
         );
+    }
+
+    #[test]
+    fn an_exact_aud_amount_is_a_proposal_only_a_person_overrides() {
+        let AudOutcome::Applied(e) = set_aud_amount(&TxnEnrichment::default(), 1_537, 90) else {
+            panic!("not applied");
+        };
+        assert_eq!(e.aud_cents, Some(1_537));
+        let p = &e.prov["aud_amount"];
+        assert_eq!((p.source, p.confidence, p.confirmed), (S::Llm, 90, false));
+        assert!(is_set(&e, Field::AudAmount));
+        // The same again writes nothing; another figure replaces it.
+        assert_eq!(set_aud_amount(&e, 1_537, 90), AudOutcome::Unchanged);
+        let AudOutcome::Applied(e) = set_aud_amount(&e, 1_540, 70) else {
+            panic!("not replaced");
+        };
+        assert_eq!(e.aud_cents, Some(1_540));
+        // No patch carries it, so a proposal or rule can't touch it.
+        assert!(!Patch::default().fields().contains(&Field::AudAmount));
+
+        // Confirmed, it stays whatever is proposed next…
+        let (confirmed, changed) = apply_confirmation(&e, &Patch::default(), &[]).unwrap();
+        assert_eq!(changed, [Field::AudAmount]);
+        assert!(confirmed.prov["aud_amount"].confirmed);
+        assert_eq!(set_aud_amount(&confirmed, 1_540, 99), AudOutcome::Unchanged);
+        assert_eq!(set_aud_amount(&confirmed, 9_999, 99), AudOutcome::Skipped);
+        // …until a person clears it.
+        let (cleared, changed) =
+            apply_confirmation(&confirmed, &Patch::default(), &[Field::AudAmount]).unwrap();
+        assert_eq!(changed, [Field::AudAmount]);
+        assert_eq!(cleared, TxnEnrichment::default());
+    }
+
+    #[test]
+    fn an_exact_aud_amount_is_signed_and_shared_like_the_transaction() {
+        let txn = |currency: &str, amount_cents: i64, aud: Option<i64>| crate::db::HouseholdTxn {
+            id: "t1".into(),
+            instance_id: "i1".into(),
+            account_id: "acc1".into(),
+            posted_date: "2026-03-03".into(),
+            posted_key: "2026-03-03#0001".into(),
+            amount_cents,
+            currency: currency.into(),
+            raw_description: "t1".into(),
+            description_norm: "T1".into(),
+            balance_after_cents: None,
+            bank_txn_type: None,
+            bank_category: None,
+            bank_merchant: None,
+            fingerprint: "fp".into(),
+            fingerprint_version: 1,
+            occurrence_idx: 0,
+            batch_id: "b1".into(),
+            line_no: 1,
+            created_at: 0,
+            superseded_at: None,
+            superseded_by: None,
+            manual: None,
+            matched: None,
+            enrichment: TxnEnrichment {
+                aud_cents: aud,
+                ..Default::default()
+            },
+            enrichment_version: 0,
+        };
+        let bought = txn("USD", -1_000, Some(1_501));
+        assert_eq!(exact_aud_cents(&bought, 0, -1_000), Some(-1_501));
+        // Parts are differences of a cumulative figure: they add up exactly.
+        assert_eq!(exact_aud_cents(&bought, 0, -333), Some(-500));
+        assert_eq!(exact_aud_cents(&bought, -333, -333), Some(-500));
+        assert_eq!(exact_aud_cents(&bought, -666, -334), Some(-501));
+        let refunded = txn("USD", 500, Some(770));
+        assert_eq!(exact_aud_cents(&refunded, 0, 500), Some(770));
+        assert_eq!(exact_aud_cents(&txn("USD", -1_000, None), 0, -1_000), None);
+        assert_eq!(
+            exact_aud_cents(&txn("AUD", -1_000, Some(5)), 0, -1_000),
+            None
+        );
+
+        assert!(check_aud_amount(&bought, 1_501).is_ok());
+        assert!(check_aud_amount(&refunded, 770).is_ok());
+        for bad in [0, -1_501, MAX_AUD_CENTS + 1] {
+            assert!(check_aud_amount(&bought, bad).is_err(), "{bad}");
+        }
+        assert!(check_aud_amount(&txn("AUD", -1_000, None), 1_000).is_err());
+        assert!(check_aud_amount(&txn("USD", 0, None), 1_000).is_err());
     }
 }

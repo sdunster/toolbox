@@ -1354,6 +1354,12 @@ pub struct TxnEnrichment {
     /// is the bank's side of. Ids only — nothing of the record is copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finance_link: Option<TxnFinanceLink>,
+    /// What it came to in AUD, exactly, when the account is in another
+    /// currency and a receipt or purchase confirmation says so
+    /// (`household::enrich::set_aud_amount`). A magnitude, always positive:
+    /// the sign is the transaction's. Used in place of a converted figure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aud_cents: Option<i64>,
     /// A person's "ask me about this one" mark (`household::enrich`'s
     /// follow-up functions). Not an enrichment field: it has no provenance,
     /// no proposal sets or clears it, and a confirmation leaves it alone.

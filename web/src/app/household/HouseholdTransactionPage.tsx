@@ -20,6 +20,7 @@ import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import {
   audEquivalentCents,
+  exactAudCents,
   daysInclusive,
   KIND_LABELS,
   sourceLabel,
@@ -64,6 +65,7 @@ const householdTransactionPageQuery = graphql`
         from
         to
       }
+      audCents
       transferTxnId
       refundOfTxnId
       refundedByTxnIds
@@ -157,6 +159,7 @@ const FIELD_LABELS: Record<string, string> = {
   SPLITS: "Split",
   FINANCE: "Finance link",
   SPREAD: "Spread",
+  AUD_AMOUNT: "Exact AUD amount",
 };
 
 const ACTION_LABELS: Record<string, string> = {
@@ -543,7 +546,14 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
             ["Amount", money(t.amountCents, t.currency)],
             [
               "In AUD",
-              t.currency === "AUD" ? null : (
+              t.currency === "AUD" ? null : t.audCents != null ? (
+                <>
+                  {money(exactAudCents(t.amountCents, t.audCents) ?? 0, "AUD")}{" "}
+                  <span className="text-ink-muted">
+                    (exactly, from a receipt or purchase confirmation)
+                  </span>
+                </>
+              ) : (
                 <ErrorBoundary fallback={<>Couldn&rsquo;t be loaded</>}>
                   <Suspense fallback="…">
                     <AudEquivalent

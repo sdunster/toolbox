@@ -9,6 +9,8 @@ import { Link } from "react-router";
 import { formatCents } from "../../lib/money";
 import {
   audEquivalentCents,
+  exactAudCents,
+  EXACT_AUD_HINT,
   isoDaysAgo,
   KIND_LABELS,
   txnPath,
@@ -213,6 +215,7 @@ const householdPageQuery = graphql`
       beneficiaryPersonId
       business
       eventId
+      audCents
       transferTxnId
       refundOfTxnId
       refundedByTxnIds
@@ -778,15 +781,22 @@ function Content({ instanceId }: { instanceId: string }) {
               ]}
             >
               {[...data.householdTransactions].reverse().map((t) => {
+                // The exact AUD amount when a receipt gave one, else a
+                // rough equivalent at the day's rate.
+                const exactAud =
+                  t.currency === "AUD"
+                    ? null
+                    : exactAudCents(t.amountCents, t.audCents);
                 const aud =
                   t.currency === "AUD"
                     ? null
-                    : audEquivalentCents(
+                    : (exactAud ??
+                      audEquivalentCents(
                         t.amountCents,
                         t.currency,
                         t.postedDate,
                         data.txnRates,
-                      );
+                      ));
                 const chips = [
                   t.eventId
                     ? `Event: ${eventName.get(t.eventId) ?? t.eventId}`
@@ -867,8 +877,11 @@ function Content({ instanceId }: { instanceId: string }) {
                       {formatCents(t.amountCents)}
                       {t.currency === "AUD" ? "" : ` ${t.currency}`}
                       {aud !== null && (
-                        <span className="block text-xs text-ink-muted">
-                          ≈ {formatCents(aud)} AUD
+                        <span
+                          className="block text-xs text-ink-muted"
+                          title={exactAud === null ? undefined : EXACT_AUD_HINT}
+                        >
+                          {exactAud === null ? "≈" : "="} {formatCents(aud)} AUD
                         </span>
                       )}
                     </td>

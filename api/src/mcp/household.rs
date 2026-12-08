@@ -194,7 +194,7 @@ const TXN_FIELDS: &str = "id accountId postedDate amountCents currency descripti
     provisional manual sourceRef matchedTxnId voidedAt voidReason \
     provisionalMatch { provisionalTxnId confidence matchedAt } \
     kind category merchantId tags beneficiaryPersonId essential business eventId \
-    spread { from to } \
+    spread { from to } audCents \
     transferTxnId refundOfTxnId refundedByTxnIds \
     splits { amountCents note kind category merchantId tags beneficiaryPersonId essential \
     business eventId spread { from to } } \
@@ -338,7 +338,10 @@ const TXN_KINDS: [&str; 9] = [
     "NOTICE",
 ];
 
-const ENRICHMENT_FIELDS: [&str; 13] = [
+/// At most this many transactions in one `set_household_aud_amounts` call.
+const MAX_AUD_AMOUNTS: usize = 50;
+
+const ENRICHMENT_FIELDS: [&str; 14] = [
     "KIND",
     "CATEGORY",
     "MERCHANT",
@@ -352,6 +355,7 @@ const ENRICHMENT_FIELDS: [&str; 13] = [
     "SPLITS",
     "FINANCE",
     "SPREAD",
+    "AUD_AMOUNT",
 ];
 
 /// How get_household_spending_summary can group.
@@ -594,6 +598,10 @@ pub(super) fn txn_schema() -> Value {
             "from": { "type": "string" },
             "to": { "type": "string" },
         } });
+    schema["properties"]["audCents"] = json!({ "type": ["integer", "null"], "description":
+        "On a transaction in another currency: what it came to in AUD, exactly, off a receipt \
+        or purchase confirmation (set_household_aud_amounts). Always positive - the sign is \
+        amountCents's. Reports use it in place of a figure converted at the day's rate." });
     if let (Some(props), Value::Object(manual)) = (schema["properties"].as_object_mut(), manual) {
         props.extend(manual);
     }
@@ -620,8 +628,8 @@ pub fn catalogue() -> Vec<Value> {
     confirmation_props.insert(
         "clear".into(),
         json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS },
-            "description": "Fields to remove the value of. SPLITS removes a split and \
-                FINANCE a link to a finance record; TRANSFER \
+            "description": "Fields to remove the value of. SPLITS removes a split, \
+                FINANCE a link to a finance record and AUD_AMOUNT an exact AUD amount; TRANSFER \
                 and REFUND are refused (use unlink_household_transaction)." }),
     );
     let mut split_props = enrichment_props();
@@ -1492,6 +1500,62 @@ pub fn catalogue() -> Vec<Value> {
                 "skipped": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
             } })),
             "annotations": { "title": "Link a transaction to a finance record", "idempotentHint": true },
+        }),
+        json!({
+            "name": "set_household_aud_amounts",
+            "title": "Record exact AUD amounts",
+            "description": "Record what transactions in another currency came to in AUD, \
+                EXACTLY, for up to 50 at once - a US card used in Australia shows only USD, \
+                while the receipt, invoice or purchase confirmation says what was charged in \
+                AUD. `audCents` is that figure in AUD cents, always positive (for a refund \
+                too: the sign is the transaction's own). Reports then use it in place of an \
+                amount converted at the day's exchange rate, and the parts of a split share \
+                it in proportion. ONLY a figure you have read from a document or the user \
+                gave you: never one you converted or estimated yourself - without one, leave \
+                the transaction alone and the rate is used. Refused for a transaction already \
+                in AUD. A proposal: give an honest `confidence` (0-100) that this is the AUD \
+                amount of this very transaction. Replaces an unconfirmed amount; one the user \
+                confirmed is left alone (`skipped`). Each transaction is its own write: one \
+                that is refused comes back with its `error` and does not stop the others, so \
+                read `failed`. Setting the same amount again changes nothing. To remove one, \
+                confirm_household_enrichment with clear [\"AUD_AMOUNT\"]. A purchase entered \
+                in AUD as a provisional transaction gets this by itself when it is matched \
+                to its transaction in another currency. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "amounts": { "type": "array", "minItems": 1, "maxItems": MAX_AUD_AMOUNTS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "txnId": { "type": "string" },
+                                "audCents": { "type": "integer", "minimum": 1,
+                                    "description": "AUD cents, positive." },
+                                "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+                            },
+                            "required": ["txnId", "audCents"],
+                        } },
+                    "confidence": { "type": "integer", "minimum": 0, "maximum": 100,
+                        "description": "For every transaction that gives none of its own." },
+                },
+                "required": ["instanceId", "amounts"],
+            },
+            "outputSchema": wrap("amounts", json!({ "type": "object", "properties": {
+                "set": { "type": "integer", "description": "Amounts newly set or replaced." },
+                "unchanged": { "type": "integer", "description": "Already that amount." },
+                "skipped": { "type": "integer", "description": "Left alone: the user \
+                    confirmed another amount." },
+                "failed": { "type": "integer", "description": "Refused: see each `error`." },
+                "results": { "type": "array", "description": "One per transaction, in order.",
+                    "items": { "type": "object", "properties": {
+                        "txnId": { "type": "string" },
+                        "outcome": { "type": ["string", "null"],
+                            "enum": ["SET", "UNCHANGED", "SKIPPED", null] },
+                        "error": { "type": ["string", "null"] },
+                    } } },
+            } })),
+            "annotations": { "title": "Record exact AUD amounts", "idempotentHint": true },
         }),
         json!({
             "name": "list_household_rules",
@@ -2384,6 +2448,7 @@ where
             rename(ctx.run(&doc, vars).await, field, "link")
         }
         "link_household_transfers" => link_transfers(ctx, arguments).await,
+        "set_household_aud_amounts" => set_aud_amounts(ctx, arguments).await,
         "unlink_household_transaction" => {
             let Some(instance_id) = string_arg(arguments, "instanceId") else {
                 return Some(missing_argument("instanceId"));
@@ -2743,6 +2808,78 @@ where
     }
     ToolOutcome::Ok(json!({ "links": {
         "linked": linked, "unchanged": unchanged, "failed": failed, "results": results,
+    } }))
+}
+
+/// `set_household_aud_amounts`: the single-transaction mutation, once per
+/// transaction. Each is its own write, so one that is refused is reported
+/// and the rest still go through. The list's shape is checked first.
+async fn set_aud_amounts<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
+where
+    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
+{
+    let Some(instance_id) = string_arg(arguments, "instanceId") else {
+        return missing_argument("instanceId");
+    };
+    let Some(amounts) = arguments.get("amounts").and_then(Value::as_array) else {
+        return missing_argument("amounts");
+    };
+    if amounts.is_empty() || amounts.len() > MAX_AUD_AMOUNTS {
+        return ToolOutcome::error(format!(
+            "\"amounts\" takes 1 to {MAX_AUD_AMOUNTS} transactions"
+        ));
+    }
+    let default = arguments.get("confidence").and_then(Value::as_i64);
+    let mut items = Vec::with_capacity(amounts.len());
+    for (i, item) in amounts.iter().enumerate() {
+        let bad = |what: &str| ToolOutcome::error(format!("Amount {}: {what}", i + 1));
+        let Some(txn_id) = string_arg(item, "txnId") else {
+            return bad("missing or invalid \"txnId\"");
+        };
+        let Some(aud_cents) = item.get("audCents").and_then(Value::as_i64) else {
+            return bad("missing or invalid \"audCents\" (whole AUD cents)");
+        };
+        let Some(confidence) = item.get("confidence").and_then(Value::as_i64).or(default) else {
+            return bad("no \"confidence\", and the call gives none");
+        };
+        items.push((txn_id, aud_cents, confidence));
+    }
+    let doc = "mutation McpSetAudAmount($instanceId: ID!, $txnId: ID!, $audCents: Int!, \
+        $confidence: Int!) { setHouseholdAudAmount(instanceId: $instanceId, txnId: $txnId, \
+        audCents: $audCents, confidence: $confidence) { applied skipped } }";
+    let (mut set, mut unchanged, mut skipped, mut failed) = (0, 0, 0, 0);
+    let mut results = Vec::with_capacity(items.len());
+    for (txn_id, aud_cents, confidence) in items {
+        let vars = json!({
+            "instanceId": instance_id, "txnId": txn_id, "audCents": aud_cents,
+            "confidence": confidence,
+        });
+        let (outcome, error) = match ctx.run(doc, vars).await {
+            Ok(data) => {
+                let result = &data["setHouseholdAudAmount"];
+                let has = |key: &str| result[key].as_array().is_some_and(|a| !a.is_empty());
+                let outcome = if has("applied") {
+                    set += 1;
+                    "SET"
+                } else if has("skipped") {
+                    skipped += 1;
+                    "SKIPPED"
+                } else {
+                    unchanged += 1;
+                    "UNCHANGED"
+                };
+                (json!(outcome), Value::Null)
+            }
+            Err(messages) => {
+                failed += 1;
+                (Value::Null, json!(messages.join("; ")))
+            }
+        };
+        results.push(json!({ "txnId": txn_id, "outcome": outcome, "error": error }));
+    }
+    ToolOutcome::Ok(json!({ "amounts": {
+        "set": set, "unchanged": unchanged, "skipped": skipped, "failed": failed,
+        "results": results,
     } }))
 }
 

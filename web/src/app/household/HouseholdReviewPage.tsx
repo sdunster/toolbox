@@ -25,6 +25,8 @@ import { formatCents } from "../../lib/money";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
 import {
   audEquivalentCents,
+  exactAudCents,
+  EXACT_AUD_HINT,
   isoDaysAgo,
   KIND_LABELS,
   spreadLabel,
@@ -127,6 +129,7 @@ function Meaning({ t, names }: { t: Txn; names: Names }) {
         ? "Business expense"
         : "Invoice payment"
       : null,
+    t.audCents != null ? "Exact AUD amount" : null,
     ...t.tags.map((tag) => `#${tag}`),
   ].filter((c): c is string => c !== null);
   return (
@@ -187,29 +190,35 @@ const LinkedContext = createContext<{
 const detail = "text-xs text-ink-muted";
 
 /**
- * A foreign amount's rough AUD equivalent, at the rate on or before the
- * date — nothing for an AUD amount, or when no such rate is loaded.
+ * A foreign amount in AUD: the exact amount when the transaction carries
+ * one (`audCents`), else a rough equivalent at the rate on or before the
+ * date — nothing for an AUD amount, or when there is neither.
  */
 function Aud({
   cents,
   currency,
   date,
+  exact,
   block,
 }: {
   cents: number;
   currency: string;
   date: string;
+  exact: number | null | undefined;
   block?: boolean;
 }) {
   const { rates } = use(LinkedContext);
   if (currency === "AUD") return null;
-  const aud = audEquivalentCents(cents, currency, date, rates);
+  const known = exactAudCents(cents, exact);
+  const aud = known ?? audEquivalentCents(cents, currency, date, rates);
   if (aud === null) return null;
   return (
     <span
       className={`text-xs font-normal text-ink-muted ${block ? "block" : ""}`}
+      title={known === null ? undefined : EXACT_AUD_HINT}
     >
-      {block ? "" : " "}≈ {formatCents(aud)} AUD
+      {block ? "" : " "}
+      {known === null ? "≈" : "="} {formatCents(aud)} AUD
     </span>
   );
 }
@@ -230,7 +239,12 @@ function LinkedSummary({ label, t }: { label: string; t: Txn }) {
         </span>{" "}
         · {t.description}
       </Link>
-      <Aud cents={t.amountCents} currency={t.currency} date={t.postedDate} />
+      <Aud
+        cents={t.amountCents}
+        currency={t.currency}
+        date={t.postedDate}
+        exact={t.audCents}
+      />
     </span>
   );
 }
@@ -480,6 +494,7 @@ function TxnTable({
                   cents={t.amountCents}
                   currency={t.currency}
                   date={t.postedDate}
+                  exact={t.audCents}
                 />
               </td>
               {extra && <td className={td}>{extra.cell(t)}</td>}
@@ -718,6 +733,7 @@ function Content({ instanceId }: { instanceId: string }) {
                   cents={first.amountCents}
                   currency={first.currency}
                   date={first.postedDate}
+                  exact={first.audCents}
                 />
               )}
             </span>

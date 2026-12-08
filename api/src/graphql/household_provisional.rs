@@ -429,7 +429,7 @@ pub async fn match_txn<A: App + HasDb>(
                 db::MAX_HOUSEHOLD_RECEIPTS
             ));
         }
-        let merged = provisional::merge(&prov, &bank);
+        let merged = provisional::merge(&prov, &bank, confidence);
         let now = crate::clock::now_sec();
         let write = db::ProvisionalMatchWrite {
             bank: db::TxnEnrichmentWrite {

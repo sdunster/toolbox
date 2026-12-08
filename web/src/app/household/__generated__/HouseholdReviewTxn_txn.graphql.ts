@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<d4755db0edae281cd0eb2af2265548f8>>
+ * @generated SignedSource<<50f941fad84950fbbbcba624fa4b57c5>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -9,7 +9,7 @@
 // @ts-nocheck
 
 import { ReaderFragment } from 'relay-runtime';
-export type HouseholdEnrichmentField = "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "SPREAD" | "TAGS" | "TRANSFER" | "%future added value";
+export type HouseholdEnrichmentField = "AUD_AMOUNT" | "BENEFICIARY" | "BUSINESS" | "CATEGORY" | "ESSENTIAL" | "EVENT" | "FINANCE" | "KIND" | "MERCHANT" | "REFUND" | "SPLITS" | "SPREAD" | "TAGS" | "TRANSFER" | "%future added value";
 export type HouseholdEnrichmentSource = "HUMAN" | "LLM" | "RULE" | "%future added value";
 export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future added value";
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
@@ -17,6 +17,7 @@ import { FragmentRefs } from "relay-runtime";
 export type HouseholdReviewTxn_txn$data = {
   readonly accountId: string;
   readonly amountCents: number;
+  readonly audCents: number | null | undefined;
   readonly balanceAfterCents: number | null | undefined;
   readonly bankCategory: string | null | undefined;
   readonly bankMerchant: string | null | undefined;
@@ -240,6 +241,13 @@ return {
       "alias": null,
       "args": null,
       "kind": "ScalarField",
+      "name": "audCents",
+      "storageKey": null
+    },
+    {
+      "alias": null,
+      "args": null,
+      "kind": "ScalarField",
       "name": "transferTxnId",
       "storageKey": null
     },
@@ -355,6 +363,6 @@ return {
 };
 })();
 
-(node as any).hash = "e2295e8069514cbd760378db2ac8f680";
+(node as any).hash = "fc681b3a9d12ce0adeb3bb61b6acfc8b";
 
 export default node;

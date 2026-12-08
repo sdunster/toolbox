@@ -53,6 +53,7 @@ function txn(id: string, over: Record<string, unknown> = {}) {
     refundedByTxnIds: [],
     splits: [],
     financeLink: null,
+    audCents: null,
     provenance: [
       { field: "KIND", source: "LLM", confidence: 90, confirmed: false },
       { field: "CATEGORY", source: "LLM", confidence: 90, confirmed: false },
@@ -134,6 +135,12 @@ describe("HouseholdReviewPage", () => {
           kind: "FEE",
           description: "EARLY FEE",
         }),
+        // A receipt said what this one came to: shown instead of a guess.
+        txn("receipt", {
+          currency: "USD",
+          description: "KIAMA CAFE",
+          audCents: 7123,
+        }),
         txn("local"),
       ],
     });
@@ -143,6 +150,12 @@ describe("HouseholdReviewPage", () => {
     ).closest("tr")!;
     // USD 45.00 at 0.5 USD per AUD.
     expect(usd).toHaveTextContent("-45.00 USD≈ -90.00 AUD");
+    const exact = screen
+      .getByRole("link", { name: "KIAMA CAFE" })
+      .closest("tr")!;
+    expect(exact).toHaveTextContent("-45.00 USD= -71.23 AUD");
+    expect(exact).not.toHaveTextContent("≈");
+    expect(screen.getByText("Exact AUD amount")).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: "EARLY FEE" }).closest("tr"),
     ).not.toHaveTextContent("≈");

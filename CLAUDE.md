@@ -701,7 +701,9 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     refund is a link to that page). **A foreign amount shows a rough AUD equivalent**
     (`lib/household.ts`'s `audEquivalentCents`, the rate on or before the date from
     `householdFxRates`): a display mirror only, like `lib/money.ts` — the API's own
-    conversion is what totals use. Chart colours are the two `--color-chart-*` tokens
+    conversion is what totals use. **A transaction with an exact AUD amount shows that
+    instead** (`exactAudCents`; "= 15.37 AUD" where an estimate reads "≈"), on all three
+    places a foreign amount appears — keep the two visibly different. Chart colours are the two `--color-chart-*` tokens
     in `app.css` (validated light and dark); a new series needs a new validated token,
     not a reused accent.
   - **Follow-up flags (`flagHouseholdFollowUp`/`clearHouseholdFollowUp`,
@@ -939,6 +941,27 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     instance** — it records no payment (`recordInvoicePayment` does) — pins no kind and sets
     none, and the spending summary doesn't read it. The link isn't re-checked later: a deleted
     expense leaves a dangling id.
+  - **Exact AUD amounts (`setHouseholdAudAmount`, `set_household_aud_amounts`): what a
+    foreign-currency transaction came to in AUD, off a receipt.** The US cards are used in
+    Australia and their exports carry only USD (Apple's OFX and CSV were checked: no
+    original-currency amount anywhere), so the rate on the posted date only approximates
+    what was charged. `aud_cents` in the enrichment is that figure — **a magnitude, always
+    positive; the sign is the transaction's** — and `summary::spending_lines` uses it in
+    place of `to_aud_cents`, rate or no rate (`enrich::exact_aud_cents`), so it also makes
+    a transaction from before the earliest loaded rate countable. The parts of a split
+    share it pro rata as differences of a cumulative figure, like a spread's shares, so
+    they add up to it exactly; a spread then divides that. It is an enrichment field
+    (`enrich::Field::AudAmount`) handled like a finance link, **not part of
+    `EnrichmentPatch`**: it is about one whole transaction, so a rule can't set one and a
+    split part can't carry one. A proposal (source `llm`, a confidence) that replaces an
+    unconfirmed amount, leaves a confirmed one alone (`skipped`), is confirmed with the
+    rest of the transaction and removed by `clear: [AUD_AMOUNT]`. Refused for an AUD
+    transaction (`enrich::check_aud_amount`). The MCP tool takes up to 50, one write each
+    like `link_household_transfers`, and tells the client to give only a figure it read
+    or was told — never one it converted itself. **A provisional transaction entered in
+    AUD and matched to a row in another currency sets it by itself**
+    (`provisional::merge`, at the match's confidence): the receipt's amount would
+    otherwise be lost with the superseded row.
   - **The spending summary (`household/summary.rs`, `householdSpendingSummary`,
     `get_household_spending_summary`) is a pure function over the period's transactions read
     whole** (≤ 2 years), like the finance reports. **Only `spend`, net of `refund`, is
@@ -949,8 +972,9 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     beneficiary, event or business flag of its own, takes its linked purchase's (the purchase's
     largest part's, if that is split) — the purchase is fetched by id even when it is outside
     the period. Everything is AUD cents: another currency converts at the rate on or before the
-    posted date (`summary::to_aud_cents`), and a line with no such rate is left out and listed
-    in `unconverted`, never priced at a guess. `business` lines are the sole trader's — totalled
+    posted date (`summary::to_aud_cents`) unless the transaction carries its exact AUD amount
+    (above), and a line with neither is left out and listed in `unconverted`, never priced at
+    a guess. `business` lines are the sole trader's — totalled
     apart, in no group. A line with an `event` is spending but not _baseline_ spending. Groups:
     category, category group, merchant, beneficiary, account, month, event (a `null` key is "no
     value"). Filters narrow the spending only; `accountId` narrows everything. **Nothing is

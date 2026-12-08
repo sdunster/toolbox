@@ -31,6 +31,7 @@ export interface ReviewTxn {
   readonly refundOfTxnId: string | null | undefined;
   readonly splits: readonly unknown[];
   readonly financeLink: { readonly kind: string } | null | undefined;
+  readonly audCents?: number | null | undefined;
   readonly provenance: readonly ReviewProvenance[];
   readonly followUp: unknown;
 }
@@ -67,6 +68,8 @@ export function reviewGroupKey(t: ReviewTxn): string {
     t.transferTxnId ? "transfer" : null,
     t.refundOfTxnId ? "refund" : null,
     t.financeLink?.kind ?? null,
+    // Whether each has an exact AUD amount: the amounts themselves differ.
+    t.audCents != null,
     t.currency,
     t.splits.length > 0 ? t.id : null,
   ]);

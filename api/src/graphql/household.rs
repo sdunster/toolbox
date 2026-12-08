@@ -1602,6 +1602,8 @@ pub enum HouseholdEnrichmentField {
     Finance,
     /// The days it covers (`spread`).
     Spread,
+    /// What it came to in AUD, exactly (`audCents`).
+    AudAmount,
 }
 
 impl From<household::enrich::Field> for HouseholdEnrichmentField {
@@ -1621,6 +1623,7 @@ impl From<household::enrich::Field> for HouseholdEnrichmentField {
             F::Splits => Self::Splits,
             F::Finance => Self::Finance,
             F::Spread => Self::Spread,
+            F::AudAmount => Self::AudAmount,
         }
     }
 }
@@ -1642,6 +1645,7 @@ impl From<HouseholdEnrichmentField> for household::enrich::Field {
             F::Splits => Self::Splits,
             F::Finance => Self::Finance,
             F::Spread => Self::Spread,
+            F::AudAmount => Self::AudAmount,
         }
     }
 }
@@ -1717,6 +1721,12 @@ pub struct HouseholdEnrichmentValues {
     /// Only on a rule's `set`: the spread it gives each transaction, in
     /// months from that transaction's date.
     pub spread_months: Option<HouseholdSpreadMonths>,
+    /// On a transaction in another currency: what it came to in AUD,
+    /// exactly, as a receipt or purchase confirmation says
+    /// (`setHouseholdAudAmount`). A magnitude, always positive — the sign
+    /// is `amountCents`'s. Reports use it in place of a converted figure.
+    /// Never on a rule's `set`.
+    pub aud_cents: Option<i64>,
 }
 
 /// The days a payment covers, both inclusive.
@@ -1876,6 +1886,7 @@ impl From<&db::TxnEnrichment> for HouseholdEnrichmentValues {
             event_id: e.event_id.clone().map(ID),
             spread: e.spread.as_ref().map(Into::into),
             spread_months: None,
+            aud_cents: e.aud_cents,
         }
     }
 }
@@ -3276,6 +3287,46 @@ pub async fn link_finance_record<A: App + HasDb>(
     .await
 }
 
+/// `setHouseholdAudAmount`: what one transaction in another currency came
+/// to in AUD, exactly.
+pub async fn set_aud_amount<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    txn_id: &str,
+    aud_cents: i64,
+    confidence: i32,
+) -> Result<HouseholdEnrichmentResult> {
+    use household::enrich;
+    let instance = household_instance(app, instance_id).await?;
+    let confidence = checked_confidence(confidence)?;
+    let txn = instance_txn(app, &instance, txn_id).await?;
+    if txn.superseded_at.is_some() {
+        return Err(anyhow!(
+            "transaction {txn_id} was superseded and can't be enriched"
+        ));
+    }
+    enrich::check_aud_amount(&txn, aud_cents).map_err(|e| anyhow!(e))?;
+    let write = EnrichmentWrite {
+        action: db::EnrichmentAction::Propose,
+        source: db::EnrichmentSource::Llm,
+        confidence: Some(confidence),
+        user_id: caller_user_id(ctx),
+    };
+    write_enrichment(app, txn, &write, |current| {
+        Ok(
+            match enrich::set_aud_amount(current, aud_cents, confidence) {
+                enrich::AudOutcome::Applied(e) => (*e, vec![enrich::Field::AudAmount], Vec::new()),
+                enrich::AudOutcome::Unchanged => (current.clone(), Vec::new(), Vec::new()),
+                enrich::AudOutcome::Skipped => {
+                    (current.clone(), Vec::new(), vec![enrich::Field::AudAmount])
+                }
+            },
+        )
+    })
+    .await
+}
+
 /// `householdTransferSuggestions`: candidate pairs in a date range, for
 /// someone to accept with `linkHouseholdTransfer`. Links nothing.
 pub async fn transfer_suggestions<A: App + HasDb>(
@@ -3915,6 +3966,7 @@ impl From<db::HouseholdRule> for HouseholdRule {
                     }
                     _ => None,
                 },
+                aud_cents: None,
             },
             created_at: r.created_at as i64,
             updated_at: r.updated_at as i64,
