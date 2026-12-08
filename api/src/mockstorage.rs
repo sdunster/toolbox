@@ -131,6 +131,19 @@ impl storage::Handler for Storage {
         let path = self.path_for(key)?;
         Ok(format!("file://{}", path.display()))
     }
+
+    /// As [`Self::presign_get_download`], marked so a test can tell the two
+    /// links apart.
+    async fn presign_get_inline(
+        &self,
+        key: &str,
+        filename: &str,
+        _content_type: &str,
+    ) -> Result<String> {
+        let _ = storage::sanitize_download_filename(filename);
+        let path = self.path_for(key)?;
+        Ok(format!("file://{}#inline", path.display()))
+    }
 }
 
 #[cfg(test)]

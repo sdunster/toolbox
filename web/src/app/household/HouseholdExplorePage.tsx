@@ -1282,7 +1282,13 @@ function Content({
                           <Link to={txnPath(l.txnId)} className={linkButton}>
                             {t?.description ?? l.txnId}
                           </Link>
-                          {receipts > 0 && <ReceiptMark count={receipts} />}
+                          {receipts > 0 && (
+                            <ReceiptMark
+                              instanceId={instanceId}
+                              txnId={l.txnId}
+                              count={receipts}
+                            />
+                          )}
                           {t?.provisional && (
                             <span className="ml-2 text-xs text-ink-muted">
                               provisional

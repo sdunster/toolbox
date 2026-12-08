@@ -266,7 +266,7 @@ function TxnTable({
   actions: (t: Txn) => ReactNode;
   extra?: { heading: string; cell: (t: Txn) => ReactNode };
 }) {
-  const { receipts } = use(LinkedContext);
+  const { receipts, instanceId } = use(LinkedContext);
   // The rows whose details are showing.
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const toggle = (id: string) =>
@@ -311,7 +311,13 @@ function TxnTable({
                     <Link to={txnPath(t.id)} className={txnLink}>
                       {t.description}
                     </Link>
-                    {count > 0 && <ReceiptMark count={count} />}
+                    {count > 0 && (
+                      <ReceiptMark
+                        instanceId={instanceId}
+                        txnId={t.id}
+                        count={count}
+                      />
+                    )}
                   </td>
                   <td
                     className={`${td} text-right font-mono whitespace-nowrap`}

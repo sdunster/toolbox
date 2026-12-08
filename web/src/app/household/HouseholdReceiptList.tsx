@@ -1,13 +1,8 @@
 import { useState } from "react";
-import {
-  fetchQuery,
-  graphql,
-  useFragment,
-  useRelayEnvironment,
-} from "react-relay";
+import { graphql, useFragment, useRelayEnvironment } from "react-relay";
 import type { HouseholdReceiptList_receipts$key } from "./__generated__/HouseholdReceiptList_receipts.graphql";
-import type { HouseholdReceiptListFileQuery } from "./__generated__/HouseholdReceiptListFileQuery.graphql";
 import { formatCents } from "../../lib/money";
+import { mayShowInTab, openPendingTab, receiptFileLinks } from "./openReceipt";
 
 const linkClass =
   "text-accent underline-offset-2 hover:underline focus-visible:underline";
@@ -15,42 +10,39 @@ const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
 const td = "px-3 py-2 align-top text-sm text-ink";
 
 /**
- * A receipt's file: asks for a short-lived link when clicked and opens it.
- * The file is only ever downloaded, never rendered in the app.
+ * A receipt's file: asks for a short-lived link when clicked. A PDF or an
+ * image opens in a new browser tab; anything else (text, HTML, an email) is
+ * saved. Either way the file is never rendered in the app itself.
  */
-function ReceiptDownload({
+function ReceiptFile({
   instanceId,
   receiptId,
+  contentType,
   label,
 }: {
   instanceId: string;
   receiptId: string;
+  contentType: string | null | undefined;
   label: string;
 }) {
   const environment = useRelayEnvironment();
   const [failed, setFailed] = useState(false);
   const open = () => {
     setFailed(false);
-    fetchQuery<HouseholdReceiptListFileQuery>(
-      environment,
-      graphql`
-        query HouseholdReceiptListFileQuery($instanceId: ID!, $receiptId: ID!) {
-          householdReceiptFile(instanceId: $instanceId, receiptId: $receiptId) {
-            url
-          }
-        }
-      `,
-      { instanceId, receiptId },
-    )
-      .toPromise()
-      .then((d) => {
-        if (d?.householdReceiptFile.url) {
-          window.open(d.householdReceiptFile.url, "_blank", "noopener");
+    const tab = mayShowInTab(contentType) ? openPendingTab() : null;
+    receiptFileLinks(environment, instanceId, receiptId)
+      .then(({ url, viewUrl }) => {
+        if (tab && viewUrl) {
+          tab.go(viewUrl);
         } else {
-          setFailed(true);
+          tab?.close();
+          window.location.assign(url);
         }
       })
-      .catch(() => setFailed(true));
+      .catch(() => {
+        tab?.close();
+        setFailed(true);
+      });
   };
   return (
     <>
@@ -65,8 +57,8 @@ function ReceiptDownload({
 }
 
 /**
- * A transaction's receipts: what each says, its lines, and the file as a
- * download. The transcription is the merchant's words, shown as text only.
+ * A transaction's receipts: what each says, its lines, and the file (opened
+ * in a tab, or saved). The transcription is the merchant's words, shown as text only.
  */
 export function HouseholdReceiptList({
   instanceId,
@@ -85,6 +77,7 @@ export function HouseholdReceiptList({
         id
         hasFile
         filename
+        contentType
         text
         merchantName
         purchasedOn
@@ -116,9 +109,10 @@ export function HouseholdReceiptList({
           [
             "File",
             r.hasFile && (
-              <ReceiptDownload
+              <ReceiptFile
                 instanceId={instanceId}
                 receiptId={r.id}
+                contentType={r.contentType}
                 label={r.filename ?? "Download"}
               />
             ),

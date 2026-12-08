@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<489420af2468ca951ffb78d1581868b3>>
+ * @generated SignedSource<<93174e56e45634d4da1720459a11bf08>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -12,6 +12,7 @@ import { ReaderFragment } from 'relay-runtime';
 export type HouseholdReceiptLineKind = "DISCOUNT" | "OTHER" | "PRODUCT" | "ROUNDING" | "SHIPPING" | "SURCHARGE" | "TAX" | "TIP" | "%future added value";
 import { FragmentRefs } from "relay-runtime";
 export type HouseholdReceiptList_receipts$data = ReadonlyArray<{
+  readonly contentType: string | null | undefined;
   readonly currency: string | null | undefined;
   readonly filename: string | null | undefined;
   readonly hasFile: boolean;
@@ -62,6 +63,13 @@ const node: ReaderFragment = {
       "args": null,
       "kind": "ScalarField",
       "name": "filename",
+      "storageKey": null
+    },
+    {
+      "alias": null,
+      "args": null,
+      "kind": "ScalarField",
+      "name": "contentType",
       "storageKey": null
     },
     {
@@ -157,6 +165,6 @@ const node: ReaderFragment = {
   "abstractKey": null
 };
 
-(node as any).hash = "8e0d542bf326e8913dc82d4dda7347cb";
+(node as any).hash = "5c91444539da0024ce8e001d30c11286";
 
 export default node;

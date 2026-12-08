@@ -1,4 +1,12 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { render, screen, within, waitFor } from "@testing-library/react";
 import UserEvent from "@testing-library/user-event";
 import { setupServer } from "msw/node";
@@ -390,12 +398,12 @@ describe("HouseholdExplorePage", () => {
       "tr",
     )!;
     expect(
-      within(row).getByRole("img", { name: "Has a receipt" }),
+      within(row).getByRole("button", { name: "Open receipt" }),
     ).toBeInTheDocument();
     expect(
       within(
         screen.getByRole("link", { name: "ROW cafe" }).closest("tr")!,
-      ).queryByRole("img"),
+      ).queryByRole("button", { name: /receipt/ }),
     ).not.toBeInTheDocument();
     // Nothing is fetched until the line is opened.
     expect(asked).toBeUndefined();
@@ -410,5 +418,67 @@ describe("HouseholdExplorePage", () => {
     expect(screen.getByText("Type: EFTPOS")).toBeInTheDocument();
     await user.click(button);
     expect(screen.queryByText("Type: EFTPOS")).toBeNull();
+  });
+
+  it("shows a line's receipt in a new tab, opened before its link is fetched", async () => {
+    usePage();
+    const tab = {
+      opener: {} as unknown,
+      location: { replace: vi.fn() },
+      close: vi.fn(),
+    };
+    const open = vi
+      .spyOn(window, "open")
+      .mockReturnValue(tab as unknown as Window);
+    let fileAsked: unknown;
+    server.use(
+      relayEndpoint.query("openReceiptForTxnQuery", () =>
+        HttpResponse.json({
+          data: {
+            householdReceipts: [
+              {
+                __typename: "HouseholdReceipt",
+                id: "email",
+                hasFile: true,
+                contentType: "text/html",
+              },
+              {
+                __typename: "HouseholdReceipt",
+                id: "scan",
+                hasFile: true,
+                contentType: "application/pdf",
+              },
+            ],
+          },
+        }),
+      ),
+      relayEndpoint.query("openReceiptFileQuery", ({ variables }) => {
+        fileAsked = variables;
+        return HttpResponse.json({
+          data: {
+            householdReceiptFile: {
+              url: "https://files.example/save",
+              viewUrl: "https://files.example/view",
+            },
+          },
+        });
+      }),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    const row = (await screen.findByRole("link", { name: "ROW shop" })).closest(
+      "tr",
+    )!;
+    await user.click(within(row).getByRole("button", { name: "Open receipt" }));
+    expect(open).toHaveBeenCalledWith("", "_blank");
+    await waitFor(() =>
+      expect(tab.location.replace).toHaveBeenCalledWith(
+        "https://files.example/view",
+      ),
+    );
+    // The PDF, not the emailed HTML, and the tab can't reach the app.
+    expect(fileAsked).toEqual({ instanceId: "inst-home", receiptId: "scan" });
+    expect(tab.opener).toBeNull();
+    open.mockRestore();
   });
 });

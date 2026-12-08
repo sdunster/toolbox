@@ -2034,6 +2034,12 @@ type HouseholdReceiptFile {
 	A short-lived link that downloads the file.
 	"""
 	url: String!
+	"""
+	A short-lived link that shows the file in a browser tab instead of
+	saving it: a PDF or an image only, `null` for anything else (text,
+	HTML, an email), which is only ever a download.
+	"""
+	viewUrl: String
 	filename: String!
 	contentType: String!
 	"""

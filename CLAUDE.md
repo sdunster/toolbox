@@ -707,8 +707,8 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     `/app/household/txn/:txnId` is one transaction — the bank's
     facts (or, for a provisional one, what was entered, and whether it is still open,
     matched or voided), the meaning with who set each field, its split, its receipts (what
-    each says, its lines, and the file as a download — a short-lived link fetched on click,
-    never rendered), links and history — and is
+    each says, its lines, and the file — a short-lived link fetched on click, never
+    rendered in the app itself), links and history — and is
     where every other page points when it names a transaction (a linked transfer or
     refund is a link to that page). **A foreign amount shows a rough AUD equivalent**
     (`lib/household.ts`'s `audEquivalentCents`, the rate on or before the date from
@@ -1000,7 +1000,15 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     transaction — imported or provisional — at most `db::MAX_HOUSEHOLD_RECEIPTS` each. A
     file is a PDF, an image, or an emailed receipt as text, HTML or the message itself
     (`receipt::CONTENT_TYPES`, checked by the resolvers, not only the MCP tools); HTML is
-    only ever a download, never rendered in the app. It lives in the private mail bucket at
+    only ever a download, never rendered in the app. **A PDF or an image can be shown in
+    a browser tab**: `householdReceiptFile.viewUrl` is a second presigned link, served
+    `Content-Disposition: inline` with the stored content type, and `null` for every other
+    type (`receipt::viewable` — keep HTML, text and messages off it). The receipt icon on a
+    row opens the transaction's first such file, and the file link in a receipt list does the
+    same for its own (`openReceipt.ts`); a receipt with neither opens the transaction's page.
+    Safari only lets a click open a tab while it is being handled, so the tab is opened
+    first and pointed at the link once it is fetched (`openPendingTab`) — don't move the
+    `window.open` after the request. It lives in the private mail bucket at
     `household-receipts/{instance_id}/{nanoid}/{filename}` — **per instance, not per
     transaction**, because the row's `txn_id` changes when a provisional transaction is
     matched and the file must not move — and is **kept for good**: `removeHouseholdReceipt`

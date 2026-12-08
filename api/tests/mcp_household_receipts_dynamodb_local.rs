@@ -213,6 +213,19 @@ async fn a_receipt_is_attached_read_back_and_refused_when_wrong() {
     .unwrap()["receipt"]
         .clone();
     assert_eq!(photo["hasFile"], true);
+
+    // A photo can be shown in a browser tab; the emailed text is only ever
+    // a download.
+    use toolbox::graphql::household_receipts::receipt_file;
+    let shown = receipt_file(&*w.f.app, &w.instance, photo["id"].as_str().unwrap(), false)
+        .await
+        .unwrap();
+    assert!(shown.view_url.unwrap().ends_with("#inline"));
+    assert!(!shown.url.ends_with("#inline"));
+    let saved = receipt_file(&*w.f.app, &w.instance, id, false)
+        .await
+        .unwrap();
+    assert_eq!(saved.view_url, None);
     assert!(photo["text"].is_null());
     let reply = rpc(
         &w.f,

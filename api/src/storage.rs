@@ -130,6 +130,19 @@ pub trait Handler: Sync {
         filename: &str,
     ) -> impl Future<Output = Result<String>> + Send;
 
+    /// A presigned GET URL the browser shows in a tab instead of saving
+    /// (`Content-Disposition: inline`), served as `content_type` whatever
+    /// the object was stored with. Only for a type the caller has decided
+    /// is safe to render — a PDF or an image, never HTML: see
+    /// `household::receipt::viewable`. `filename` is sanitised as in
+    /// [`Self::presign_get_download`].
+    fn presign_get_inline(
+        &self,
+        key: &str,
+        filename: &str,
+        content_type: &str,
+    ) -> impl Future<Output = Result<String>> + Send;
+
     /// A presigned PUT into the **public** email-assets bucket (see the
     /// module doc) for exactly `content_length` bytes of `content_type`.
     /// `key` is the object key, which is also its path under the web origin.

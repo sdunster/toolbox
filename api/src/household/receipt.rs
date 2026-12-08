@@ -48,6 +48,22 @@ pub const CONTENT_TYPES: [&str; 10] = [
     "message/rfc822",
 ];
 
+/// Whether a receipt's file may be shown in a browser tab rather than
+/// saved: a PDF or an image. Text, HTML and a message never are — an
+/// emailed receipt comes from anyone, and HTML is only ever a download.
+pub fn viewable(content_type: &str) -> bool {
+    matches!(
+        content_type,
+        "application/pdf"
+            | "image/jpeg"
+            | "image/png"
+            | "image/webp"
+            | "image/gif"
+            | "image/heic"
+            | "image/heif"
+    )
+}
+
 /// `raw` as one of [`CONTENT_TYPES`] (parameters such as a charset dropped).
 pub fn check_content_type(raw: &str) -> Result<&'static str, String> {
     let base = raw
@@ -415,6 +431,20 @@ mod tests {
         assert!(check_content_type("image/svg+xml").is_err());
         assert!(check_content_type("application/zip").is_err());
         assert!(check_content_type("").is_err());
+    }
+
+    #[test]
+    fn only_a_pdf_or_an_image_is_shown_in_the_browser() {
+        for t in CONTENT_TYPES {
+            let shown = viewable(t);
+            assert_eq!(
+                shown,
+                t == "application/pdf" || t.starts_with("image/"),
+                "{t}"
+            );
+        }
+        assert!(!viewable("text/html"));
+        assert!(!viewable("image/svg+xml"));
     }
 
     #[test]

@@ -201,6 +201,10 @@ pub struct HouseholdReceiptUpload {
 pub struct HouseholdReceiptFile {
     /// A short-lived link that downloads the file.
     pub url: String,
+    /// A short-lived link that shows the file in a browser tab instead of
+    /// saving it: a PDF or an image only, `null` for anything else (text,
+    /// HTML, an email), which is only ever a download.
+    pub view_url: Option<String>,
     pub filename: String,
     pub content_type: String,
     /// Bytes.
@@ -411,6 +415,15 @@ pub async fn receipt_file<A: App + HasDb + HasStorage>(
         .storage()
         .presign_get_download(&file.s3_key, &file.filename)
         .await?;
+    let view_url = if receipt::viewable(&file.content_type) {
+        Some(
+            app.storage()
+                .presign_get_inline(&file.s3_key, &file.filename, &file.content_type)
+                .await?,
+        )
+    } else {
+        None
+    };
     let content_base64 = if inline && file.size <= receipt::MAX_INLINE_BYTES as u64 {
         Some(BASE64_STANDARD.encode(app.storage().get_bytes(&file.s3_key).await?))
     } else {
@@ -418,6 +431,7 @@ pub async fn receipt_file<A: App + HasDb + HasStorage>(
     };
     Ok(HouseholdReceiptFile {
         url,
+        view_url,
         filename: file.filename,
         content_type: file.content_type,
         size: file.size as i64,

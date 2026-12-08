@@ -567,12 +567,12 @@ describe("HouseholdReviewPage", () => {
       await screen.findByRole("link", { name: "KIAMA CAFE" })
     ).closest("tr")!;
     expect(
-      within(row).getByRole("img", { name: "Has 2 receipts" }),
+      within(row).getByRole("button", { name: "Open receipt (1 of 2)" }),
     ).toBeInTheDocument();
     expect(
       within(
         screen.getByRole("link", { name: "ACCOUNT FEE" }).closest("tr")!,
-      ).queryByRole("img"),
+      ).queryByRole("button", { name: /receipt/ }),
     ).not.toBeInTheDocument();
     // What a yes accepts, and what is already settled.
     expect(row.closest("li")).toHaveTextContent(

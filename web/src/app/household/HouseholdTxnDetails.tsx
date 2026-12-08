@@ -1,11 +1,12 @@
 import { Suspense, use, type ReactNode } from "react";
-import { graphql, useLazyLoadQuery } from "react-relay";
+import { graphql, useLazyLoadQuery, useRelayEnvironment } from "react-relay";
 import { ErrorBoundary } from "react-error-boundary";
-import { Link } from "react-router";
+import { Link, useHref } from "react-router";
 import type { HouseholdTxnDetailsByIdQuery } from "./__generated__/HouseholdTxnDetailsByIdQuery.graphql";
 import type { HouseholdTxnDetailsInvoiceQuery } from "./__generated__/HouseholdTxnDetailsInvoiceQuery.graphql";
 import type { HouseholdTxnDetailsReceiptsQuery } from "./__generated__/HouseholdTxnDetailsReceiptsQuery.graphql";
 import { HouseholdReceiptList } from "./HouseholdReceiptList";
+import { openPendingTab, txnReceiptViewLink } from "./openReceipt";
 import { formatCents } from "../../lib/money";
 import {
   audEquivalentCents,
@@ -187,15 +188,37 @@ function TxnReceipts({ t }: { t: Txn }) {
   );
 }
 
-/** A small mark beside a description: the transaction has a receipt. */
-export function ReceiptMark({ count }: { count: number }) {
-  const label = count === 1 ? "Has a receipt" : `Has ${count} receipts`;
+/**
+ * A small button beside a description: the transaction has a receipt, and
+ * clicking shows it in a new browser tab — its first PDF or image. A
+ * receipt with neither (only its text, or an emailed one) opens the
+ * transaction's page instead, which has what it says.
+ */
+export function ReceiptMark({
+  instanceId,
+  txnId,
+  count,
+}: {
+  instanceId: string;
+  txnId: string;
+  count: number;
+}) {
+  const environment = useRelayEnvironment();
+  const txnPage = useHref(txnPath(txnId));
+  const label = count === 1 ? "Open receipt" : `Open receipt (1 of ${count})`;
+  const open = () => {
+    const tab = openPendingTab();
+    txnReceiptViewLink(environment, instanceId, txnId)
+      .then((url) => tab.go(url ?? txnPage))
+      .catch(() => tab.go(txnPage));
+  };
   return (
-    <span
-      role="img"
+    <button
+      type="button"
+      onClick={open}
       aria-label={label}
       title={label}
-      className="ml-1.5 inline-flex items-center gap-0.5 align-middle text-ink-muted"
+      className="ml-1.5 inline-flex cursor-pointer items-center gap-0.5 rounded-sm align-middle text-ink-muted hover:text-accent focus-visible:text-accent"
     >
       <svg
         viewBox="0 0 16 16"
@@ -211,7 +234,7 @@ export function ReceiptMark({ count }: { count: number }) {
         <path d="M6.2 5.5h3.6M6.2 8h3.6" />
       </svg>
       {count > 1 && <span className="text-xs">{count}</span>}
-    </span>
+    </button>
   );
 }
 
