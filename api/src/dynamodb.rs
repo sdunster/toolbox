@@ -309,6 +309,13 @@ impl TryInto<db::OAuthGrant> for Item {
                 .ok_or_else(|| anyhow!("OAuthGrant missing created_at"))?
                 as u64,
             last_used_at: self.i64_field("last_used_at")?.map(|i| i as u64),
+            // A String Set can't be empty, so absent is the only "no limit".
+            instance_ids: if self.has_field("instance_ids") {
+                Some(self.string_set_field("instance_ids")?)
+            } else {
+                None
+            },
+            read_only: self.bool_field("read_only")?.unwrap_or(false),
         })
     }
 }
@@ -4278,6 +4285,12 @@ impl db::Handler for Handler {
         // Optional attribute: omit rather than write Null (see CLAUDE.md).
         if let Some(last_used_at) = grant.last_used_at {
             req = req.item("last_used_at", AttributeValue::N(last_used_at.to_string()));
+        }
+        if let Some(instance_ids) = grant.instance_ids.as_ref().filter(|ids| !ids.is_empty()) {
+            req = req.item("instance_ids", AttributeValue::Ss(instance_ids.clone()));
+        }
+        if grant.read_only {
+            req = req.item("read_only", AttributeValue::Bool(true));
         }
         let resp = req
             .return_consumed_capacity(ReturnConsumedCapacity::Total)

@@ -430,6 +430,10 @@ unit of revocation: rotating the access or refresh token rewrites the same row.
   (`access_token_hash`, `refresh_token_hash`).
 - `resource` (S) — the audience the tokens are bound to (`<api base>/mcp`), checked on every use
 - `client_id`, `client_name`, `redirect_uri`, `scope` (S) — what the user approved
+- `instance_ids` (SS, optional) — the only instances the connection may reach, chosen on the consent
+  screen; absent means every instance the user belongs to, now and later
+- `read_only` (BOOL, only ever written `true`) — the connection can look but not change anything;
+  absent means read and write
 - `access_expires_at` (N) — 1 hour; `refresh_expires_at` (N) — 30 days, sliding on every refresh
   but never past `expires_at`
 - `expires_at` (N) — absolute 90-day cap **and** the table's TTL attribute; also checked in

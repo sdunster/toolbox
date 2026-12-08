@@ -17,6 +17,14 @@ const connectedAppsFragment = graphql`
       createdAt
       lastUsedAt
       refreshExpiresAt
+      instanceIds
+      readOnly
+    }
+    memberships {
+      instance {
+        id
+        name
+      }
     }
   }
 `;
@@ -33,6 +41,22 @@ export function ConnectedAppsSection({
 }) {
   const data = useFragment(connectedAppsFragment, user);
   const [error, setError] = useState<string | null>(null);
+  const instanceName = new Map(
+    data.memberships.map((m) => [m.instance.id, m.instance.name]),
+  );
+  /** The limits a connection was approved with, in words. */
+  const limits = (grant: (typeof data.oauthGrants)[number]) =>
+    [
+      grant.readOnly ? "Read only" : "Read and write",
+      grant.instanceIds
+        ? `only ${
+            grant.instanceIds
+              // An instance since left is no longer reachable, or nameable.
+              .flatMap((id) => instanceName.get(id) ?? [])
+              .join(", ") || "instances you are no longer in"
+          }`
+        : "all your instances",
+    ].join(" · ");
 
   const [commitRevoke, isRevoking] =
     useMutation<ConnectedAppsSection_RevokeMutation>(graphql`
@@ -74,8 +98,9 @@ export function ConnectedAppsSection({
       <p className="text-sm text-ink-muted">
         AI tools you connect through Toolbox&apos;s MCP interface — for example
         Claude Code or a claude.ai custom connector — appear here once you
-        approve them. Each one can act as you, with your permissions. Disconnect
-        anything you no longer use or don&apos;t recognize.
+        approve them. Each one can act as you, within the limits you chose when
+        you approved it. Disconnect anything you no longer use or don&apos;t
+        recognize.
       </p>
       {error && (
         <p role="alert" className="text-sm text-red-600 dark:text-red-400">
@@ -98,6 +123,7 @@ export function ConnectedAppsSection({
                     (redirects to {grant.redirectHost})
                   </span>
                 </span>
+                <span className="text-ink-muted">{limits(grant)}</span>
                 <span className="text-ink-muted">
                   Connected {formatRelativeTime(grant.createdAt)} · last used{" "}
                   {grant.lastUsedAt

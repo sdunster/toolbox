@@ -252,3 +252,122 @@ async fn a_superuser_without_a_membership_sees_none() {
     assert_eq!(who["user"]["isSuperuser"], true);
     assert_eq!(who["user"]["memberships"], json!([]));
 }
+
+#[tokio::test]
+async fn a_connection_limited_to_some_instances_reaches_only_those() {
+    let Some(prefix) = local_db_prefix().await else {
+        return;
+    };
+    let f = fixture(&prefix).await;
+    // A superuser, to show the limit also takes the admin functions away.
+    let user = make_user(&f, "mcp-limited", true).await;
+    let (allowed, _) = make_instance(&f, "mcp-allowed", db::InstanceKind::Finance).await;
+    let (other, _) = make_instance(&f, "mcp-other", db::InstanceKind::Finance).await;
+    add_member(&f, &user, &allowed, true).await;
+    add_member(&f, &user, &other, true).await;
+    let token = limited_access_token_for(&f, &user, Some(vec![allowed.clone()]), false).await;
+
+    let who = call_tool(&f, &token, "whoami", json!({})).await.unwrap();
+    assert_eq!(
+        who["access"],
+        json!({"readOnly": false, "instances": "LIMITED"})
+    );
+    assert_eq!(who["user"]["isSuperuser"], false);
+    // The other instance isn't even named.
+    let memberships = who["user"]["memberships"].as_array().unwrap();
+    assert_eq!(memberships.len(), 1, "{who}");
+    assert_eq!(memberships[0]["instance"]["id"], allowed);
+    assert!(!who.to_string().contains(&other));
+
+    // Reads and writes work in the allowed instance, and neither in the other.
+    call_tool(
+        &f,
+        &token,
+        "create_client",
+        json!({"instanceId": allowed, "name": "Allowed Co"}),
+    )
+    .await
+    .unwrap();
+    let listed = call_tool(&f, &token, "list_clients", json!({"instanceId": allowed}))
+        .await
+        .unwrap();
+    assert_eq!(listed["clients"].as_array().unwrap().len(), 1);
+    for (tool, args) in [
+        ("list_clients", json!({"instanceId": other})),
+        (
+            "create_client",
+            json!({"instanceId": other, "name": "Other Co"}),
+        ),
+        ("list_instance_members", json!({"instanceId": other})),
+    ] {
+        let err = call_tool(&f, &token, tool, args).await.unwrap_err();
+        assert!(err.contains("a member"), "{tool}: {err}");
+    }
+
+    // The same user's unlimited connection still reaches both.
+    let full = access_token_for(&f, &user).await;
+    let who = call_tool(&f, &full, "whoami", json!({})).await.unwrap();
+    assert_eq!(
+        who["access"],
+        json!({"readOnly": false, "instances": "ALL"})
+    );
+    assert_eq!(who["user"]["isSuperuser"], true);
+    assert_eq!(who["user"]["memberships"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        call_tool(&f, &full, "list_clients", json!({"instanceId": other}))
+            .await
+            .unwrap()["clients"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_connection_reads_and_changes_nothing() {
+    let Some(prefix) = local_db_prefix().await else {
+        return;
+    };
+    let f = fixture(&prefix).await;
+    let user = make_user(&f, "mcp-readonly", false).await;
+    let (instance, _) = make_instance(&f, "mcp-ro", db::InstanceKind::Finance).await;
+    add_member(&f, &user, &instance, true).await;
+    let token = limited_access_token_for(&f, &user, None, true).await;
+
+    let who = call_tool(&f, &token, "whoami", json!({})).await.unwrap();
+    assert_eq!(who["access"], json!({"readOnly": true, "instances": "ALL"}));
+
+    // Only tools that read are listed...
+    let list = rpc(&f, &token, "tools/list", json!({})).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for listed in [
+        "whoami",
+        "list_clients",
+        "list_tickets",
+        "get_invoice_pdf_url",
+    ] {
+        assert!(names.contains(&listed), "{listed} missing");
+    }
+    for hidden in ["create_client", "reply_to_ticket", "finalize_invoice"] {
+        assert!(!names.contains(&hidden), "{hidden} listed");
+    }
+
+    // ...and one that writes is refused when called anyway, having written
+    // nothing.
+    let err = call_tool(
+        &f,
+        &token,
+        "create_client",
+        json!({"instanceId": instance, "name": "Nope Co"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("read-only"), "{err}");
+    let listed = call_tool(&f, &token, "list_clients", json!({"instanceId": instance}))
+        .await
+        .unwrap();
+    assert_eq!(listed["clients"], json!([]));
+}

@@ -1619,6 +1619,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// Re-validates the client id and redirect URI itself rather than trusting
     /// whatever the consent page last read: nothing stops a client from calling
     /// this directly, so every check the query made is repeated here.
+    ///
+    /// `instanceIds` limits the connection to those instances (each must be
+    /// one the caller belongs to; omitted means all of them, including any
+    /// joined later) and `readOnly` to looking without changing anything.
+    /// Both are the user's choice on the consent screen — nothing in the
+    /// client's own request can set or widen them — and are fixed for the life
+    /// of the grant: to change them, disconnect and connect again.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     #[allow(clippy::too_many_arguments)]
     async fn approve_oauth_authorization(
@@ -1631,8 +1638,23 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         scope: Option<String>,
         resource: Option<String>,
         state: Option<String>,
+        instance_ids: Option<Vec<ID>>,
+        read_only: Option<bool>,
     ) -> Result<String> {
         let user_id = require_user_id(ctx)?;
+        let instance_ids = match instance_ids {
+            None => None,
+            Some(ids) => {
+                let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
+                    return Err(ApiError::forbidden("Must be authenticated as a user").into());
+                };
+                let chosen: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+                Some(
+                    crate::oauth::validate_grant_instances(&chosen, memberships)
+                        .map_err(|e| anyhow!(e))?,
+                )
+            }
+        };
 
         let registration = crate::oauth::client_id_key_from_env()
             .and_then(|key| crate::oauth::decode_client_id(&key, &client_id))
@@ -1674,6 +1696,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             code_challenge,
             scope,
             resource,
+            instance_ids,
+            read_only: read_only.unwrap_or(false),
         };
         let payload_json =
             serde_json::to_string(&payload).context("serializing authorization code payload")?;

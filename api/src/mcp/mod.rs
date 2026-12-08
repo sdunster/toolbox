@@ -167,6 +167,18 @@ fn tool_catalogue() -> Vec<Value> {
     tools
 }
 
+/// What `tools/list` shows a connection. A read-only one is shown only the
+/// tools annotated `readOnlyHint` — a courtesy, so a client doesn't plan around
+/// tools that will refuse; the limit itself is enforced in
+/// [`tool::ToolContext::run`], whatever is listed or called.
+fn tools_for(read_only: bool) -> Vec<Value> {
+    let mut tools = tool_catalogue();
+    if read_only {
+        tools.retain(|t| t["annotations"]["readOnlyHint"] == json!(true));
+    }
+    tools
+}
+
 async fn dispatch_tool<A>(ctx: &ToolContext<'_, A>, name: &str, arguments: &Value) -> ToolOutcome
 where
     A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
@@ -235,8 +247,8 @@ where
         return reply;
     };
 
-    let auth_info = match oauth::verify_access_token(&**app, token, &resource).await {
-        Ok(info) => info,
+    let access = match oauth::verify_access(&**app, token, &resource).await {
+        Ok(access) => access,
         Err(AuthError::Permanent(msg)) => {
             tracing::info!("mcp: auth rejected: {msg}");
             let reply = unauthorized(&api_base, true);
@@ -250,6 +262,12 @@ where
             return reply;
         }
     };
+
+    let oauth::VerifiedAccess {
+        auth_info,
+        read_only,
+        instance_limited,
+    } = access;
 
     let raw: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -320,7 +338,7 @@ where
         "ping" => ("mcp:ping".to_string(), rpc_result(id, json!({}))),
         "tools/list" => (
             "mcp:tools/list".to_string(),
-            rpc_result(id, json!({ "tools": tool_catalogue() })),
+            rpc_result(id, json!({ "tools": tools_for(read_only) })),
         ),
         "tools/call" => {
             let tool_name = params
@@ -337,6 +355,8 @@ where
                 schema,
                 auth_info: &auth_info,
                 client_ip: &client_ip,
+                read_only,
+                instance_limited,
             };
             let outcome = dispatch_tool(&ctx, &tool_name, &arguments).await;
             // Only known tool names reach telemetry: the name is client-supplied.

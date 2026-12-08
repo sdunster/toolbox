@@ -199,6 +199,14 @@ pub struct OAuthGrant {
     pub expires_at: u64,
     pub created_at: u64,
     pub last_used_at: Option<u64>,
+    /// The only instances this connection may reach, chosen on the consent
+    /// screen. `None` (the attribute absent) is every instance the user
+    /// belongs to, now and later; never stored empty. See
+    /// [`crate::oauth::limit_auth_info`].
+    pub instance_ids: Option<Vec<String>>,
+    /// Chosen on the consent screen: the connection can look but not change
+    /// anything. Only ever written `true`; absent means read and write.
+    pub read_only: bool,
 }
 
 impl HasID for OAuthGrant {

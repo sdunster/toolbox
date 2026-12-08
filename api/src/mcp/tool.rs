@@ -27,6 +27,48 @@ pub struct ToolContext<'a, A: App + HasDb + HasMail + HasStorage + HasQueue + Se
     pub schema: &'a ToolboxSchema<A>,
     pub auth_info: &'a AuthInfo,
     pub client_ip: &'a ClientIp,
+    /// The connection was approved read-only: [`Self::run`] refuses every
+    /// mutation but [`READ_ONLY_MUTATIONS`].
+    pub read_only: bool,
+    /// The connection reaches only some of its user's instances (already
+    /// applied to `auth_info`; kept so `whoami` can say so).
+    pub instance_limited: bool,
+}
+
+/// Mutations a read-only connection may still run: each only hands back a
+/// download link to something that already exists (rendering and caching the
+/// file on the way), and changes nothing a user could see.
+pub const READ_ONLY_MUTATIONS: &[&str] = &[
+    "downloadInvoicePdf",
+    "downloadCreditNotePdf",
+    "downloadTaxWorkbook",
+];
+
+pub const READ_ONLY_REFUSAL: &str = "This connection to Toolbox is read-only, so it can't \
+    change anything. To make changes, the user has to disconnect it (Settings, Connected AI \
+    apps) and connect again with read and write access.";
+
+/// Whether a read-only connection may run `document`: a query always, a
+/// mutation only when every root field is in [`READ_ONLY_MUTATIONS`], anything
+/// that doesn't parse or isn't plainly one of those never. Decided from the
+/// document itself, so a new tool needs no flag to be covered.
+pub fn allowed_read_only(document: &str) -> bool {
+    use async_graphql::parser::types::{DocumentOperations, OperationType, Selection};
+    let Ok(doc) = async_graphql::parser::parse_query(document) else {
+        return false;
+    };
+    let operations: Vec<_> = match &doc.operations {
+        DocumentOperations::Single(op) => vec![op],
+        DocumentOperations::Multiple(ops) => ops.values().collect(),
+    };
+    operations.iter().all(|op| match op.node.ty {
+        OperationType::Query => true,
+        OperationType::Subscription => false,
+        OperationType::Mutation => op.node.selection_set.node.items.iter().all(|item| {
+            matches!(&item.node, Selection::Field(f)
+                if READ_ONLY_MUTATIONS.contains(&f.node.name.node.as_str()))
+        }),
+    })
 }
 
 impl<A> ToolContext<'_, A>
@@ -38,6 +80,9 @@ where
     /// failure (a guard rejection, a not-found, a validation failure — whatever
     /// GraphQL raised).
     pub async fn run(&self, document: &str, variables: Value) -> Result<Value, Vec<String>> {
+        if self.read_only && !allowed_read_only(document) {
+            return Err(vec![READ_ONLY_REFUSAL.to_string()]);
+        }
         let auth_info: AuthInfo = (*self.auth_info).clone();
         let app: Arc<A> = Arc::clone(self.app);
         let client_ip: ClientIp = (*self.client_ip).clone();
@@ -112,4 +157,34 @@ impl From<Result<Value, Vec<String>>> for ToolOutcome {
 
 pub fn missing_argument(name: &str) -> ToolOutcome {
     ToolOutcome::error(format!("Missing or invalid \"{name}\" argument"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_connection_runs_queries_and_download_links_only() {
+        assert!(allowed_read_only("query McpWhoami { me { id } }"));
+        assert!(allowed_read_only("{ me { id } }"));
+        assert!(allowed_read_only(
+            "mutation McpPdf($id: ID!) { downloadInvoicePdf(invoiceId: $id) }"
+        ));
+        assert!(!allowed_read_only(
+            "mutation McpNote($t: ID!, $b: String!) { addInternalNote(ticketId: $t, body: $b) { id } }"
+        ));
+        // One allowed field doesn't carry another.
+        assert!(!allowed_read_only(
+            "mutation M($id: ID!) { downloadInvoicePdf(invoiceId: $id) deleteInvoice(id: $id) }"
+        ));
+        // Nor does a second operation, or an alias that reads like a download.
+        assert!(!allowed_read_only(
+            "query A { me { id } } mutation B($id: ID!) { deleteInvoice(id: $id) }"
+        ));
+        assert!(!allowed_read_only(
+            "mutation M($id: ID!) { downloadInvoicePdf: deleteInvoice(id: $id) }"
+        ));
+        assert!(!allowed_read_only("mutation M { ...F }"));
+        assert!(!allowed_read_only("not graphql"));
+    }
 }

@@ -71,6 +71,30 @@ function serveConsentQuery() {
             clientName: "Test Client",
             redirectHost: "client.example",
           },
+          me: {
+            __typename: "User",
+            id: "u1",
+            memberships: [
+              {
+                role: "OWNER",
+                instance: {
+                  __typename: "Instance",
+                  id: "inst-a",
+                  name: "Home",
+                  kind: "HOUSEHOLD",
+                },
+              },
+              {
+                role: "AGENT",
+                instance: {
+                  __typename: "Instance",
+                  id: "inst-b",
+                  name: "Books",
+                  kind: "FINANCE",
+                },
+              },
+            ],
+          },
         },
       }),
     ),
@@ -110,6 +134,36 @@ describe("OAuthAuthorize", () => {
       codeChallengeMethod: "S256",
       state: "xyz",
       resource: "https://toolbox.test/mcp",
+      // Unless told otherwise: everything, read and write.
+      instanceIds: null,
+      readOnly: false,
+    });
+  });
+
+  it("sends the instances picked and read-only, and needs at least one", async () => {
+    serveConsentQuery();
+    let variables: Record<string, unknown> | undefined;
+    server.use(
+      relayEndpoint.mutation("OAuthAuthorizeMutation", (info) => {
+        variables = info.variables;
+        return HttpResponse.json({
+          data: { approveOauthAuthorization: `${REDIRECT}?code=abc` },
+        });
+      }),
+    );
+    const ui = UserEvent.setup();
+    renderPage(validQuery);
+    await ui.click(
+      await screen.findByRole("radio", { name: "Only the instances I pick" }),
+    );
+    expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+    await ui.click(screen.getByRole("checkbox", { name: /Books/ }));
+    await ui.click(screen.getByRole("radio", { name: /^Read only/ }));
+    await ui.click(screen.getByRole("button", { name: "Approve" }));
+    await vi.waitFor(() => expect(assign).toHaveBeenCalled());
+    expect(variables).toMatchObject({
+      instanceIds: ["inst-b"],
+      readOnly: true,
     });
   });
 

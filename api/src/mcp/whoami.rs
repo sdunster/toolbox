@@ -23,11 +23,21 @@ pub fn catalogue() -> Vec<Value> {
             for projects and invoices, HOUSEHOLD for a family's personal finances: \
             accounts and bank transactions). Use this first to learn who you are acting as and \
             which instances you can work in. A superuser without a membership has no access \
-            to any instance's tickets or invoices — only to admin functions.",
+            to any instance's tickets or invoices — only to admin functions. `access` says \
+            how the user limited this connection when they approved it: `readOnly` means \
+            no tool can change anything, and `instances` is LIMITED when only some of the \
+            user's instances are reachable (the others are not listed at all).",
         "inputSchema": { "type": "object", "properties": {} },
         "outputSchema": {
             "type": "object",
             "properties": {
+                "access": {
+                    "type": "object",
+                    "properties": {
+                        "readOnly": { "type": "boolean" },
+                        "instances": { "type": "string", "enum": ["ALL", "LIMITED"] },
+                    },
+                },
                 "user": {
                     "type": "object",
                     "properties": {
@@ -57,7 +67,7 @@ pub fn catalogue() -> Vec<Value> {
                     },
                 },
             },
-            "required": ["user"],
+            "required": ["user", "access"],
         },
         "annotations": { "title": "Who am I", "readOnlyHint": true, "idempotentHint": true },
     })]
@@ -77,9 +87,20 @@ where
     }
     // `me` is the root field; MCP structured content wants one object-rooted
     // key, so hand it back under `user`, matching every other single-user shape.
-    let result = ctx
-        .run(WHOAMI_QUERY, json!({}))
-        .await
-        .map(|mut data| json!({ "user": data["me"].take() }));
+    let result = ctx.run(WHOAMI_QUERY, json!({})).await.map(|mut data| {
+        // A connection limited to some instances carries none of a
+        // superuser's admin functions (`oauth::limit_auth_info`); say so
+        // rather than report the user's own flag.
+        if ctx.instance_limited {
+            data["me"]["isSuperuser"] = json!(false);
+        }
+        json!({
+            "user": data["me"].take(),
+            "access": {
+                "readOnly": ctx.read_only,
+                "instances": if ctx.instance_limited { "LIMITED" } else { "ALL" },
+            },
+        })
+    });
     Some(result.into())
 }

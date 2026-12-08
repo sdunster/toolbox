@@ -1136,6 +1136,30 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
     CloudFront doesn't forward `Host`, so the `Host`-derived fallback would advertise the Function
     URL's origin as the issuer and clients would reject it. `APP_BASE_URL` is where the consent
     page lives.
+  - **A connection is limited by the user on the consent screen, never by what the client asks
+    for** (`approveOauthAuthorization`'s `instanceIds`/`readOnly`, carried in the authorization
+    code and stored on the grant as `instance_ids`/`read_only` — absent means every instance and
+    read-write, so grants from before this existed are unchanged). Fixed for the life of the
+    grant, refreshes included: changing them is disconnect and connect again. The OAuth `scope`
+    stays the one `toolbox`.
+    - **Instances: narrowed once, where the token is verified** (`oauth::limit_auth_info`, in
+      `oauth::verify_access`). Only the memberships in `instance_ids` go into the `AuthInfo`, and
+      every guard and resolver authorises from `AuthInfo.memberships`, so no resolver knows about
+      the limit — don't add a per-tool or per-resolver instance check. The one read that goes back
+      to the table, `User.memberships`, is narrowed to the caller's own when `grant_id` is set, so
+      `whoami` doesn't name the instances left out. **A limited connection also loses the
+      superuser flag**: admin functions belong to no instance. Each id must be one of the caller's
+      memberships at approval; an instance since left just isn't there to keep.
+    - **Read-only: decided from the GraphQL document, not from a tool's annotations**
+      (`mcp::tool::allowed_read_only`, checked in `ToolContext::run`). A query runs; a mutation
+      runs only if every root field is in `READ_ONLY_MUTATIONS` — the three `download*` mutations
+      that hand back a link to an existing document. So a new tool is covered without a flag; a
+      new mutation that only reads needs adding to that list. `tools/list` hides the tools not
+      annotated `readOnlyHint` from a read-only connection, as a courtesy only — keep that
+      annotation honest on new tools, but the document check is the enforcement.
+    - `whoami` reports both (`access.readOnly`, `access.instances` = `ALL`/`LIMITED`), and
+      Settings → "Connected AI apps" shows each grant's limits (`OAuthGrant.instanceIds`/
+      `readOnly`).
   - **"Connected AI apps" is self-only, like passkeys.** `User.oauthGrants` and `revokeOauthGrant`
     (Settings page → "Connected AI apps") are `FORBIDDEN`/not-found for anyone but the grant's own
     user — **superusers included**, unlike seslogin. Which AI clients a member has authorized is

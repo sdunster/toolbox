@@ -410,3 +410,115 @@ async fn consent_query_returns_only_the_name_and_redirect_host() {
     );
     assert!(!run("https://evil.example/cb").await.errors.is_empty());
 }
+
+const APPROVE_LIMITED: &str = r#"
+    mutation($clientId: String!, $redirectUri: String!, $challenge: String!,
+             $resource: String, $instanceIds: [ID!], $readOnly: Boolean) {
+        approveOauthAuthorization(clientId: $clientId, redirectUri: $redirectUri,
+            codeChallenge: $challenge, codeChallengeMethod: "S256", resource: $resource,
+            instanceIds: $instanceIds, readOnly: $readOnly)
+    }
+"#;
+
+/// Approve with the consent screen's limits; `Ok(code)` or `Err(message)`.
+async fn approve_limited(
+    f: &Fixture,
+    auth: AuthInfo,
+    instance_ids: Value,
+    read_only: bool,
+) -> Result<String, String> {
+    let response = f
+        .schema
+        .execute(
+            Request::new(APPROVE_LIMITED)
+                .variables(Variables::from_json(json!({
+                    "clientId": f.client_id, "redirectUri": REDIRECT,
+                    "challenge": challenge(), "resource": RESOURCE,
+                    "instanceIds": instance_ids, "readOnly": read_only,
+                })))
+                .data(auth),
+        )
+        .await;
+    if let Some(e) = response.errors.first() {
+        return Err(e.message.clone());
+    }
+    let data = serde_json::to_value(&response.data).unwrap();
+    let url = url::Url::parse(data["approveOauthAuthorization"].as_str().unwrap()).unwrap();
+    let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    Ok(pairs["code"].clone())
+}
+
+#[tokio::test]
+async fn the_limits_chosen_at_approval_bind_the_grant() {
+    let prefix = require_local_db!();
+    let _env = env().await;
+    let f = fixture(&prefix).await;
+    let db = toolbox::app::HasDb::db(&*f.app);
+    let mut instances = Vec::new();
+    for label in ["limit-a", "limit-b"] {
+        let slug = format!("{label}-{}", nanoid::nanoid!(8)).to_lowercase();
+        let instance = db
+            .create_instance(label, &slug, label, "", false, db::InstanceKind::Finance)
+            .await
+            .unwrap();
+        db.create_membership(&f.user_id, &instance.id, db::MembershipRole::Owner)
+            .await
+            .unwrap();
+        instances.push(instance.id);
+    }
+    let auth = AuthInfo::User {
+        id: f.user_id.clone(),
+        memberships: instances
+            .iter()
+            .map(|id| auth::Membership {
+                instance_id: id.clone(),
+                is_owner: true,
+            })
+            .collect(),
+        is_superuser: false,
+        token_id: None,
+        grant_id: None,
+    };
+
+    // An instance the user isn't in, or none at all, is refused.
+    let err = approve_limited(&f, auth.clone(), json!(["not-mine"]), false)
+        .await
+        .unwrap_err();
+    assert!(err.contains("not a member"), "{err}");
+    let err = approve_limited(&f, auth.clone(), json!([]), false)
+        .await
+        .unwrap_err();
+    assert!(err.contains("at least one"), "{err}");
+
+    // One of the two, read-only: the tokens carry exactly that, and keep it
+    // through a refresh.
+    let code = approve_limited(&f, auth.clone(), json!([instances[0]]), true)
+        .await
+        .unwrap();
+    let (status, body) = exchange(&f, &code).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = refresh(&f, body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    let access = oauth::verify_access(&*f.app, body["access_token"].as_str().unwrap(), RESOURCE)
+        .await
+        .unwrap_or_else(|_| panic!("limited token should verify"));
+    assert!(access.read_only);
+    assert!(access.instance_limited);
+    let AuthInfo::User { memberships, .. } = access.auth_info else {
+        panic!("expected a User");
+    };
+    assert_eq!(memberships.len(), 1);
+    assert_eq!(memberships[0].instance_id, instances[0]);
+
+    // No limits given: everything, read and write.
+    let code = approve_limited(&f, auth, Value::Null, false).await.unwrap();
+    let (_, body) = exchange(&f, &code).await;
+    let access = oauth::verify_access(&*f.app, body["access_token"].as_str().unwrap(), RESOURCE)
+        .await
+        .unwrap_or_else(|_| panic!("token should verify"));
+    assert!(!access.read_only && !access.instance_limited);
+    let AuthInfo::User { memberships, .. } = access.auth_info else {
+        panic!("expected a User");
+    };
+    assert_eq!(memberships.len(), 2);
+}

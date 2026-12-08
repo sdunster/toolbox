@@ -1382,7 +1382,11 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn memberships(&self, ctx: &Context<'_>) -> Result<Vec<MembershipInfo<A>>> {
         let Some(AuthInfo::User {
-            id, is_superuser, ..
+            id,
+            is_superuser,
+            memberships: own,
+            grant_id,
+            ..
         }) = ctx.data_opt::<AuthInfo>()
         else {
             return Err(ApiError::forbidden("Must be authenticated as a user").into());
@@ -1391,7 +1395,13 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
             return Err(ApiError::forbidden("Cannot view another user's memberships").into());
         }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let memberships = app.db().list_memberships_by_user(&self.rec.id).await?;
+        let mut memberships = app.db().list_memberships_by_user(&self.rec.id).await?;
+        // An MCP connection limited to some instances (`oauth::limit_auth_info`)
+        // must not learn the names of the others from its own user's record:
+        // this reads the table afresh, so narrow it to what the caller holds.
+        if grant_id.is_some() && id == &self.rec.id {
+            memberships.retain(|m| own.iter().any(|o| o.instance_id == m.instance_id));
+        }
         if memberships.is_empty() {
             return Ok(vec![]);
         }
@@ -3347,6 +3357,18 @@ impl OAuthGrant {
     /// absolute cap (not exposed — a grant in active use never approaches it).
     async fn refresh_expires_at(&self) -> i64 {
         self.rec.refresh_expires_at as i64
+    }
+    /// The only instances this connection can reach, as chosen when it was
+    /// approved; `null` is every instance the user belongs to.
+    async fn instance_ids(&self) -> Option<Vec<ID>> {
+        self.rec
+            .instance_ids
+            .as_ref()
+            .map(|ids| ids.iter().map(|id| ID(id.clone())).collect())
+    }
+    /// The connection can look but not change anything.
+    async fn read_only(&self) -> bool {
+        self.rec.read_only
     }
 }
 

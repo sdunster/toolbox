@@ -26,7 +26,9 @@ use subtle::ConstantTimeEq;
 use tracing::warn;
 
 use crate::app::{App, HasDb};
-use crate::auth::{AuthError, AuthInfo, classify_db_err, fetch_update_user_auth_info, hash_token};
+use crate::auth::{
+    AuthError, AuthInfo, Membership, classify_db_err, fetch_update_user_auth_info, hash_token,
+};
 use crate::clock::now_sec;
 use crate::db;
 use crate::db::Handler;
@@ -34,9 +36,10 @@ use crate::db::Handler;
 pub const ACCESS_TOKEN_PREFIX: &str = "mtoa_";
 pub const REFRESH_TOKEN_PREFIX: &str = "mtor_";
 
-/// Every grant's authorized scope today — there is no narrower scope to request or
-/// grant yet. See CLAUDE.md/plan for how a read-only or location-limited scope would
-/// slot in later without a shape change.
+/// Every grant's OAuth scope. What a connection may reach is narrowed on the
+/// consent screen instead — by the user, not by what the client asks for — and
+/// stored on the grant: see [`db::OAuthGrant::instance_ids`],
+/// [`db::OAuthGrant::read_only`] and [`limit_auth_info`].
 pub const DEFAULT_SCOPE: &str = "toolbox";
 
 pub const ACCESS_TOKEN_LIFETIME_S: u64 = 60 * 60; // 1h
@@ -135,6 +138,8 @@ pub fn mint_grant(
         expires_at,
         created_at: now,
         last_used_at: None,
+        instance_ids: None,
+        read_only: false,
     };
     (grant, access_token, refresh_token)
 }
@@ -157,9 +162,85 @@ pub fn rotate_grant(
     (shape, access_token, refresh_token)
 }
 
+/// The most instances one connection can be limited to. Far above what anyone
+/// belongs to; it only bounds the stored set.
+pub const MAX_GRANT_INSTANCES: usize = 100;
+
+/// Check the instances a user picked on the consent screen against the ones
+/// they belong to, and return them deduplicated. An empty choice is refused —
+/// a connection that reaches nothing is a mistake, not a limit.
+pub fn validate_grant_instances(
+    chosen: &[String],
+    memberships: &[Membership],
+) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in chosen {
+        if !memberships.iter().any(|m| &m.instance_id == id) {
+            return Err(format!("You are not a member of instance {id:?}"));
+        }
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    if ids.is_empty() {
+        return Err("Choose at least one instance, or allow all of them".to_string());
+    }
+    if ids.len() > MAX_GRANT_INSTANCES {
+        return Err(format!(
+            "A connection can be limited to at most {MAX_GRANT_INSTANCES} instances"
+        ));
+    }
+    Ok(ids)
+}
+
+/// Narrow a user's own permissions to what a grant allows. With an instance
+/// limit, only the memberships in it survive — every guard and resolver
+/// authorises from `memberships`, so nothing else needs to know — **and the
+/// superuser flag is dropped**: a superuser's admin functions aren't any one
+/// instance's, so a connection limited to some instances gets none of them.
+/// An instance the user has since left is simply not there to keep.
+pub fn limit_auth_info(
+    memberships: Vec<Membership>,
+    is_superuser: bool,
+    instance_ids: Option<&[String]>,
+) -> (Vec<Membership>, bool) {
+    match instance_ids {
+        None => (memberships, is_superuser),
+        Some(allowed) => (
+            memberships
+                .into_iter()
+                .filter(|m| allowed.contains(&m.instance_id))
+                .collect(),
+            false,
+        ),
+    }
+}
+
+/// A verified MCP access token: who it acts as, already narrowed to the
+/// grant's instances, and whether the grant is read-only.
+pub struct VerifiedAccess {
+    pub auth_info: AuthInfo,
+    /// The connection may not change anything — enforced where the MCP tools
+    /// run their GraphQL (`mcp::tool::ToolContext::run`).
+    pub read_only: bool,
+    /// The connection reaches only some of the user's instances.
+    pub instance_limited: bool,
+}
+
+/// [`verify_access`] for a caller that only wants the principal.
+pub async fn verify_access_token<A: App + HasDb>(
+    app: &A,
+    token: &str,
+    expected_resource: &str,
+) -> Result<AuthInfo, AuthError> {
+    Ok(verify_access(app, token, expected_resource)
+        .await?
+        .auth_info)
+}
+
 /// Verify an `mtoa_` access token for `expected_resource` (the audience the caller
 /// is trying to reach, e.g. `<base>/mcp`) and resolve it to an [`AuthInfo::User`]
-/// with `grant_id` set.
+/// with `grant_id` set, narrowed to the grant's limits ([`limit_auth_info`]).
 ///
 /// Deliberately not called from [`crate::auth::verify_token`] /
 /// `verify_authorization_header` — those stay `mtu_`/`mts_`/`mta_` only, so an
@@ -169,11 +250,11 @@ pub fn rotate_grant(
 /// Missing grant, hash mismatch, wrong resource, or an expired access token or
 /// grant are all [`AuthError::Permanent`]; DB failures are classified like every
 /// other verifier via [`classify_db_err`].
-pub async fn verify_access_token<A: App + HasDb>(
+pub async fn verify_access<A: App + HasDb>(
     app: &A,
     token: &str,
     expected_resource: &str,
-) -> Result<AuthInfo, AuthError> {
+) -> Result<VerifiedAccess, AuthError> {
     let (grant_id, full_token) = parse_access_token(token)
         .ok_or_else(|| AuthError::Permanent("Malformed OAuth access token".into()))?;
 
@@ -223,21 +304,32 @@ pub async fn verify_access_token<A: App + HasDb>(
         }
     }
 
-    match fetch_update_user_auth_info(app, grant.user_id).await? {
+    let auth_info = match fetch_update_user_auth_info(app, grant.user_id).await? {
         AuthInfo::User {
             id,
             memberships,
             is_superuser,
             ..
-        } => Ok(AuthInfo::User {
-            id,
-            memberships,
-            is_superuser,
-            token_id: None,
-            grant_id: Some(grant.id),
-        }),
-        other => Ok(other),
-    }
+        } => {
+            let (memberships, is_superuser) =
+                limit_auth_info(memberships, is_superuser, grant.instance_ids.as_deref());
+            AuthInfo::User {
+                id,
+                memberships,
+                is_superuser,
+                token_id: None,
+                grant_id: Some(grant.id),
+            }
+        }
+        // Not a user: nothing a grant's limits could be applied to, so no
+        // principal at all rather than an unlimited one.
+        _ => return Err(AuthError::Permanent("OAuth grant has no user".into())),
+    };
+    Ok(VerifiedAccess {
+        auth_info,
+        read_only: grant.read_only,
+        instance_limited: grant.instance_ids.is_some(),
+    })
 }
 
 /// Domain-separation label for the client-id HMAC key, so the derived key can't be
@@ -432,6 +524,48 @@ mod tests {
         let a = derive_client_id_key("secret-a").unwrap();
         assert_eq!(Some(a), derive_client_id_key("secret-a"));
         assert_ne!(Some(a), derive_client_id_key("secret-b"));
+    }
+
+    // ── grant limits ──────────────────────────────────────────────────────────
+
+    fn member(instance_id: &str, is_owner: bool) -> Membership {
+        Membership {
+            instance_id: instance_id.to_string(),
+            is_owner,
+        }
+    }
+
+    #[test]
+    fn an_unlimited_grant_keeps_everything() {
+        let (m, su) = limit_auth_info(vec![member("a", true), member("b", false)], true, None);
+        assert_eq!(m.len(), 2);
+        assert!(su);
+    }
+
+    #[test]
+    fn an_instance_limit_keeps_only_those_memberships_and_drops_superuser() {
+        let allowed = vec!["b".to_string(), "gone".to_string()];
+        let (m, su) = limit_auth_info(
+            vec![member("a", true), member("b", false)],
+            true,
+            Some(&allowed),
+        );
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].instance_id, "b");
+        // The role is the user's own, never raised.
+        assert!(!m[0].is_owner);
+        assert!(!su);
+    }
+
+    #[test]
+    fn chosen_instances_must_be_the_users_own() {
+        let mine = vec![member("a", true), member("b", false)];
+        assert_eq!(
+            validate_grant_instances(&["b".into(), "b".into()], &mine),
+            Ok(vec!["b".to_string()])
+        );
+        assert!(validate_grant_instances(&["c".into()], &mine).is_err());
+        assert!(validate_grant_instances(&[], &mine).is_err());
     }
 
     // ── client id encode/decode ───────────────────────────────────────────────

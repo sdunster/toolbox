@@ -148,6 +148,32 @@ pub async fn access_token_for(f: &Fixture, user_id: &str) -> String {
     access
 }
 
+/// Like [`access_token_for`], for a grant the user limited on the consent
+/// screen: to `instance_ids` (`None` = all of theirs) and/or to read-only.
+pub async fn limited_access_token_for(
+    f: &Fixture,
+    user_id: &str,
+    instance_ids: Option<Vec<String>>,
+    read_only: bool,
+) -> String {
+    let (mut grant, access, _refresh) = oauth::mint_grant(
+        user_id,
+        "test-client",
+        "Test Client",
+        "https://client.example/cb",
+        &resource(),
+        oauth::DEFAULT_SCOPE,
+        toolbox::clock::now_sec(),
+    );
+    grant.instance_ids = instance_ids;
+    grant.read_only = read_only;
+    f.db()
+        .create_oauth_grant(&grant)
+        .await
+        .expect("create grant");
+    access
+}
+
 /// POST a raw JSON-RPC body to the MCP endpoint as `token`.
 pub async fn post_raw(
     f: &Fixture,

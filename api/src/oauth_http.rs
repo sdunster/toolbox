@@ -319,6 +319,14 @@ pub struct AuthCodePayload {
     /// of its own to fill this in with (see `graphql::mutations::approve_oauth_authorization`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// The instances the user limited this connection to on the consent
+    /// screen; `None` is all of theirs. Already validated against their
+    /// memberships by `approve_oauth_authorization`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_ids: Option<Vec<String>>,
+    /// The user chose a read-only connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// The resource (audience) a grant is minted for when the client never asked for
@@ -455,7 +463,7 @@ async fn token_authorization_code<A: App + HasDb>(
         .clone()
         .unwrap_or_else(|| DEFAULT_SCOPE.to_string());
 
-    let (grant, access_token, refresh_token) = oauth::mint_grant(
+    let (mut grant, access_token, refresh_token) = oauth::mint_grant(
         &payload.user_id,
         &payload.client_id,
         &payload.client_name,
@@ -464,6 +472,8 @@ async fn token_authorization_code<A: App + HasDb>(
         &scope,
         now_sec(),
     );
+    grant.instance_ids = payload.instance_ids.clone();
+    grant.read_only = payload.read_only;
     if let Err(e) = app.db().create_oauth_grant(&grant).await {
         return server_error("creating oauth grant", e);
     }

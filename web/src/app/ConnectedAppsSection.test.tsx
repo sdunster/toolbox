@@ -59,7 +59,12 @@ function renderHarness() {
 }
 
 const now = Math.floor(Date.now() / 1000);
-function grant(id: string, name: string, lastUsedAt: number | null) {
+function grant(
+  id: string,
+  name: string,
+  lastUsedAt: number | null,
+  limits: { instanceIds?: string[]; readOnly?: boolean } = {},
+) {
   return {
     __typename: "OAuthGrant",
     id,
@@ -68,12 +73,17 @@ function grant(id: string, name: string, lastUsedAt: number | null) {
     createdAt: now - 3600,
     lastUsedAt,
     refreshExpiresAt: now + 86400 * 30,
+    instanceIds: limits.instanceIds ?? null,
+    readOnly: limits.readOnly ?? false,
   };
 }
 const me = (grants: ReturnType<typeof grant>[]) => ({
   __typename: "User",
   id: "u1",
   oauthGrants: grants,
+  memberships: [
+    { instance: { __typename: "Instance", id: "inst-a", name: "Home" } },
+  ],
 });
 
 beforeEach(() => {
@@ -101,7 +111,10 @@ describe("ConnectedAppsSection", () => {
           data: {
             me: me([
               grant("g1", "Claude", now - 60 * 60),
-              grant("g2", "Cursor", null),
+              grant("g2", "Cursor", null, {
+                instanceIds: ["inst-a", "inst-left"],
+                readOnly: true,
+              }),
             ]),
           },
         }),
@@ -112,6 +125,11 @@ describe("ConnectedAppsSection", () => {
     expect(screen.getByText(/^Cursor/)).toBeInTheDocument();
     expect(screen.getAllByText(/redirects to client\.example/)).toHaveLength(2);
     expect(screen.getByText(/last used never/)).toBeInTheDocument();
+    // The limits each was approved with.
+    expect(
+      screen.getByText("Read and write · all your instances"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Read only · only Home")).toBeInTheDocument();
   });
 
   it("disconnects an app after confirming, removing just that row", async () => {
