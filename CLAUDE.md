@@ -668,11 +668,20 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     the web app has a **read-only** view (`/app/household`) for seeing what's in the
     database, and **one page that writes**: `/app/household/review`, where a person confirms
     what was proposed (`confirmHouseholdEnrichment` with no values — "what's there is right",
-    a whole group of identical proposals at a time) or flags it for follow-up (below). Each
-    row shows what the bank said (its type, category, balance after), who proposed the values,
-    and what it is linked to: the other side of a transfer or refund (from the page's own
-    rows, else `householdTransactionsById`) and a linked invoice, read through the finance
-    API's `invoice(id)` so only a member of that finance instance sees it. That
+    a whole group of identical proposals at a time) or flags it for follow-up (below).
+    **A group says what a yes accepts**: proposals are grouped by their values _and_ by
+    which fields are still waiting (`lib/householdReview.ts`'s `waitingFields`), so the
+    heading can draw a waiting value strong and an already-confirmed one faint, and say
+    "Confirming accepts: …" in words. **A row is one line, with its details behind a
+    disclosure triangle**: every value with who set it, its confidence and whether it is
+    waiting; what the bank said (its type, category, balance after); what it is linked to —
+    the other side of a transfer or refund (from the page's own rows, else
+    `householdTransactionsById`) and a linked invoice, read through the finance API's
+    `invoice(id)` so only a member of that finance instance sees it; and its receipts
+    (`HouseholdReceiptList`, shared with the transaction page, fetched only when the row
+    is opened). A receipt icon on the row comes from `householdReceiptCounts` — the
+    instance's live receipts read through `household_receipt`'s `instance_id-index`
+    (`list_household_receipt_txn_ids`). That
     page exists because confirming is the one step that must be the person's own, and
     1,400 proposals are not confirmed one sentence at a time. It has no edit forms and must
     not grow any: changing a value is still a conversation with an AI client. Don't add

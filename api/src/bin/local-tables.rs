@@ -399,8 +399,11 @@ const TABLES: &[Table] = &[
     Table {
         name: "household_receipt",
         hash: "id",
-        attrs: &[Attr("id", S), Attr("txn_id", S)],
-        gsis: &[all("txn_id-index", "txn_id", None)],
+        attrs: &[Attr("id", S), Attr("txn_id", S), Attr("instance_id", S)],
+        gsis: &[
+            all("txn_id-index", "txn_id", None),
+            all("instance_id-index", "instance_id", None),
+        ],
         ttl: None,
     },
     Table {

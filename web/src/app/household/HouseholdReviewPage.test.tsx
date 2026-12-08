@@ -85,6 +85,7 @@ function pageData(over: Record<string, unknown> = {}) {
       }),
     ],
     householdFollowUps: [],
+    householdReceiptCounts: [],
     householdFxRates: [{ date: "2026-01-02", rate: "0.5000" }],
     householdAccounts: [
       { __typename: "HouseholdAccount", id: "acc-1", name: "Everyday" },
@@ -140,6 +141,15 @@ describe("HouseholdReviewPage", () => {
           currency: "USD",
           description: "KIAMA CAFE",
           audCents: 7123,
+          provenance: [
+            { field: "KIND", source: "LLM", confidence: 90, confirmed: true },
+            {
+              field: "AUD_AMOUNT",
+              source: "LLM",
+              confidence: 90,
+              confirmed: false,
+            },
+          ],
         }),
         txn("local"),
       ],
@@ -155,7 +165,11 @@ describe("HouseholdReviewPage", () => {
       .closest("tr")!;
     expect(exact).toHaveTextContent("-45.00 USD= -71.23 AUD");
     expect(exact).not.toHaveTextContent("≈");
-    expect(screen.getByText("Exact AUD amount")).toBeInTheDocument();
+    // The amount is what is being proposed there; the kind is settled.
+    const group = exact.closest("li")!;
+    expect(group).toHaveTextContent(
+      "Confirming accepts: Exact AUD amount · Already confirmed: Kind",
+    );
     expect(
       screen.getByRole("link", { name: "EARLY FEE" }).closest("tr"),
     ).not.toHaveTextContent("≈");
@@ -171,11 +185,13 @@ describe("HouseholdReviewPage", () => {
     expect(groups).toHaveLength(2);
     // The 60-confidence salary comes before the two 90-confidence groceries.
     expect(
-      within(groups[0]).getByText("Income · Salary · Acme"),
+      within(groups[0]).getByRole("heading", {
+        name: "Income · Salary · Acme",
+      }),
     ).toBeInTheDocument();
     expect(within(groups[0]).getByText("Unsure 60")).toBeInTheDocument();
     expect(
-      within(groups[1]).getByText("Spending · Groceries"),
+      within(groups[1]).getByRole("heading", { name: "Spending · Groceries" }),
     ).toBeInTheDocument();
     expect(
       within(groups[1]).getByText("2 transactions, 2026-01-05 to 2026-02-05"),
@@ -212,7 +228,7 @@ describe("HouseholdReviewPage", () => {
     );
     await waitFor(() =>
       expect(
-        screen.queryByText("Spending · Groceries"),
+        screen.queryByRole("heading", { name: "Spending · Groceries" }),
       ).not.toBeInTheDocument(),
     );
     expect(received).toEqual({
@@ -220,7 +236,9 @@ describe("HouseholdReviewPage", () => {
       confirmations: [{ txnId: "g1" }, { txnId: "g2" }],
     });
     // The other group is untouched.
-    expect(screen.getByText("Income · Salary · Acme")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Income · Salary · Acme" }),
+    ).toBeInTheDocument();
   });
 
   it("flags one transaction with a note, and it moves to the flagged list", async () => {
@@ -301,17 +319,23 @@ describe("HouseholdReviewPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "transaction g1 was superseded",
     );
-    expect(screen.getByText("Spending · Groceries")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Spending · Groceries" }),
+    ).toBeInTheDocument();
   });
 
   it("filters to the unsure ones and searches descriptions", async () => {
     usePage();
     const user = UserEvent.setup();
     renderPage();
-    await screen.findByText("Spending · Groceries");
+    await screen.findByRole("heading", { name: "Spending · Groceries" });
     await user.click(screen.getByRole("button", { name: "Unsure (below 80)" }));
-    expect(screen.queryByText("Spending · Groceries")).not.toBeInTheDocument();
-    expect(screen.getByText("Income · Salary · Acme")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Spending · Groceries" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Income · Salary · Acme" }),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "All" }));
     await user.type(
@@ -319,7 +343,7 @@ describe("HouseholdReviewPage", () => {
       "shop g2",
     );
     expect(
-      screen.queryByText("Income · Salary · Acme"),
+      screen.queryByRole("heading", { name: "Income · Salary · Acme" }),
     ).not.toBeInTheDocument();
     expect(screen.getByText("SHOP g2")).toBeInTheDocument();
   });
@@ -427,19 +451,33 @@ describe("HouseholdReviewPage", () => {
     await user.click(
       await screen.findByRole("button", { name: "Show transactions" }),
     );
-    const out = screen.getByText("TO SAVINGS").closest("td")!;
+    // A row's details are behind its disclosure triangle.
+    expect(screen.queryByText(/Internal transfers/)).not.toBeInTheDocument();
+    const details = (description: string) =>
+      screen.getByRole("button", { name: `Details of ${description}` });
+    await user.click(details("TO SAVINGS"));
+    expect(details("TO SAVINGS")).toHaveAttribute("aria-expanded", "true");
+    const out = screen.getByText("What the bank said").closest("td")!;
     expect(out).toHaveTextContent(
-      "TRANSFER DEBIT · Bank’s category: Internal transfers · Balance after: 1,234.56 · Proposed by an AI client",
+      "Type: TRANSFER DEBIT · Bank’s category: Internal transfers · Balance after: 1,234.56",
     );
+    // Each value, who set it, and whether it is what's being asked.
+    expect(
+      within(out).getByRole("row", {
+        name: "Kind Transfer an AI client 97 Waiting for your yes",
+      }),
+    ).toBeInTheDocument();
     expect(out).toHaveTextContent(
       "Transfer to: Savings · 2026-01-05 · 200.00 · FROM EVERYDAY",
     );
-    expect(
-      screen.getAllByText("FROM EVERYDAY")[0].closest("td"),
-    ).toHaveTextContent(
+    await user.click(details("TO SAVINGS"));
+    expect(screen.queryByText("What the bank said")).not.toBeInTheDocument();
+    await user.click(details("FROM EVERYDAY"));
+    expect(screen.getByText("Linked to").closest("td")).toHaveTextContent(
       "Transfer from: Everyday · 2026-01-05 · -200.00 · TO SAVINGS",
     );
     // The refund's purchase is fetched by id.
+    await user.click(details("SHOP REFUND"));
     const purchase = await screen.findByRole("link", {
       name: "Everyday · 2025-12-20 · -15.00 · SHOP PURCHASE",
     });
@@ -451,13 +489,115 @@ describe("HouseholdReviewPage", () => {
       "/app/household/txn/back",
     );
     expect(asked).toEqual({ instanceId: "inst-home", ids: ["bought"] });
-    expect(screen.getByText("SHOP REFUND").closest("td")).toHaveTextContent(
-      "Proposed by a rule",
-    );
+    expect(
+      screen.getByRole("row", {
+        name: "Kind Refund a rule 100 Waiting for your yes",
+      }),
+    ).toBeInTheDocument();
+    await user.click(details("CLIENT PTY LTD"));
     expect(
       await screen.findByText(
         /Paid invoice 012 · Client Pty Ltd · issued 2026-01-02/,
       ),
     ).toHaveTextContent("2,000.00");
+  });
+
+  it("marks a transaction that has a receipt and shows it in the details", async () => {
+    usePage({
+      householdUnconfirmedTransactions: [
+        txn("cafe", {
+          description: "KIAMA CAFE",
+          provenance: [
+            {
+              field: "KIND",
+              source: "HUMAN",
+              confidence: 100,
+              confirmed: true,
+            },
+            {
+              field: "CATEGORY",
+              source: "LLM",
+              confidence: 70,
+              confirmed: false,
+            },
+          ],
+        }),
+        txn("plain", { kind: "FEE", description: "ACCOUNT FEE" }),
+      ],
+      householdReceiptCounts: [{ txnId: "cafe", count: 2 }],
+    });
+    let asked: unknown;
+    server.use(
+      relayEndpoint.query(
+        "HouseholdReviewPageReceiptsQuery",
+        ({ variables }) => {
+          asked = variables;
+          return HttpResponse.json({
+            data: {
+              householdReceipts: [
+                {
+                  __typename: "HouseholdReceipt",
+                  id: "rc1",
+                  hasFile: true,
+                  filename: "cafe.pdf",
+                  text: "KIAMA CAFE\nTOTAL 45.00",
+                  merchantName: "Kiama Cafe",
+                  purchasedOn: "2026-01-04",
+                  totalCents: 4500,
+                  currency: "AUD",
+                  items: [
+                    {
+                      line: 1,
+                      kind: "PRODUCT",
+                      name: "Flat white",
+                      quantity: "2",
+                      unit: null,
+                      amountCents: 4500,
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+        },
+      ),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    const row = (
+      await screen.findByRole("link", { name: "KIAMA CAFE" })
+    ).closest("tr")!;
+    expect(
+      within(row).getByRole("img", { name: "Has 2 receipts" }),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("link", { name: "ACCOUNT FEE" }).closest("tr")!,
+      ).queryByRole("img"),
+    ).not.toBeInTheDocument();
+    // What a yes accepts, and what is already settled.
+    expect(row.closest("li")).toHaveTextContent(
+      "Confirming accepts: Category · Already confirmed: Kind",
+    );
+    // Nothing is fetched until the row is opened.
+    expect(asked).toBeUndefined();
+    await user.click(
+      screen.getByRole("button", { name: "Details of KIAMA CAFE" }),
+    );
+    expect(await screen.findByText("Flat white")).toBeInTheDocument();
+    expect(asked).toEqual({ instanceId: "inst-home", ids: ["cafe"] });
+    expect(
+      screen.getByRole("button", { name: "cafe.pdf" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("row", {
+        name: "Category Groceries an AI client 70 Waiting for your yes",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("row", {
+        name: "Kind Spending you 100 Already confirmed",
+      }),
+    ).toBeInTheDocument();
   });
 });

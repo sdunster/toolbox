@@ -1992,6 +1992,17 @@ type HouseholdReceipt {
 }
 
 """
+How many receipts one transaction has.
+"""
+type HouseholdReceiptCount {
+	txnId: ID!
+	"""
+	At least 1.
+	"""
+	count: Int!
+}
+
+"""
 What a receipt says. A full replace wherever it is given: a part left
 out or blank is removed.
 """
@@ -4949,6 +4960,12 @@ type QueryRoot {
 	another kind.
 	"""
 	householdReceipts(instanceId: ID!, txnIds: [ID!]!): [HouseholdReceipt!]!
+	"""
+	Every transaction of the instance that has a receipt, with how many
+	— for marking them in a list without asking about each. Removed
+	receipts aren't counted. Member; refuses another kind.
+	"""
+	householdReceiptCounts(instanceId: ID!): [HouseholdReceiptCount!]!
 	"""
 	One receipt with its item list. `NOT_FOUND` for a receipt that's
 	missing, removed or another instance's. Member; refuses another kind.

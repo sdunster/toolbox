@@ -925,7 +925,9 @@ says, or both. Attached to an imported transaction and a provisional one alike. 
 | `id`      | S    | Hash key (PK)                                |
 | `txn_id`  | S    | GSI hash key — the transaction it belongs to |
 
-**GSIs:** `txn_id-index` (ALL) — one transaction's receipts (at most 10 live ones).
+**GSIs:** `txn_id-index` (ALL) — one transaction's receipts (at most 10 live ones). `instance_id-index`
+(ALL) — every receipt of a household, for marking which transactions have one
+(`householdReceiptCounts`); removed ones are filtered by the reader.
 
 **Non-obvious attributes:**
 

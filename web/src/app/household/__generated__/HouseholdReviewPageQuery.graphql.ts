@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<0a4af947d1588f7a32993a2cd2eef961>>
+ * @generated SignedSource<<e54219b41014db67b43dddedfc9697d3>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -90,6 +90,10 @@ export type HouseholdReviewPageQuery$data = {
   readonly householdPeople: ReadonlyArray<{
     readonly id: string;
     readonly name: string;
+  }>;
+  readonly householdReceiptCounts: ReadonlyArray<{
+    readonly count: number;
+    readonly txnId: string;
   }>;
   readonly householdUnconfirmedTransactions: ReadonlyArray<{
     readonly accountId: string;
@@ -532,6 +536,31 @@ v14 = [
   },
   {
     "alias": null,
+    "args": (v4/*: any*/),
+    "concreteType": "HouseholdReceiptCount",
+    "kind": "LinkedField",
+    "name": "householdReceiptCounts",
+    "plural": true,
+    "selections": [
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "txnId",
+        "storageKey": null
+      },
+      {
+        "alias": null,
+        "args": null,
+        "kind": "ScalarField",
+        "name": "count",
+        "storageKey": null
+      }
+    ],
+    "storageKey": null
+  },
+  {
+    "alias": null,
     "args": [
       {
         "kind": "Literal",
@@ -625,16 +654,16 @@ return {
     "selections": (v14/*: any*/)
   },
   "params": {
-    "cacheID": "b574e91894e35311a72d1deac67e7793",
+    "cacheID": "32a6d63f51a34c598c0449dd5efd5bbc",
     "id": null,
     "metadata": {},
     "name": "HouseholdReviewPageQuery",
     "operationKind": "query",
-    "text": "query HouseholdReviewPageQuery(\n  $instanceId: ID!\n  $fxFrom: String!\n  $fxTo: String!\n) {\n  householdFxRates(instanceId: $instanceId, from: $fxFrom, to: $fxTo) {\n    date\n    rate\n  }\n  householdUnconfirmedTransactions(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    spread {\n      from\n      to\n    }\n    audCents\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdFollowUps(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    spread {\n      from\n      to\n    }\n    audCents\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdAccounts(instanceId: $instanceId, includeClosed: true) {\n    id\n    name\n  }\n  householdPeople(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdMerchants(instanceId: $instanceId) {\n    id\n    name\n  }\n  householdEvents(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdCategories {\n    id\n    label\n  }\n}\n"
+    "text": "query HouseholdReviewPageQuery(\n  $instanceId: ID!\n  $fxFrom: String!\n  $fxTo: String!\n) {\n  householdFxRates(instanceId: $instanceId, from: $fxFrom, to: $fxTo) {\n    date\n    rate\n  }\n  householdUnconfirmedTransactions(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    spread {\n      from\n      to\n    }\n    audCents\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdFollowUps(instanceId: $instanceId) {\n    id\n    accountId\n    postedDate\n    amountCents\n    currency\n    description\n    balanceAfterCents\n    bankTxnType\n    bankCategory\n    bankMerchant\n    kind\n    category\n    merchantId\n    tags\n    beneficiaryPersonId\n    essential\n    business\n    eventId\n    spread {\n      from\n      to\n    }\n    audCents\n    transferTxnId\n    refundOfTxnId\n    refundedByTxnIds\n    splits {\n      amountCents\n      note\n      category\n      business\n    }\n    financeLink {\n      kind\n      recordId\n    }\n    provenance {\n      field\n      source\n      confidence\n      confirmed\n    }\n    followUp {\n      note\n      flaggedAt\n    }\n  }\n  householdReceiptCounts(instanceId: $instanceId) {\n    txnId\n    count\n  }\n  householdAccounts(instanceId: $instanceId, includeClosed: true) {\n    id\n    name\n  }\n  householdPeople(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdMerchants(instanceId: $instanceId) {\n    id\n    name\n  }\n  householdEvents(instanceId: $instanceId, includeArchived: true) {\n    id\n    name\n  }\n  householdCategories {\n    id\n    label\n  }\n}\n"
   }
 };
 })();
 
-(node as any).hash = "b5ea5153b1d3186e27ff8499ca38fc5b";
+(node as any).hash = "18e005ead4d78546c09bdfcc85d92f76";
 
 export default node;

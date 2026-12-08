@@ -41,6 +41,17 @@ export function isUnconfirmed(t: Pick<ReviewTxn, "provenance">): boolean {
   return t.provenance.some((p) => !p.confirmed);
 }
 
+/**
+ * The fields still waiting for a person's yes, sorted: what confirming the
+ * transaction would accept.
+ */
+export function waitingFields(t: Pick<ReviewTxn, "provenance">): string[] {
+  return t.provenance
+    .filter((p) => !p.confirmed)
+    .map((p) => p.field)
+    .sort();
+}
+
 /** The lowest confidence among the fields nobody has confirmed (100 if none). */
 export function lowestConfidence(t: Pick<ReviewTxn, "provenance">): number {
   return t.provenance
@@ -50,8 +61,10 @@ export function lowestConfidence(t: Pick<ReviewTxn, "provenance">): number {
 
 /**
  * What a transaction is proposed to be, as a string: two transactions with
- * the same key would be confirmed as the same thing. A split is its own
- * group — its parts are particular to it.
+ * the same key would be confirmed as the same thing — the same values, and
+ * the same fields among them still waiting, so a group's heading can say
+ * exactly what a yes accepts. A split is its own group — its parts are
+ * particular to it.
  */
 export function reviewGroupKey(t: ReviewTxn): string {
   return JSON.stringify([
@@ -70,6 +83,7 @@ export function reviewGroupKey(t: ReviewTxn): string {
     t.financeLink?.kind ?? null,
     // Whether each has an exact AUD amount: the amounts themselves differ.
     t.audCents != null,
+    waitingFields(t),
     t.currency,
     t.splits.length > 0 ? t.id : null,
   ]);

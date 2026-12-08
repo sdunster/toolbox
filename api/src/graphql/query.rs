@@ -4095,6 +4095,19 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         hr::receipts(&**app, instance_id.as_str(), &txn_ids).await
     }
 
+    /// Every transaction of the instance that has a receipt, with how many
+    /// — for marking them in a list without asking about each. Removed
+    /// receipts aren't counted. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_receipt_counts(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+    ) -> Result<Vec<hr::HouseholdReceiptCount>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hr::receipt_counts(&**app, instance_id.as_str()).await
+    }
+
     /// One receipt with its item list. `NOT_FOUND` for a receipt that's
     /// missing, removed or another instance's. Member; refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]

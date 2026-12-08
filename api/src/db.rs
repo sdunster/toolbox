@@ -4399,6 +4399,13 @@ pub trait Handler: Sync {
         &self,
         ids: &[T],
     ) -> impl Future<Output = Result<Vec<Option<HouseholdReceipt>>>> + Send;
+    /// The `txn_id` of every live (not removed) receipt of an instance, one
+    /// entry per receipt, in no order — for marking which transactions
+    /// have one. Read through `instance_id-index` (eventually consistent).
+    fn list_household_receipt_txn_ids(
+        &self,
+        instance_id: &str,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send;
     /// A transaction's receipts, oldest first — `txn_id-index`. Removed
     /// ones included; callers filter.
     fn list_household_receipts_by_txn(

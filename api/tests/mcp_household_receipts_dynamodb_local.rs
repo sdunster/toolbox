@@ -577,6 +577,24 @@ async fn a_receipt_is_updated_and_removed() {
     .unwrap_err();
     assert!(err.contains("add up to its total"), "{err}");
 
+    // The instance's transactions that have a receipt: this one, once per
+    // live receipt, and nothing of another instance's.
+    use db::Handler as _;
+    let with_receipts =
+        w.f.db()
+            .list_household_receipt_txn_ids(&w.instance)
+            .await
+            .unwrap();
+    assert!(!with_receipts.is_empty());
+    assert!(with_receipts.iter().all(|t| *t == w.woolworths));
+    assert!(
+        w.f.db()
+            .list_household_receipt_txn_ids("no-such-instance")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // Removed: out of the listing and the search, and gone by id.
     let removed = call_tool(
         &w.f,
@@ -596,6 +614,14 @@ async fn a_receipt_is_updated_and_removed() {
     .await
     .unwrap();
     assert_eq!(listed["receipts"], json!([]));
+    assert_eq!(
+        w.f.db()
+            .list_household_receipt_txn_ids(&w.instance)
+            .await
+            .unwrap()
+            .len(),
+        with_receipts.len() - 1
+    );
     let found = call_tool(
         &w.f,
         &w.token,

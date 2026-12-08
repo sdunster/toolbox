@@ -97,6 +97,19 @@ describe("reviewGroupKey", () => {
         }),
       ),
     );
+    // The same values, but a different one still waiting: a yes would
+    // accept something else, so they aren't one decision.
+    expect(
+      reviewGroupKey(
+        txn({
+          id: "b",
+          provenance: [
+            { field: "KIND", confidence: 90, confirmed: true },
+            { field: "CATEGORY", confidence: 90, confirmed: false },
+          ],
+        }),
+      ),
+    ).not.toBe(base);
     // Two splits never share a group, even with the same values.
     expect(reviewGroupKey(txn({ id: "b", splits: [{}] }))).not.toBe(
       reviewGroupKey(txn({ id: "c", splits: [{}] })),
@@ -114,7 +127,10 @@ describe("groupForReview", () => {
         id: "g2",
         postedDate: "2026-02-01",
         amountCents: -300,
-        provenance: [unsure],
+        provenance: [
+          unsure,
+          { field: "CATEGORY", confidence: 90, confirmed: false },
+        ],
       }),
       txn({ id: "s2", kind: "INCOME", category: null, provenance: [sure] }),
       txn({ id: "g1", postedDate: "2026-01-01", amountCents: -200 }),

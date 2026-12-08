@@ -350,6 +350,38 @@ pub async fn receipts<A: App + HasDb>(
     Ok(out)
 }
 
+/// How many receipts one transaction has.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdReceiptCount {
+    pub txn_id: ID,
+    /// At least 1.
+    pub count: i32,
+}
+
+/// `householdReceiptCounts`: every transaction of the instance that has a
+/// receipt, with how many.
+pub async fn receipt_counts<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<Vec<HouseholdReceiptCount>> {
+    let instance = hh::household_instance(app, instance_id).await?;
+    let mut counts: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+    for txn_id in app
+        .db()
+        .list_household_receipt_txn_ids(&instance.id)
+        .await?
+    {
+        *counts.entry(txn_id).or_default() += 1;
+    }
+    Ok(counts
+        .into_iter()
+        .map(|(txn_id, count)| HouseholdReceiptCount {
+            txn_id: ID(txn_id),
+            count,
+        })
+        .collect())
+}
+
 /// `householdReceipt`: one receipt with its items; `NOT_FOUND` when it is
 /// missing, removed or another instance's.
 pub async fn receipt<A: App + HasDb>(

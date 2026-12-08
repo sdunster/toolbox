@@ -70,6 +70,24 @@ export function audEquivalentCents(
   return Math.round(amountCents / rate);
 }
 
+/** What each enrichment field (`HouseholdEnrichmentField`) is called. */
+export const FIELD_LABELS: Record<string, string> = {
+  KIND: "Kind",
+  CATEGORY: "Category",
+  MERCHANT: "Merchant",
+  TAGS: "Tags",
+  BENEFICIARY: "Who it was for",
+  ESSENTIAL: "Essential",
+  BUSINESS: "Business",
+  EVENT: "Event",
+  TRANSFER: "Transfer link",
+  REFUND: "Refund link",
+  SPLITS: "Split",
+  FINANCE: "Finance link",
+  SPREAD: "Spread",
+  AUD_AMOUNT: "Exact AUD amount",
+};
+
 /**
  * A foreign transaction's exact AUD amount, signed like the transaction —
  * `audCents` is the magnitude a receipt or purchase confirmation gave

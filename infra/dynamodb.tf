@@ -1483,12 +1483,28 @@ resource "aws_dynamodb_table" "household_receipt" {
     name = "txn_id"
     type = "S"
   }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
 
   # One transaction's receipts. ALL, unpaginated (at most 10 live ones).
   global_secondary_index {
     name = "txn_id-index"
     key_schema {
       attribute_name = "txn_id"
+      key_type       = "HASH"
+    }
+    projection_type = "ALL"
+  }
+
+  # Every receipt of a household, for marking which of its transactions
+  # have one (`householdReceiptCounts`). Removed ones are filtered by the
+  # reader.
+  global_secondary_index {
+    name = "instance_id-index"
+    key_schema {
+      attribute_name = "instance_id"
       key_type       = "HASH"
     }
     projection_type = "ALL"
