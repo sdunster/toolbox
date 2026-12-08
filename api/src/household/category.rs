@@ -48,6 +48,8 @@ pub const CATEGORIES: &[Category] = &[
     c("housing.maintenance", "Housing", "Repairs and maintenance"),
     c("housing.improvements", "Housing", "Home improvements"),
     c("housing.furnishings", "Housing", "Furniture and homeware"),
+    c("housing.tools", "Housing", "Tools"),
+    c("housing.garden_equipment", "Housing", "Garden equipment"),
     c("utilities.electricity", "Utilities", "Electricity"),
     c("utilities.gas", "Utilities", "Gas"),
     c("utilities.water", "Utilities", "Water"),
