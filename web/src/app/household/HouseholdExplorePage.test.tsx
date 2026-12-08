@@ -63,6 +63,8 @@ function usePage(extra: object[] = [], spreadOutCents = 0) {
       asked = variables;
       return HttpResponse.json({
         data: {
+          householdFxRates: [],
+          householdReceiptCounts: [{ txnId: "shop", count: 1 }],
           householdSpendingLines: {
             spreadOutCents,
             lines: [
@@ -326,5 +328,87 @@ describe("HouseholdExplorePage", () => {
     await screen.findByText("Baseline spending");
     await waitFor(() => expect(asked()).toMatchObject({ basis: "PAID" }));
     expect(asked()).toMatchObject({ basis: "PAID" });
+  });
+
+  it("marks a line that has a receipt, and opens its details", async () => {
+    usePage();
+    let asked: unknown;
+    server.use(
+      relayEndpoint.query("HouseholdTxnDetailsByIdQuery", ({ variables }) => {
+        asked = variables;
+        return HttpResponse.json({
+          data: {
+            householdTransactionsById: [
+              {
+                __typename: "HouseholdTransaction",
+                id: "shop",
+                accountId: "acc-1",
+                postedDate: `${MONTH}-01`,
+                amountCents: -10000,
+                currency: "AUD",
+                description: "ROW shop",
+                balanceAfterCents: null,
+                bankTxnType: "EFTPOS",
+                bankCategory: null,
+                bankMerchant: null,
+                kind: "SPEND",
+                category: "food.groceries",
+                merchantId: null,
+                tags: [],
+                beneficiaryPersonId: null,
+                essential: null,
+                business: null,
+                eventId: null,
+                spread: null,
+                audCents: null,
+                transferTxnId: null,
+                refundOfTxnId: null,
+                refundedByTxnIds: [],
+                splits: [],
+                financeLink: null,
+                provenance: [
+                  {
+                    field: "CATEGORY",
+                    source: "RULE",
+                    confidence: 100,
+                    confirmed: true,
+                  },
+                ],
+                followUp: null,
+              },
+            ],
+          },
+        });
+      }),
+      relayEndpoint.query("HouseholdTxnDetailsReceiptsQuery", () =>
+        HttpResponse.json({ data: { householdReceipts: [] } }),
+      ),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    const row = (await screen.findByRole("link", { name: "ROW shop" })).closest(
+      "tr",
+    )!;
+    expect(
+      within(row).getByRole("img", { name: "Has a receipt" }),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("link", { name: "ROW cafe" }).closest("tr")!,
+      ).queryByRole("img"),
+    ).not.toBeInTheDocument();
+    // Nothing is fetched until the line is opened.
+    expect(asked).toBeUndefined();
+    const button = screen.getByRole("button", { name: "Details of ROW shop" });
+    await user.click(button);
+    expect(
+      await screen.findByRole("row", {
+        name: "Category Food: Groceries a rule 100 Already confirmed",
+      }),
+    ).toBeInTheDocument();
+    expect(asked).toEqual({ instanceId: "inst-home", ids: ["shop"] });
+    expect(screen.getByText("Type: EFTPOS")).toBeInTheDocument();
+    await user.click(button);
+    expect(screen.queryByText("Type: EFTPOS")).toBeNull();
   });
 });

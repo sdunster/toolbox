@@ -1,7 +1,13 @@
-import { Suspense, useMemo, useState, type ReactNode } from "react";
+import { Fragment, Suspense, useMemo, useState, type ReactNode } from "react";
 import { graphql } from "react-relay";
 import { Link, useSearchParams } from "react-router";
 import type { HouseholdExplorePageQuery } from "./__generated__/HouseholdExplorePageQuery.graphql";
+import {
+  DisclosureButton,
+  LazyTxnPanel,
+  ReceiptMark,
+} from "./HouseholdTxnDetails";
+import { LinkedContext } from "./txnDetails";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -46,7 +52,17 @@ const householdExplorePageQuery = graphql`
     $from: String!
     $to: String!
     $basis: HouseholdSpendingBasis!
+    $fxFrom: String!
+    $fxTo: String!
   ) @throwOnFieldError {
+    householdFxRates(instanceId: $instanceId, from: $fxFrom, to: $fxTo) {
+      date
+      rate
+    }
+    householdReceiptCounts(instanceId: $instanceId) {
+      txnId
+      count
+    }
     householdSpendingLines(
       instanceId: $instanceId
       from: $from
@@ -591,10 +607,20 @@ function Content({
   const range = periodRange(period, today);
   const data = useRetryableLazyLoadQuery<HouseholdExplorePageQuery>(
     householdExplorePageQuery,
-    { instanceId, ...range, basis },
+    // Two years of rates (the most the API reads at once), for the AUD
+    // equivalent of a linked transaction in an opened row.
+    { instanceId, ...range, basis, fxFrom: isoDaysAgo(730), fxTo: today },
     { fetchPolicy: "store-and-network" },
   );
   const [shown, setShown] = useState(PAGE);
+  // The lines whose details are showing.
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const toggleOpen = (key: string) =>
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
 
   const names: Names = useMemo(
     () => ({
@@ -611,6 +637,20 @@ function Content({
       ),
     }),
     [data],
+  );
+  // What an opened row's details need. The page holds lines, not whole
+  // transactions, so every one is fetched by id when its row is opened.
+  const details = useMemo(
+    () => ({
+      instanceId,
+      known: new Map(),
+      account: names.account,
+      rates: data.householdFxRates.map((r) => ({ date: r.date, rate: r.rate })),
+      receipts: new Map(
+        data.householdReceiptCounts.map((r) => [r.txnId, r.count]),
+      ),
+    }),
+    [instanceId, names, data.householdFxRates, data.householdReceiptCounts],
   );
   const eventNote = new Map(
     data.householdEvents.map((e) => [e.id, e.description]),
@@ -1196,13 +1236,15 @@ function Content({
         <p className="text-sm text-ink-muted">
           {table.length} {table.length === 1 ? "line" : "lines"} behind the
           figures above, newest first, in AUD. A split transaction is one line
-          per part, and a payment spread over a period one line per month.
+          per part, and a payment spread over a period one line per month. Open
+          a line to see everything about its transaction.
         </p>
         {table.length > 0 && (
           <div className="overflow-x-auto rounded-lg border border-line">
             <table className="w-full divide-y divide-line-faint">
               <thead className="bg-surface-sunken">
                 <tr>
+                  <th className={`${th} w-8`} />
                   {[
                     "Date",
                     "Description",
@@ -1222,70 +1264,92 @@ function Content({
               <tbody className="divide-y divide-line-faint">
                 {table.slice(0, shown).map((l) => {
                   const t = txnByLine.get(l.txnId);
+                  const key = lineKey(l);
+                  const isOpen = open.has(key);
+                  const receipts = details.receipts.get(l.txnId) ?? 0;
                   return (
-                    <tr key={lineKey(l)}>
-                      <td className={`${td} whitespace-nowrap`}>{l.date}</td>
-                      <td className={td}>
-                        <Link to={txnPath(l.txnId)} className={linkButton}>
-                          {t?.description ?? l.txnId}
-                        </Link>
-                        {t?.provisional && (
-                          <span className="ml-2 text-xs text-ink-muted">
-                            provisional
-                          </span>
-                        )}
-                        {l.part !== null && (
-                          <span className="ml-2 text-xs text-ink-muted">
-                            part {l.part + 1} of a split
-                          </span>
-                        )}
-                        {l.spread && (
-                          <span className="block text-xs text-ink-muted">
-                            {daysInclusive(l.date, l.spread.until)} of the{" "}
-                            {daysInclusive(l.spread.from, l.spread.to)} days
-                            that {formatCents(l.spread.wholeCents)} paid on{" "}
-                            {l.paidDate} covers ({l.spread.from} to{" "}
-                            {l.spread.to})
-                          </span>
-                        )}
-                      </td>
-                      <td className={td}>
-                        {names.account.get(l.accountId) ?? l.accountId}
-                      </td>
-                      <td className={td}>
-                        {l.category
-                          ? (names.category.get(l.category) ?? l.category)
-                          : ""}
-                      </td>
-                      <td className={td}>
-                        {l.merchantId
-                          ? (names.merchant.get(l.merchantId) ?? l.merchantId)
-                          : ""}
-                      </td>
-                      <td className={td}>
-                        {l.personId
-                          ? (names.person.get(l.personId) ?? l.personId)
-                          : ""}
-                      </td>
-                      <td className={td}>
-                        {l.eventId
-                          ? (names.event.get(l.eventId) ?? l.eventId)
-                          : ""}
-                      </td>
-                      <td
-                        className={`${td} text-right whitespace-nowrap tabular-nums`}
-                      >
-                        {formatCents(l.cents)}
-                        {t &&
-                          t.currency !== "AUD" &&
-                          l.part === null &&
-                          !l.spread && (
-                            <span className="block text-xs text-ink-muted">
-                              {formatCents(t.amountCents)} {t.currency}
+                    <Fragment key={key}>
+                      <tr>
+                        <td className={`${td} pr-0`}>
+                          <DisclosureButton
+                            open={isOpen}
+                            label={`Details of ${t?.description ?? l.txnId}`}
+                            onToggle={() => toggleOpen(key)}
+                          />
+                        </td>
+                        <td className={`${td} whitespace-nowrap`}>{l.date}</td>
+                        <td className={td}>
+                          <Link to={txnPath(l.txnId)} className={linkButton}>
+                            {t?.description ?? l.txnId}
+                          </Link>
+                          {receipts > 0 && <ReceiptMark count={receipts} />}
+                          {t?.provisional && (
+                            <span className="ml-2 text-xs text-ink-muted">
+                              provisional
                             </span>
                           )}
-                      </td>
-                    </tr>
+                          {l.part !== null && (
+                            <span className="ml-2 text-xs text-ink-muted">
+                              part {l.part + 1} of a split
+                            </span>
+                          )}
+                          {l.spread && (
+                            <span className="block text-xs text-ink-muted">
+                              {daysInclusive(l.date, l.spread.until)} of the{" "}
+                              {daysInclusive(l.spread.from, l.spread.to)} days
+                              that {formatCents(l.spread.wholeCents)} paid on{" "}
+                              {l.paidDate} covers ({l.spread.from} to{" "}
+                              {l.spread.to})
+                            </span>
+                          )}
+                        </td>
+                        <td className={td}>
+                          {names.account.get(l.accountId) ?? l.accountId}
+                        </td>
+                        <td className={td}>
+                          {l.category
+                            ? (names.category.get(l.category) ?? l.category)
+                            : ""}
+                        </td>
+                        <td className={td}>
+                          {l.merchantId
+                            ? (names.merchant.get(l.merchantId) ?? l.merchantId)
+                            : ""}
+                        </td>
+                        <td className={td}>
+                          {l.personId
+                            ? (names.person.get(l.personId) ?? l.personId)
+                            : ""}
+                        </td>
+                        <td className={td}>
+                          {l.eventId
+                            ? (names.event.get(l.eventId) ?? l.eventId)
+                            : ""}
+                        </td>
+                        <td
+                          className={`${td} text-right whitespace-nowrap tabular-nums`}
+                        >
+                          {formatCents(l.cents)}
+                          {t &&
+                            t.currency !== "AUD" &&
+                            l.part === null &&
+                            !l.spread && (
+                              <span className="block text-xs text-ink-muted">
+                                {formatCents(t.amountCents)} {t.currency}
+                              </span>
+                            )}
+                        </td>
+                      </tr>
+                      {isOpen && (
+                        <tr>
+                          <td className={`${td} pt-0`} colSpan={9}>
+                            <LinkedContext value={details}>
+                              <LazyTxnPanel id={l.txnId} names={names} />
+                            </LinkedContext>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>

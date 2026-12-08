@@ -1,5 +1,4 @@
 import {
-  createContext,
   Fragment,
   Suspense,
   use,
@@ -7,17 +6,25 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { graphql, useLazyLoadQuery, useMutation } from "react-relay";
-import { ErrorBoundary } from "react-error-boundary";
+import { graphql, useMutation } from "react-relay";
 import { Link } from "react-router";
 import type { HouseholdReviewPageQuery } from "./__generated__/HouseholdReviewPageQuery.graphql";
 import type { HouseholdReviewPageConfirmMutation } from "./__generated__/HouseholdReviewPageConfirmMutation.graphql";
 import type { HouseholdReviewPageFlagMutation } from "./__generated__/HouseholdReviewPageFlagMutation.graphql";
 import type { HouseholdReviewPageClearMutation } from "./__generated__/HouseholdReviewPageClearMutation.graphql";
-import type { HouseholdReviewPageLinkedQuery } from "./__generated__/HouseholdReviewPageLinkedQuery.graphql";
-import type { HouseholdReviewPageInvoiceQuery } from "./__generated__/HouseholdReviewPageInvoiceQuery.graphql";
-import type { HouseholdReviewPageReceiptsQuery } from "./__generated__/HouseholdReviewPageReceiptsQuery.graphql";
-import { HouseholdReceiptList } from "./HouseholdReceiptList";
+import {
+  Aud,
+  DisclosureButton,
+  ReceiptMark,
+  TxnPanel,
+} from "./HouseholdTxnDetails";
+import {
+  fieldValues,
+  LinkedContext,
+  txnLink,
+  type FieldValue,
+  type Names,
+} from "./txnDetails";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -26,17 +33,7 @@ import TextInput from "../../components/ui/TextInput";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
-import {
-  audEquivalentCents,
-  exactAudCents,
-  EXACT_AUD_HINT,
-  FIELD_LABELS,
-  isoDaysAgo,
-  KIND_LABELS,
-  spreadLabel,
-  txnPath,
-  type FxRate,
-} from "../../lib/household";
+import { FIELD_LABELS, isoDaysAgo, txnPath } from "../../lib/household";
 import {
   chunks,
   groupForReview,
@@ -98,14 +95,6 @@ const UNSURE_BELOW = 80;
 
 type Filter = "all" | "unsure" | "sure";
 
-interface Names {
-  account: ReadonlyMap<string, string>;
-  person: ReadonlyMap<string, string>;
-  merchant: ReadonlyMap<string, string>;
-  event: ReadonlyMap<string, string>;
-  category: ReadonlyMap<string, string>;
-}
-
 const chip =
   "inline-flex items-center rounded-full border border-line px-2 py-0.5 text-xs text-ink-muted whitespace-nowrap";
 const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
@@ -118,106 +107,6 @@ const chipBase =
 const chipWaiting = `${chipBase} border-accent text-ink-strong`;
 /** A value a person has already confirmed: shown, but not what's asked. */
 const chipSettled = `${chipBase} border-line-faint text-ink-muted`;
-
-const SOURCE_LABELS: Record<string, string> = {
-  LLM: "an AI client",
-  RULE: "a rule",
-  HUMAN: "you",
-};
-
-/** One enrichment field of a transaction that has a value. */
-interface FieldValue {
-  field: string;
-  /** A few words, for a chip. */
-  text: string;
-  /** The same in full, for the details. */
-  full: string;
-  /** Still waiting for a person's yes. */
-  waiting: boolean;
-  source: string | null;
-  confidence: number | null;
-}
-
-/**
- * Every field of a transaction that has a value, in a fixed order, with
- * whether it is what is being proposed (unconfirmed) or already settled.
- */
-function fieldValues(t: Txn, names: Names): FieldValue[] {
-  const exact = exactAudCents(t.amountCents, t.audCents);
-  const rows: [string, string | null, string?][] = [
-    ["KIND", t.kind ? (KIND_LABELS[t.kind] ?? t.kind) : null],
-    [
-      "CATEGORY",
-      t.category ? (names.category.get(t.category) ?? t.category) : null,
-    ],
-    [
-      "MERCHANT",
-      t.merchantId ? (names.merchant.get(t.merchantId) ?? t.merchantId) : null,
-    ],
-    [
-      "BENEFICIARY",
-      t.beneficiaryPersonId
-        ? `For ${names.person.get(t.beneficiaryPersonId) ?? t.beneficiaryPersonId}`
-        : null,
-    ],
-    [
-      "EVENT",
-      t.eventId ? `Event: ${names.event.get(t.eventId) ?? t.eventId}` : null,
-    ],
-    [
-      "SPREAD",
-      t.spread ? spreadLabel(t.spread, t.postedDate) : null,
-      t.spread
-        ? `${spreadLabel(t.spread, t.postedDate)}: counted over ${t.spread.from} to ${t.spread.to}`
-        : undefined,
-    ],
-    [
-      "BUSINESS",
-      t.business == null ? null : t.business ? "Business" : "Not business",
-    ],
-    [
-      "ESSENTIAL",
-      t.essential == null ? null : t.essential ? "Essential" : "Discretionary",
-    ],
-    [
-      "TAGS",
-      t.tags.length > 0 ? t.tags.map((tag) => `#${tag}`).join(" ") : null,
-    ],
-    ["TRANSFER", t.transferTxnId ? "Linked transfer" : null],
-    ["REFUND", t.refundOfTxnId ? "Linked refund" : null],
-    [
-      "SPLITS",
-      t.splits.length > 0 ? `Split into ${t.splits.length} parts` : null,
-    ],
-    [
-      "FINANCE",
-      t.financeLink
-        ? t.financeLink.kind === "EXPENSE"
-          ? "Business expense"
-          : "Invoice payment"
-        : null,
-    ],
-    [
-      "AUD_AMOUNT",
-      exact === null ? null : "Exact AUD amount",
-      exact === null ? undefined : `${formatCents(exact)} AUD exactly`,
-    ],
-  ];
-  return rows.flatMap(([field, text, full]) => {
-    if (text === null) return [];
-    const p = t.provenance.find((x) => x.field === field);
-    return [
-      {
-        field,
-        text,
-        full: full ?? text,
-        waiting: !!p && !p.confirmed,
-        source: p ? (SOURCE_LABELS[p.source] ?? p.source) : null,
-        confidence: p ? p.confidence : null,
-      },
-    ];
-  });
-}
 
 const HEADING_FIELDS = ["KIND", "CATEGORY", "MERCHANT"];
 
@@ -306,378 +195,6 @@ function Confidence({ min, max }: { min: number; max: number }) {
       {unsure ? "Unsure " : "Confidence "}
       {min === max ? min : `${min}–${max}`}
     </span>
-  );
-}
-
-/**
- * What a row needs to show the other side of a link: every transaction the
- * page already holds, by id, and the instance to fetch any other from.
- */
-const LinkedContext = createContext<{
-  instanceId: string;
-  known: ReadonlyMap<string, Txn>;
-  account: ReadonlyMap<string, string>;
-  /** AUD/USD rates, oldest first, for a rough AUD equivalent. */
-  rates: readonly FxRate[];
-  /** How many receipts each transaction that has any has, by id. */
-  receipts: ReadonlyMap<string, number>;
-}>({
-  instanceId: "",
-  known: new Map(),
-  account: new Map(),
-  rates: [],
-  receipts: new Map(),
-});
-
-const detail = "text-xs text-ink-muted";
-
-/**
- * A foreign amount in AUD: the exact amount when the transaction carries
- * one (`audCents`), else a rough equivalent at the rate on or before the
- * date — nothing for an AUD amount, or when there is neither.
- */
-function Aud({
-  cents,
-  currency,
-  date,
-  exact,
-  block,
-}: {
-  cents: number;
-  currency: string;
-  date: string;
-  exact: number | null | undefined;
-  block?: boolean;
-}) {
-  const { rates } = use(LinkedContext);
-  if (currency === "AUD") return null;
-  const known = exactAudCents(cents, exact);
-  const aud = known ?? audEquivalentCents(cents, currency, date, rates);
-  if (aud === null) return null;
-  return (
-    <span
-      className={`text-xs font-normal text-ink-muted ${block ? "block" : ""}`}
-      title={known === null ? undefined : EXACT_AUD_HINT}
-    >
-      {block ? "" : " "}
-      {known === null ? "≈" : "="} {formatCents(aud)} AUD
-    </span>
-  );
-}
-
-const txnLink =
-  "text-accent underline-offset-2 hover:underline focus-visible:underline";
-
-function LinkedSummary({ label, t }: { label: string; t: Txn }) {
-  const { account } = use(LinkedContext);
-  return (
-    <span className={detail}>
-      {label}:{" "}
-      <Link to={txnPath(t.id)} className={txnLink}>
-        {account.get(t.accountId) ?? t.accountId} · {t.postedDate} ·{" "}
-        <span className="font-mono">
-          {formatCents(t.amountCents)}
-          {t.currency !== "AUD" ? ` ${t.currency}` : ""}
-        </span>{" "}
-        · {t.description}
-      </Link>
-      <Aud
-        cents={t.amountCents}
-        currency={t.currency}
-        date={t.postedDate}
-        exact={t.audCents}
-      />
-    </span>
-  );
-}
-
-/** A linked transaction the page doesn't hold (it was confirmed earlier). */
-function FetchedLinked({ label, id }: { label: string; id: string }) {
-  const { instanceId } = use(LinkedContext);
-  const data = useLazyLoadQuery<HouseholdReviewPageLinkedQuery>(
-    graphql`
-      query HouseholdReviewPageLinkedQuery($instanceId: ID!, $ids: [ID!]!) {
-        householdTransactionsById(instanceId: $instanceId, ids: $ids) {
-          ...HouseholdReviewTxn_txn @relay(mask: false)
-        }
-      }
-    `,
-    { instanceId, ids: [id] },
-  );
-  const t = data.householdTransactionsById[0];
-  return t ? (
-    <LinkedSummary label={label} t={t} />
-  ) : (
-    <span className={detail}>
-      {label}: a transaction that is no longer there
-    </span>
-  );
-}
-
-/** The other side of a transfer or refund link, by id. */
-function Linked({ label, id }: { label: string; id: string }) {
-  const { known } = use(LinkedContext);
-  const t = known.get(id);
-  if (t) return <LinkedSummary label={label} t={t} />;
-  const unavailable = (
-    <span className={detail}>{label}: couldn&rsquo;t be loaded</span>
-  );
-  return (
-    <ErrorBoundary fallback={unavailable}>
-      <Suspense fallback={<span className={detail}>{label}: loading…</span>}>
-        <FetchedLinked label={label} id={id} />
-      </Suspense>
-    </ErrorBoundary>
-  );
-}
-
-/**
- * The invoice a payment is linked to, read through the finance API: it
- * shows only for someone who is also a member of that finance instance.
- */
-function LinkedInvoice({ id }: { id: string }) {
-  const data = useLazyLoadQuery<HouseholdReviewPageInvoiceQuery>(
-    graphql`
-      query HouseholdReviewPageInvoiceQuery($id: ID!) {
-        invoice(id: $id) {
-          id
-          displayNumber
-          issueDate
-          totalCents
-          currency
-          billTo {
-            name
-          }
-        }
-      }
-    `,
-    { id },
-  );
-  const inv = data.invoice;
-  if (!inv) {
-    return (
-      <span className={detail}>
-        Paid an invoice you can&rsquo;t see from this account
-      </span>
-    );
-  }
-  return (
-    <span className={detail}>
-      Paid invoice {inv.displayNumber ?? "(draft)"} · {inv.billTo.name}
-      {inv.issueDate ? ` · issued ${inv.issueDate}` : ""} ·{" "}
-      <span className="font-mono">
-        {formatCents(inv.totalCents)}
-        {inv.currency !== "AUD" ? ` ${inv.currency}` : ""}
-      </span>
-    </span>
-  );
-}
-
-/** A transaction's receipts, fetched when its details are opened. */
-function TxnReceipts({ t }: { t: Txn }) {
-  const { instanceId } = use(LinkedContext);
-  const data = useLazyLoadQuery<HouseholdReviewPageReceiptsQuery>(
-    graphql`
-      query HouseholdReviewPageReceiptsQuery($instanceId: ID!, $ids: [ID!]!) {
-        householdReceipts(instanceId: $instanceId, txnIds: $ids) {
-          ...HouseholdReceiptList_receipts
-        }
-      }
-    `,
-    { instanceId, ids: [t.id] },
-  );
-  return (
-    <HouseholdReceiptList
-      instanceId={instanceId}
-      receipts={data.householdReceipts}
-      fallbackCurrency={t.currency}
-    />
-  );
-}
-
-/** A small mark beside a description: the transaction has a receipt. */
-function ReceiptMark({ count }: { count: number }) {
-  const label = count === 1 ? "Has a receipt" : `Has ${count} receipts`;
-  return (
-    <span
-      role="img"
-      aria-label={label}
-      title={label}
-      className="ml-1.5 inline-flex items-center gap-0.5 align-middle text-ink-muted"
-    >
-      <svg
-        viewBox="0 0 16 16"
-        className="size-3.5"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.3"
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        aria-hidden="true"
-      >
-        <path d="M4 2h8v12l-2-1.3-2 1.3-2-1.3L4 14z" />
-        <path d="M6.2 5.5h3.6M6.2 8h3.6" />
-      </svg>
-      {count > 1 && <span className="text-xs">{count}</span>}
-    </span>
-  );
-}
-
-function PanelSection({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5">
-      <h4 className="text-xs font-medium text-ink-muted uppercase">{title}</h4>
-      {children}
-    </div>
-  );
-}
-
-/**
- * Everything known about one transaction, shown when its row is opened:
- * each value with who set it and whether it is still waiting, what the
- * bank said, what it is linked to, and its receipts.
- */
-function TxnPanel({ t, names }: { t: Txn; names: Names }) {
-  const { receipts } = use(LinkedContext);
-  const values = fieldValues(t, names);
-  const bank: [string, string | null | undefined][] = [
-    ["Type", t.bankTxnType],
-    ["Bank’s merchant", t.bankMerchant],
-    ["Bank’s category", t.bankCategory],
-    [
-      "Balance after",
-      t.balanceAfterCents != null ? formatCents(t.balanceAfterCents) : null,
-    ],
-  ];
-  const shownBank = bank.filter(([, v]) => !!v);
-  const hasLinks =
-    !!t.transferTxnId ||
-    !!t.refundOfTxnId ||
-    t.refundedByTxnIds.length > 0 ||
-    !!t.financeLink;
-  const invoiceFallback = (
-    <span className={detail}>Linked invoice: couldn&rsquo;t be loaded</span>
-  );
-  const cell = "px-2 py-1 align-top text-xs";
-  return (
-    <div className="flex flex-col gap-4 rounded-md bg-surface-raised p-3">
-      <PanelSection title="What it is said to be">
-        {values.length === 0 ? (
-          <span className={detail}>Nothing has been proposed yet.</span>
-        ) : (
-          <table className="w-full max-w-3xl">
-            <thead>
-              <tr className="text-left text-ink-muted">
-                <th className={`${cell} font-medium`}>Field</th>
-                <th className={`${cell} font-medium`}>Value</th>
-                <th className={`${cell} font-medium`}>Set by</th>
-                <th className={`${cell} font-medium`}>Confidence</th>
-                <th className={`${cell} font-medium`}>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {values.map((v) => (
-                <tr
-                  key={v.field}
-                  className={v.waiting ? "text-ink-strong" : "text-ink-muted"}
-                >
-                  <td className={cell}>{FIELD_LABELS[v.field] ?? v.field}</td>
-                  <td className={`${cell} ${v.waiting ? "font-medium" : ""}`}>
-                    {v.full}
-                  </td>
-                  <td className={cell}>{v.source ?? ""}</td>
-                  <td className={cell}>{v.confidence ?? ""}</td>
-                  <td className={cell}>
-                    {v.waiting ? "Waiting for your yes" : "Already confirmed"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </PanelSection>
-      {t.splits.length > 0 && (
-        <PanelSection title="Split">
-          <ul className={detail}>
-            {t.splits.map((s, i) => (
-              <li key={i}>
-                <span className="font-mono">{formatCents(s.amountCents)}</span>
-                {s.note ? ` — ${s.note}` : ""}
-                {s.category
-                  ? ` (${names.category.get(s.category) ?? s.category})`
-                  : ""}
-                {s.business ? " (business)" : ""}
-              </li>
-            ))}
-          </ul>
-        </PanelSection>
-      )}
-      {shownBank.length > 0 && (
-        <PanelSection title="What the bank said">
-          <span className={detail}>
-            {shownBank.map(([k, v]) => `${k}: ${v}`).join(" · ")}
-          </span>
-        </PanelSection>
-      )}
-      {hasLinks && (
-        <PanelSection title="Linked to">
-          <div className="flex flex-col gap-0.5">
-            {t.transferTxnId && (
-              <Linked
-                label={t.amountCents < 0 ? "Transfer to" : "Transfer from"}
-                id={t.transferTxnId}
-              />
-            )}
-            {t.refundOfTxnId && (
-              <Linked label="Refund of" id={t.refundOfTxnId} />
-            )}
-            {t.refundedByTxnIds.map((id) => (
-              <Linked key={id} label="Refunded by" id={id} />
-            ))}
-            {t.financeLink?.kind === "INVOICE_PAYMENT" && (
-              <ErrorBoundary fallback={invoiceFallback}>
-                <Suspense
-                  fallback={
-                    <span className={detail}>Linked invoice: loading…</span>
-                  }
-                >
-                  <LinkedInvoice id={t.financeLink.recordId} />
-                </Suspense>
-              </ErrorBoundary>
-            )}
-            {t.financeLink?.kind === "EXPENSE" && (
-              <span className={detail}>Linked to a business expense</span>
-            )}
-          </div>
-        </PanelSection>
-      )}
-      {(receipts.get(t.id) ?? 0) > 0 && (
-        <PanelSection title="Receipts">
-          <ErrorBoundary
-            fallback={
-              <span className={detail}>
-                The receipts couldn&rsquo;t be loaded
-              </span>
-            }
-          >
-            <Suspense
-              fallback={<span className={detail}>Loading the receipts…</span>}
-            >
-              <TxnReceipts t={t} />
-            </Suspense>
-          </ErrorBoundary>
-        </PanelSection>
-      )}
-      <Link to={txnPath(t.id)} className={`${txnLink} text-xs`}>
-        Its own page, with its history
-      </Link>
-    </div>
   );
 }
 
@@ -780,23 +297,11 @@ function TxnTable({
               <Fragment key={t.id}>
                 <tr>
                   <td className={`${td} pr-0`}>
-                    <button
-                      type="button"
-                      aria-expanded={isOpen}
-                      aria-label={`Details of ${t.description}`}
-                      title={isOpen ? "Hide the details" : "Show the details"}
-                      onClick={() => toggle(t.id)}
-                      className="flex size-6 items-center justify-center rounded-sm text-ink-muted hover:bg-surface-sunken hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
-                    >
-                      <svg
-                        viewBox="0 0 12 12"
-                        className={`size-3 transition-transform ${isOpen ? "rotate-90" : ""}`}
-                        fill="currentColor"
-                        aria-hidden="true"
-                      >
-                        <path d="M4 2l5 4-5 4z" />
-                      </svg>
-                    </button>
+                    <DisclosureButton
+                      open={isOpen}
+                      label={`Details of ${t.description}`}
+                      onToggle={() => toggle(t.id)}
+                    />
                   </td>
                   <td className={`${td} whitespace-nowrap`}>{t.postedDate}</td>
                   <td className={`${td} whitespace-nowrap`}>

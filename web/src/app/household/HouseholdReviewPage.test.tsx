@@ -416,7 +416,7 @@ describe("HouseholdReviewPage", () => {
     });
     let asked: unknown;
     server.use(
-      relayEndpoint.query("HouseholdReviewPageLinkedQuery", ({ variables }) => {
+      relayEndpoint.query("HouseholdTxnDetailsByIdQuery", ({ variables }) => {
         asked = variables;
         return HttpResponse.json({
           data: {
@@ -431,7 +431,7 @@ describe("HouseholdReviewPage", () => {
           },
         });
       }),
-      relayEndpoint.query("HouseholdReviewPageInvoiceQuery", () =>
+      relayEndpoint.query("HouseholdTxnDetailsInvoiceQuery", () =>
         HttpResponse.json({
           data: {
             invoice: {
@@ -528,7 +528,7 @@ describe("HouseholdReviewPage", () => {
     let asked: unknown;
     server.use(
       relayEndpoint.query(
-        "HouseholdReviewPageReceiptsQuery",
+        "HouseholdTxnDetailsReceiptsQuery",
         ({ variables }) => {
           asked = variables;
           return HttpResponse.json({

@@ -691,7 +691,10 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     is for looking around in the spending: by month (baseline and one-off events
     stacked), category, event, merchant, beneficiary and account, each a list of buttons
     that narrows all the others, a person-by-category table, and the lines behind the
-    selection underneath; its
+    selection underneath — each line with the review page's receipt icon and
+    disclosure triangle, opening the same details panel (`HouseholdTxnDetails.tsx`,
+    shared by both pages; Explore holds lines, not transactions, so it fetches the
+    transaction by id when a line is opened); its
     state is in the URL, so other pages link into it (`?event=…`). **It adds up
     `householdSpendingLines` and decides nothing itself**: that query returns every line
     the summary counts — a transaction, or one part of a split one, with the values it
