@@ -199,8 +199,8 @@ describe("HouseholdReviewPage", () => {
     expect(
       within(groups[1]).getByRole("button", { name: "Confirm all 2" }),
     ).toBeInTheDocument();
-    // A group's transactions are shown on request.
-    expect(screen.queryByText("SHOP g1")).not.toBeInTheDocument();
+    // A group's transactions are always listed.
+    expect(screen.getByText("SHOP g1")).toBeInTheDocument();
   });
 
   it("confirms a whole group with ids only, and it leaves the list", async () => {
@@ -279,11 +279,12 @@ describe("HouseholdReviewPage", () => {
     await user.click(
       await screen.findByRole("button", { name: "Flag for follow-up" }),
     );
-    await user.type(
-      screen.getByLabelText("What should you be asked? (optional)"),
-      " bonus? ",
+    const note = screen.getByLabelText("What should you be asked? (optional)");
+    await user.type(note, " bonus? ");
+    // The other group's rows each have a "Flag" of their own.
+    await user.click(
+      within(note.closest("form")!).getByRole("button", { name: "Flag" }),
     );
-    await user.click(screen.getByRole("button", { name: "Flag" }));
 
     expect(
       await screen.findByRole("heading", { name: "Flagged for follow-up" }),
@@ -448,9 +449,7 @@ describe("HouseholdReviewPage", () => {
     );
     const user = UserEvent.setup();
     renderPage();
-    await user.click(
-      await screen.findByRole("button", { name: "Show transactions" }),
-    );
+    await screen.findByRole("button", { name: "Details of TO SAVINGS" });
     // A row's details are behind its disclosure triangle.
     expect(screen.queryByText(/Internal transfers/)).not.toBeInTheDocument();
     const details = (description: string) =>

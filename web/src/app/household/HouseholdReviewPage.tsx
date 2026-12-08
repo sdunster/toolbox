@@ -858,7 +858,6 @@ function Content({ instanceId }: { instanceId: string }) {
   );
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
-  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -1041,16 +1040,8 @@ function Content({ instanceId }: { instanceId: string }) {
     );
 
   const working = busy !== null;
-  const toggle = (key: string) =>
-    setOpen((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
-
   function renderGroup(g: ReviewGroup<Txn>) {
     const ids = g.txns.map((t) => t.id);
-    const isOpen = open.has(g.key) || g.txns.length === 1;
     const first = g.txns[0];
     const last = g.txns[g.txns.length - 1];
     return (
@@ -1098,42 +1089,30 @@ function Content({ instanceId }: { instanceId: string }) {
             disabled={working}
             onFlag={(note) => flag(ids, note)}
           />
-          {g.txns.length > 1 && (
-            <Button
-              variant="ghost"
-              className={smallButton}
-              aria-expanded={isOpen}
-              onClick={() => toggle(g.key)}
-            >
-              {isOpen ? "Hide transactions" : "Show transactions"}
-            </Button>
-          )}
         </div>
-        {isOpen && (
-          <TxnTable
-            txns={g.txns}
-            names={names}
-            actions={(t) =>
-              g.txns.length === 1 ? null : (
-                <>
-                  <Button
-                    variant="secondary"
-                    className={smallButton}
-                    disabled={working}
-                    onClick={() => confirm([t.id])}
-                  >
-                    Confirm
-                  </Button>
-                  <FlagControl
-                    label="Flag"
-                    disabled={working}
-                    onFlag={(note) => flag([t.id], note)}
-                  />
-                </>
-              )
-            }
-          />
-        )}
+        <TxnTable
+          txns={g.txns}
+          names={names}
+          actions={(t) =>
+            g.txns.length === 1 ? null : (
+              <>
+                <Button
+                  variant="secondary"
+                  className={smallButton}
+                  disabled={working}
+                  onClick={() => confirm([t.id])}
+                >
+                  Confirm
+                </Button>
+                <FlagControl
+                  label="Flag"
+                  disabled={working}
+                  onFlag={(note) => flag([t.id], note)}
+                />
+              </>
+            )
+          }
+        />
       </li>
     );
   }
