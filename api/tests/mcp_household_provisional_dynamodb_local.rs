@@ -167,7 +167,7 @@ async fn a_purchase_is_entered_from_its_receipt_and_counted() {
     .await
     .unwrap();
     w.call(
-        "upload_household_receipt",
+        "upload_household_receipt_inline",
         json!({"txnId": id, "filename": "r.txt", "contentType": "text/plain",
                "contentText": "BUNNINGS\nTOTAL 33.00", "text": "BUNNINGS\nTOTAL 33.00"}),
     )
@@ -275,7 +275,7 @@ async fn it_is_matched_to_its_bank_transaction_and_counted_once() {
         .unwrap()
         .to_string();
     w.call(
-        "upload_household_receipt",
+        "upload_household_receipt_inline",
         json!({"txnId": p, "filename": "r.txt", "contentType": "text/plain",
                "contentText": "BUNNINGS\nTOTAL 33.00", "text": "BUNNINGS\nTOTAL 33.00"}),
     )

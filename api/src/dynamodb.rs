@@ -925,6 +925,12 @@ impl TryInto<db::HouseholdAccount> for Item {
                     .string_field("currency")?
                     .ok_or_else(|| anyhow!("HouseholdAccount missing currency"))?,
                 account_number: self.string_field("account_number")?,
+                card_endings: {
+                    // A DynamoDB set has no order; sorted, a read is stable.
+                    let mut endings = self.string_set_field("card_endings")?;
+                    endings.sort();
+                    endings
+                },
                 holder_person_ids: self.string_set_field("holder_person_ids")?,
                 offsets_account_id: self.string_field("offsets_account_id")?,
                 opened_on: self.string_field("opened_on")?,
@@ -1847,6 +1853,11 @@ fn household_account_attributes(
             Some(AttributeValue::S(f.currency.clone())),
         ),
         ("account_number", ":account_number", s(&f.account_number)),
+        (
+            "card_endings",
+            ":card_endings",
+            (!f.card_endings.is_empty()).then(|| AttributeValue::Ss(f.card_endings.clone())),
+        ),
         (
             "holder_person_ids",
             ":holders",

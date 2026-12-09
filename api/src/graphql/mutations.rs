@@ -5048,19 +5048,22 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// there with the same `Content-Type`, then call
     /// `attachHouseholdReceipt` with the returned key. A PDF, an image
     /// (JPEG, PNG, WebP, GIF, HEIC) or an emailed receipt (text, HTML, the
-    /// message); at most 20 MB. Member; refuses another kind.
+    /// message); at most 20 MB. `txnId` is optional: the key belongs to the
+    /// household, not a transaction, so a file can be uploaded before its
+    /// transaction exists (given, it is checked to be a live one). Member;
+    /// refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_receipt_upload(
         &self,
         instance_id: ID,
-        txn_id: ID,
+        txn_id: Option<ID>,
         filename: String,
         content_type: String,
     ) -> Result<HouseholdReceiptUpload> {
         hr::create_upload(
             &*self.app,
             instance_id.as_str(),
-            txn_id.as_str(),
+            txn_id.as_ref().map(|t| t.as_str()),
             &filename,
             &content_type,
         )
@@ -5097,7 +5100,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     }
 
     /// The same in one call for a small file: `contentBase64` is the file
-    /// itself, at most 3 MB decoded. Member; refuses another kind.
+    /// itself, at most 1 MiB decoded — a fallback for a client that can't
+    /// PUT to a URL, since every byte sent this way costs the caller. Member;
+    /// refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     #[allow(clippy::too_many_arguments)]
     async fn upload_household_receipt(

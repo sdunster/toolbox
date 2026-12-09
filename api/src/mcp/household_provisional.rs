@@ -40,7 +40,9 @@ pub fn catalogue() -> Vec<Value> {
             "title": "Enter a purchase from its receipt",
             "description": "Enter a purchase in a HOUSEHOLD instance from its receipt (an \
                 emailed receipt, a photo) BEFORE the bank's export has it: a PROVISIONAL \
-                transaction. It counts as spending straight away and takes everything an \
+                transaction. When you also have the receipt itself to attach, use \
+                record_household_purchase instead: it does this, attaches the receipt and \
+                records its lines in one call. It counts as spending straight away and takes everything an \
                 imported transaction does - enrichment, a split, a spread, receipts \
                 (attach_household_receipt, set_household_receipt_items) - and is later \
                 matched to its bank transaction (match_household_provisional_transaction). \
@@ -72,7 +74,10 @@ pub fn catalogue() -> Vec<Value> {
                     "description": { "type": "string", "description": "What it was - usually \
                         the merchant as the receipt names it. At most 200 characters." },
                     "sourceRef": { "type": "string", "description": "What it was entered \
-                        from; at most 300 characters." },
+                        from (the email's Message-ID, an order number); at most 300 \
+                        characters. It is an idempotency key: entering the same one again \
+                        returns the first transaction (`alreadyExists`) instead of a \
+                        duplicate, so a call that failed part-way can be repeated." },
                     "enrichment": { "type": "object", "properties": enrichment,
                         "description": "What it means, as in propose_household_enrichment." },
                     "confidence": { "type": "integer", "minimum": 0, "maximum": 100,

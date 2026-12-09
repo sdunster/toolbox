@@ -642,6 +642,9 @@ Household-only.
 - `account_number` (S) — optional; letters and digits only (spaces and `-` stripped). Unique within
   the instance — a pre-check against the instance's accounts, not a guarantee (same caveat as
   `instance.slug`).
+- `card_endings` (SS) — optional; the last four digits of each card that draws on the account (a
+  physical card and its wallet one differ), what a receipt prints. Absent when empty; unique within
+  the instance (a pre-check, like `account_number`).
 - `holder_person_ids` (SS) — optional; `household_person` ids, two for a joint account. Absent when
   empty.
 - `offsets_account_id` (S) — optional; the `mortgage`/`loan` account of the same instance this

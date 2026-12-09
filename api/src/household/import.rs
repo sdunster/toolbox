@@ -776,6 +776,7 @@ mod tests {
                 account_type: db::HouseholdAccountType::CreditCard,
                 currency: currency.into(),
                 account_number: Some(number.into()),
+                card_endings: vec![],
                 holder_person_ids: vec![],
                 offsets_account_id: None,
                 opened_on: None,

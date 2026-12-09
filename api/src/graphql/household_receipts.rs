@@ -449,15 +449,20 @@ fn new_key(instance_id: &str, filename: &str) -> String {
 }
 
 /// `createHouseholdReceiptUpload`: a presigned PUT for a receipt's file.
+/// The key is per household, not per transaction, so a file can be uploaded
+/// before the transaction it belongs to exists (`txn_id` is checked only
+/// when given): attaching is what ties it to one.
 pub async fn create_upload<A: App + HasDb + HasStorage>(
     app: &A,
     instance_id: &str,
-    txn_id: &str,
+    txn_id: Option<&str>,
     filename: &str,
     content_type: &str,
 ) -> Result<HouseholdReceiptUpload> {
     let instance = hh::household_instance(app, instance_id).await?;
-    live_txn(app, &instance, txn_id).await?;
+    if let Some(txn_id) = txn_id {
+        live_txn(app, &instance, txn_id).await?;
+    }
     let content_type = receipt::check_content_type(content_type).map_err(|e| anyhow!(e))?;
     let key = new_key(&instance.id, filename);
     let upload_url = app.storage().presign_put(&key, content_type).await?;
@@ -564,7 +569,7 @@ pub async fn attach<A: App + HasDb + HasStorage>(
 }
 
 /// `uploadHouseholdReceipt`: the same in one call, for a file small enough
-/// (3 MB) to send as base64.
+/// (1 MiB) to send as base64 — the fallback for a client that can't PUT.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_inline<A: App + HasDb + HasStorage>(
     ctx: &Context<'_>,
@@ -590,10 +595,10 @@ pub async fn upload_inline<A: App + HasDb + HasStorage>(
     if bytes.is_empty() {
         return Err(anyhow!("The file is empty"));
     }
-    if bytes.len() > receipt::MAX_INLINE_BYTES {
+    if bytes.len() > receipt::MAX_INLINE_UPLOAD_BYTES {
         return Err(anyhow!(
-            "A file sent inline can be at most 3 MB: upload a larger one with \
-             createHouseholdReceiptUpload"
+            "A file sent inline can be at most 1 MiB: upload this one with \
+             createHouseholdReceiptUpload, PUT it to the URL, then attachHouseholdReceipt"
         ));
     }
     let key = new_key(&instance.id, filename);

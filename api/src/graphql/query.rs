@@ -3760,23 +3760,29 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     }
 
     /// The accounts of a household instance: open ones by name, then (with
-    /// `includeClosed`) closed ones. Member; refuses another kind of
-    /// instance.
+    /// `includeClosed`) closed ones. With `cardEnding` (the last four
+    /// digits a receipt prints), only the account that lists it — closed
+    /// ones included only with `includeClosed`. Member; refuses another
+    /// kind of instance.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn household_accounts(
         &self,
         ctx: &Context<'_>,
         instance_id: ID,
         #[graphql(default = false)] include_closed: bool,
+        card_ending: Option<String>,
     ) -> Result<Vec<HouseholdAccount<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        Ok(
-            hh::list_accounts(&**app, instance_id.as_str(), include_closed)
-                .await?
-                .into_iter()
-                .map(HouseholdAccount::new)
-                .collect(),
+        Ok(hh::list_accounts(
+            &**app,
+            instance_id.as_str(),
+            include_closed,
+            card_ending.as_deref(),
         )
+        .await?
+        .into_iter()
+        .map(HouseholdAccount::new)
+        .collect())
     }
 
     /// One household account by id — `null` when missing or in an instance
@@ -4234,7 +4240,8 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     }
 
     /// A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
-    /// at most two years), oldest first — every account's, or one's.
+    /// at most two years), oldest first — every account's, or one's —
+    /// optionally narrowed by `filter` (text, amount, merchant, receipt).
     /// Member; refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn household_transactions(
@@ -4244,6 +4251,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         account_id: Option<ID>,
         from: String,
         to: String,
+        filter: Option<hh::HouseholdTransactionFilter>,
     ) -> Result<Vec<HouseholdTransaction>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::list_transactions(
@@ -4252,6 +4260,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             account_id.as_ref().map(|a| a.as_str()),
             &from,
             &to,
+            filter.as_ref(),
         )
         .await
     }

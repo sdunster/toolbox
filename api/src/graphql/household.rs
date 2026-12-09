@@ -112,6 +112,9 @@ pub struct HouseholdPersonInput {
 ///   parser is chosen by.
 /// - `currency`: ISO code; `null`/blank means `AUD`.
 /// - `accountNumber`: spaces and `-` are stripped; unique in the household.
+/// - `cardEndings`: the last four digits of each card that draws on the
+///   account (`5037`; `•••• 5037` is accepted) — what a receipt prints.
+///   Replaces the whole list; no other account may list the same one.
 /// - `holderPersonIds`: people of this household (two for a joint account).
 /// - `offsetsAccountId`: the mortgage/loan this deposit account offsets.
 /// - `openedOn`/`closedOn`: `YYYY-MM-DD`; a `closedOn` marks it closed or
@@ -123,6 +126,8 @@ pub struct HouseholdAccountInput {
     pub account_type: HouseholdAccountTypeEnum,
     pub currency: Option<String>,
     pub account_number: Option<String>,
+    #[graphql(default)]
+    pub card_endings: Vec<String>,
     #[graphql(default)]
     pub holder_person_ids: Vec<ID>,
     pub offsets_account_id: Option<ID>,
@@ -245,6 +250,11 @@ impl<A: App + HasDb + Send + Sync + 'static> HouseholdAccount<A> {
     /// Letters and digits only.
     async fn account_number(&self) -> Option<&str> {
         self.rec.fields.account_number.as_deref()
+    }
+    /// The last four digits of each card that draws on it, sorted; empty
+    /// when none are recorded.
+    async fn card_endings(&self) -> &[String] {
+        &self.rec.fields.card_endings
     }
     /// Who holds it — two people for a joint account.
     async fn holders(&self, ctx: &Context<'_>) -> Result<Vec<HouseholdPerson<A>>> {
@@ -382,6 +392,7 @@ pub async fn list_accounts<A: App + HasDb>(
     app: &A,
     instance_id: &str,
     include_closed: bool,
+    card_ending: Option<&str>,
 ) -> Result<Vec<db::HouseholdAccount>> {
     household_instance(app, instance_id).await?;
     let mut accounts = app
@@ -390,6 +401,10 @@ pub async fn list_accounts<A: App + HasDb>(
         .await?;
     if !include_closed {
         accounts.retain(|a| a.fields.closed_on.is_none());
+    }
+    if let Some(raw) = card_ending {
+        let ending = household::normalize_card_ending(raw).map_err(|e| anyhow!(e))?;
+        accounts.retain(|a| a.fields.card_endings.contains(&ending));
     }
     accounts.sort_by_key(|a| (a.fields.closed_on.is_some(), a.fields.name.to_lowercase()));
     Ok(accounts)
@@ -459,6 +474,7 @@ async fn account_fields<A: App + HasDb>(
             account_type: Some(input.account_type.into()),
             currency: input.currency.as_deref(),
             account_number: input.account_number.as_deref(),
+            card_endings: &input.card_endings,
             holder_person_ids: &holders,
             offsets_account_id: input.offsets_account_id.as_ref().map(|i| i.as_str()),
             opened_on: input.opened_on.as_deref(),
@@ -914,19 +930,60 @@ pub async fn list_import_batches<A: App + HasDb>(
         .collect())
 }
 
+/// What `householdTransactions` narrows its listing by; every condition
+/// given must hold.
+#[derive(InputObject, Clone, Debug, Default)]
+pub struct HouseholdTransactionFilter {
+    /// Words (at most 8) that must each appear in the description or the
+    /// bank's merchant name, ignoring case and order.
+    pub description_contains: Option<String>,
+    /// Bounds on the amount's magnitude, in cents, inclusive: the sign is
+    /// ignored, so a purchase of -42.10 and its refund both match 4210.
+    /// Give both the same to look for one amount.
+    pub min_amount_cents: Option<i64>,
+    pub max_amount_cents: Option<i64>,
+    /// Only transactions given this merchant.
+    pub merchant_id: Option<ID>,
+    /// `true`: only those with a receipt; `false`: only those without.
+    pub has_receipt: Option<bool>,
+}
+
 /// `householdTransactions`: dated `from..=to` (at most two years), oldest
-/// first, every account's or one's.
+/// first, every account's or one's, narrowed by `filter`.
 pub async fn list_transactions<A: App + HasDb>(
     app: &A,
     instance_id: &str,
     account_id: Option<&str>,
     from: &str,
     to: &str,
+    filter: Option<&HouseholdTransactionFilter>,
 ) -> Result<Vec<HouseholdTransaction>> {
     let instance = household_instance(app, instance_id).await?;
-    Ok(live_txns_in_range(app, &instance, account_id, from, to)
-        .await?
+    let filter = match filter {
+        None => household::filter::TxnFilter::default(),
+        Some(f) => household::filter::TxnFilter::new(
+            f.description_contains.as_deref(),
+            f.min_amount_cents,
+            f.max_amount_cents,
+            f.merchant_id.as_ref().map(|m| m.as_str()),
+            f.has_receipt,
+        )
+        .map_err(|e| anyhow!(e))?,
+    };
+    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
+    // The receipts are read once, and only when the filter asks about them.
+    let with_receipt: std::collections::HashSet<String> = if filter.needs_receipts() {
+        app.db()
+            .list_household_receipt_txn_ids(&instance.id)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        Default::default()
+    };
+    Ok(txns
         .into_iter()
+        .filter(|t| filter.matches(t, with_receipt.contains(&t.id)))
         .map(HouseholdTransaction::from)
         .collect())
 }

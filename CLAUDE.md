@@ -729,6 +729,13 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     values until someone takes it off. Each change is one versioned write with a history
     row (`EnrichmentAction::FollowUp`, an empty `fields` list over GraphQL). The MCP tool
     that clears one says to do so only once the user has answered.
+  - **Card endings (`card_endings` on an account, `Account.cardEndings`,
+    `householdAccounts(cardEnding:)`): which account a receipt's card is.** A receipt prints
+    the last four digits of the card, which are not the bank account number (Apple Card has
+    one for the physical card and another for Apple Pay). An account lists them, four digits
+    each (`•••• 5037` is accepted), at most `MAX_CARD_ENDINGS`, **unique in the instance** so
+    an ending names exactly one account; an update replaces the whole list. Nothing reads
+    them but the lookup — an import still matches by `account_number`.
   - **Any member, every account.** All members see and edit every person and account of the
     instance (an account's holders are reporting data, not a guard). Id-only reads and writes answer
     `null`/`NOT_FOUND` alike for a missing row and one in an instance the caller isn't in.
@@ -1014,13 +1021,29 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     matched and the file must not move — and is **kept for good**: `removeHouseholdReceipt`
     sets `removed_at` and deletes nothing. `attachHouseholdReceipt` refuses a key outside
     the instance's prefix (`FORBIDDEN`), a file that isn't there, and one over 20 MB.
-    - **A file travels two ways**, because not every AI client can make an HTTP request: a
-      presigned PUT (`createHouseholdReceiptUpload`) and a presigned download link, or
-      inline as base64 for a file of at most 3 MB (`uploadHouseholdReceipt`,
-      `householdReceiptFile(inline: true)` — `receipt::MAX_INLINE_BYTES`, set by Lambda's
-      6 MB payload). `get_household_receipt_file` returns an inline file as an MCP content
-      block (`ToolOutcome::OkWithContent`: an image as an image, text as text, anything
-      else as an embedded resource), never in `structuredContent`.
+    - **A file travels two ways, and one is a fallback.** The way to upload is a presigned
+      PUT (`createHouseholdReceiptUpload`): the bytes go straight to storage and never pass
+      through the AI client, so they cost it nothing. Sending a file inline as base64
+      (`uploadHouseholdReceipt`, MCP `upload_household_receipt_inline` — the tool's old name
+      `upload_household_receipt` is still answered) makes the client pay for every byte as
+      tokens (a 700 KB phone photo is roughly 200,000), so it is for a client that truly
+      can't make an HTTP request, **capped at 1 MiB** (`receipt::MAX_INLINE_UPLOAD_BYTES`)
+      and refused above that with an error naming `create_household_receipt_upload` →
+      `attach_household_receipt`. The MCP layer checks the size before the file goes any
+      further. A download is a presigned link or, for at most 3 MB, inline
+      (`householdReceiptFile(inline: true)` — `receipt::MAX_INLINE_BYTES`, set by Lambda's
+      6 MB payload; a different limit from the upload's, because a received image is cheap
+      for a client where a sent one isn't). `get_household_receipt_file` returns an inline
+      file as an MCP content block (`ToolOutcome::OkWithContent`: an image as an image, text
+      as text, anything else as an embedded resource), never in `structuredContent`.
+      **`createHouseholdReceiptUpload`'s `txnId` is optional**: the key belongs to the
+      household, not a transaction (see above), and `attachHouseholdReceipt` is what ties it
+      to one, so a file can be uploaded before its transaction exists.
+    - **Rule for any tool that takes file bytes as an argument:** describe it as a fallback
+      in its first sentence with the cost, point at the out-of-band route, and refuse a big
+      file with an error that names that route. A description can be skimmed past and an
+      error can't; the tool's name is weighed more than its description when a client
+      chooses.
     - **The transcription is stored** (`text`, with merchant, purchase date, total and
       currency): whoever first reads a receipt writes it down, so a later reader rarely
       needs the file. **It is the merchant's words** — an emailed receipt comes from
@@ -1220,6 +1243,24 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   to that (`written_txn_fields`). `link_household_transfers` links up to 50 pairs by running the
   single-pair mutation once per pair — each pair its own write, a refused pair reported in its
   `error` without stopping the rest — so it adds no GraphQL of its own.
+  **`record_household_purchase` (`mcp/household_purchase.rs`) is the way to enter a purchase from
+  its receipt: three documents in one call** — the provisional transaction, the receipt on it,
+  the receipt's lines — so a client repeats the instance and plumbs ids between none of them.
+  Like `link_household_transfers` it adds no GraphQL of its own, and it keeps three promises:
+  everything checkable (the receipt's shape, the lines adding up to its total) is checked
+  **before anything is written**; a later step that fails after an earlier one succeeded says
+  which transaction/receipt now exists and which single tool finishes the job; and it is safe to
+  repeat — the transaction is idempotent by `sourceRef`, a transaction that already has a
+  receipt gets no second one (`receiptAlreadyAttached`), and the lines are a replace. Imported
+  candidates stop it with nothing created, as `create_household_provisional_transaction` does.
+  The receipt's *file* is never an argument: upload it first with
+  `create_household_receipt_upload` (no transaction needed) and pass the `key`.
+  `list_household_transactions` narrows by `descriptionContains`, a `minAmountCents`/
+  `maxAmountCents` **magnitude** (the sign is ignored), `merchantId` and `hasReceipt`
+  (`household::filter::TxnFilter`, the GraphQL `householdTransactions(filter:)`), and gives each
+  transaction a `receiptCount` (from `householdReceiptCounts`, merged in by the tool);
+  `list_household_receipts` takes `summary: true` (an `itemCount` instead of `text` and
+  `items`); `list_household_categories` takes a `query`.
   Every tool's description must say plainly if it sends customer email. `whoami` (memberships with
   role and instance kind) is the first tool; call it first to learn which instances apply.
 

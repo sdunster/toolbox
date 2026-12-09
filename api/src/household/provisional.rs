@@ -514,6 +514,7 @@ mod tests {
                 account_type: HouseholdAccountType::CreditCard,
                 currency: "AUD".into(),
                 account_number: None,
+                card_endings: Vec::new(),
                 holder_person_ids: Vec::new(),
                 offsets_account_id: None,
                 opened_on: None,

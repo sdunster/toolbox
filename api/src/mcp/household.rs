@@ -25,7 +25,7 @@ use super::tool::{ToolContext, ToolOutcome, missing_argument};
 const PERSON_FIELDS: &str = "id name kind archived createdAt updatedAt";
 
 const ACCOUNT_FIELDS: &str = "id name institution accountType currency accountNumber \
-     holders { id name } offsetsAccount { id name } openedOn closedOn notes createdAt updatedAt";
+     cardEndings holders { id name } offsetsAccount { id name } openedOn closedOn notes createdAt updatedAt";
 
 const ACCOUNT_TYPES: [&str; 8] = [
     "TRANSACTION",
@@ -87,6 +87,9 @@ fn account_schema() -> Value {
             "accountType": { "type": "string", "enum": ACCOUNT_TYPES },
             "currency": { "type": "string", "description": "ISO code, e.g. AUD." },
             "accountNumber": { "type": ["string", "null"] },
+            "cardEndings": { "type": "array", "items": { "type": "string" },
+                "description": "The last four digits of each card that draws on the account \
+                    (a physical card, a wallet's virtual one) - what a receipt prints." },
             "holders": { "type": "array", "items": named },
             "offsetsAccount": { "anyOf": [named, { "type": "null" }] },
             "openedOn": { "type": ["string", "null"], "description": "YYYY-MM-DD." },
@@ -109,6 +112,11 @@ fn account_props() -> serde_json::Map<String, Value> {
         "currency": { "type": "string", "description": "ISO code; defaults to AUD." },
         "accountNumber": { "type": "string", "description": "As the bank prints it; spaces \
             and '-' are stripped. Unique in the household. Imports check a file against it." },
+        "cardEndings": { "type": "array", "items": { "type": "string" },
+            "description": "The last four digits of every card that draws on this account, \
+                e.g. [\"5037\", \"6600\"] for a physical card and its Apple Pay one: what a \
+                receipt prints, so list_household_accounts can find the account from it. \
+                Replaces the whole list. No other account may list the same ending." },
         "holderPersonIds": { "type": "array", "items": { "type": "string" },
             "description": "Ids from list_household_people — both people for a joint account." },
         "offsetsAccountId": { "type": "string", "description": "The MORTGAGE or LOAN account \
@@ -702,12 +710,18 @@ pub fn catalogue() -> Vec<Value> {
             "title": "List household accounts",
             "description": "List the accounts of a HOUSEHOLD instance (bank, card, loan and \
                 brokerage accounts), open ones by name. Closed accounts are included only when \
-                `includeClosed` is true.",
+                `includeClosed` is true. A receipt names its card by its last four digits: \
+                pass them as `cardEnding` to get just the account that card draws on (an \
+                empty list means no account records that card yet - ask the user which \
+                account it is, then record it with update_household_account's \
+                `cardEndings` so nobody has to ask again).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "instanceId": { "type": "string" },
                     "includeClosed": { "type": "boolean", "default": false },
+                    "cardEnding": { "type": "string", "description": "The last four digits \
+                        of a card, e.g. \"5037\"." },
                 },
                 "required": ["instanceId"],
             },
@@ -889,8 +903,13 @@ pub fn catalogue() -> Vec<Value> {
                 `to` inclusive (YYYY-MM-DD, at most two years apart), oldest first — every \
                 account's, or one account's. Amounts are signed integer cents from the \
                 account's side (negative = money out) in the account's currency. Transfers \
-                between the household's own accounts appear once in each account. Any member \
-                can read.",
+                between the household's own accounts appear once in each account. To find \
+                the transaction a receipt belongs to, narrow the list in one call instead \
+                of paging it: `descriptionContains`, `minAmountCents`/`maxAmountCents` (the \
+                amount's MAGNITUDE - give both the receipt's total to look for one amount; \
+                a purchase's -4210 is 4210), `merchantId` and `hasReceipt`. Each \
+                transaction carries `receiptCount`, so you can see which already have a \
+                receipt without asking about each. Any member can read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -898,10 +917,24 @@ pub fn catalogue() -> Vec<Value> {
                     "accountId": { "type": "string" },
                     "from": { "type": "string", "description": "YYYY-MM-DD." },
                     "to": { "type": "string", "description": "YYYY-MM-DD." },
+                    "descriptionContains": { "type": "string", "description": "Words (at \
+                        most 8) that must each appear in the description or the bank's \
+                        merchant name, ignoring case and order." },
+                    "minAmountCents": { "type": "integer", "minimum": 0,
+                        "description": "Smallest amount, as a magnitude in cents (the sign \
+                            is ignored)." },
+                    "maxAmountCents": { "type": "integer", "minimum": 0,
+                        "description": "Largest amount, as a magnitude in cents (the sign \
+                            is ignored)." },
+                    "merchantId": { "type": "string", "description": "Only transactions \
+                        given this merchant (list_household_merchants)." },
+                    "hasReceipt": { "type": "boolean", "description": "true: only those \
+                        with a receipt; false: only those without." },
                 },
                 "required": ["instanceId", "from", "to"],
             },
-            "outputSchema": wrap("transactions", json!({ "type": "array", "items": txn_schema() })),
+            "outputSchema": wrap("transactions", json!({ "type": "array",
+                "items": txn_with_receipt_count_schema() })),
             "annotations": { "title": "List transactions", "readOnlyHint": true, "idempotentHint": true },
         }),
         json!({
@@ -954,8 +987,14 @@ pub fn catalogue() -> Vec<Value> {
             "title": "List categories",
             "description": "The household category list (id, group, label): fixed, the same \
                 for every household. A transaction's `category` is one of these ids. A \
-                category says what money was for; whether it counts as spending is its `kind`.",
-            "inputSchema": { "type": "object", "properties": {} },
+                category says what money was for; whether it counts as spending is its `kind`. \
+                The whole list is long: pass `query` (words, any order, matched \
+                case-insensitively against id, group and label) to get only the categories \
+                you are choosing between.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Words that must each appear in \
+                    a category's id, group or label, e.g. \"garden\" or \"car fuel\"." },
+            } },
             "outputSchema": wrap("categories", json!({ "type": "array", "items": {
                 "type": "object", "properties": {
                     "id": { "type": "string" },
@@ -1900,17 +1939,22 @@ where
                 return Some(missing_argument("instanceId"));
             };
             let doc = format!(
-                "query McpHouseholdAccounts($instanceId: ID!, $closed: Boolean!) {{ \
-                 householdAccounts(instanceId: $instanceId, includeClosed: $closed) \
-                 {{ {ACCOUNT_FIELDS} }} }}"
+                "query McpHouseholdAccounts($instanceId: ID!, $closed: Boolean!, \
+                 $cardEnding: String) {{ \
+                 householdAccounts(instanceId: $instanceId, includeClosed: $closed, \
+                 cardEnding: $cardEnding) {{ {ACCOUNT_FIELDS} }} }}"
             );
             let closed = arguments
                 .get("includeClosed")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             rename(
-                ctx.run(&doc, json!({ "instanceId": instance_id, "closed": closed }))
-                    .await,
+                ctx.run(
+                    &doc,
+                    json!({ "instanceId": instance_id, "closed": closed,
+                            "cardEnding": string_arg(arguments, "cardEnding") }),
+                )
+                .await,
                 "householdAccounts",
                 "accounts",
             )
@@ -2045,20 +2089,33 @@ where
             };
             let doc = format!(
                 "query McpTransactions($instanceId: ID!, $accountId: ID, $from: String!, \
-                 $to: String!) {{ householdTransactions(instanceId: $instanceId, \
-                 accountId: $accountId, from: $from, to: $to) {{ {TXN_FIELDS} }} }}"
+                 $to: String!, $filter: HouseholdTransactionFilter) {{ \
+                 householdTransactions(instanceId: $instanceId, accountId: $accountId, \
+                 from: $from, to: $to, filter: $filter) {{ {TXN_FIELDS} }} \
+                 householdReceiptCounts(instanceId: $instanceId) {{ txnId count }} }}"
             );
+            let filter = json!({
+                "descriptionContains": string_arg(arguments, "descriptionContains"),
+                "minAmountCents": arguments.get("minAmountCents").and_then(Value::as_i64),
+                "maxAmountCents": arguments.get("maxAmountCents").and_then(Value::as_i64),
+                "merchantId": string_arg(arguments, "merchantId"),
+                "hasReceipt": arguments.get("hasReceipt").and_then(Value::as_bool),
+            });
             let vars = json!({
                 "instanceId": instance_id,
                 "accountId": string_arg(arguments, "accountId"),
                 "from": from,
                 "to": to,
+                "filter": filter,
             });
-            rename(
-                ctx.run(&doc, vars).await,
-                "householdTransactions",
-                "transactions",
-            )
+            ctx.run(&doc, vars)
+                .await
+                .map(|mut data| {
+                    let mut transactions = data["householdTransactions"].take();
+                    attach_receipt_counts(&mut transactions, &data["householdReceiptCounts"]);
+                    json!({ "transactions": transactions })
+                })
+                .into()
         }
         "list_household_conflicts" => {
             let Some(instance_id) = string_arg(arguments, "instanceId") else {
@@ -2094,15 +2151,23 @@ where
                 "conflict",
             )
         }
-        "list_household_categories" => rename(
-            ctx.run(
-                "query McpCategories { householdCategories { id group label } }",
-                json!({}),
-            )
-            .await,
-            "householdCategories",
-            "categories",
-        ),
+        "list_household_categories" => {
+            let mut outcome = rename(
+                ctx.run(
+                    "query McpCategories { householdCategories { id group label } }",
+                    json!({}),
+                )
+                .await,
+                "householdCategories",
+                "categories",
+            );
+            if let (Some(query), ToolOutcome::Ok(data)) =
+                (string_arg(arguments, "query"), &mut outcome)
+            {
+                filter_categories(&mut data["categories"], query);
+            }
+            outcome
+        }
         "list_household_merchants" => {
             let Some(instance_id) = string_arg(arguments, "instanceId") else {
                 return Some(missing_argument("instanceId"));
@@ -2911,6 +2976,14 @@ fn account_input(arguments: &Value, current: &Value) -> Result<Value, ToolOutcom
         Some(s) => json!(s),
         None => current["offsetsAccount"]["id"].clone(),
     };
+    input["cardEndings"] = match arguments.get("cardEndings") {
+        Some(Value::Array(endings)) => Value::Array(endings.clone()),
+        Some(_) => return Err(missing_argument("cardEndings")),
+        None => current["cardEndings"].as_array().map_or_else(
+            || Value::Array(Vec::new()),
+            |endings| Value::Array(endings.clone()),
+        ),
+    };
     input["holderPersonIds"] = match arguments.get("holderPersonIds") {
         Some(Value::Array(ids)) => Value::Array(ids.clone()),
         Some(_) => return Err(missing_argument("holderPersonIds")),
@@ -2969,6 +3042,47 @@ where
     )
 }
 
+/// A transaction as `list_household_transactions` returns it: with how many
+/// receipts it has.
+fn txn_with_receipt_count_schema() -> Value {
+    let mut schema = txn_schema();
+    schema["properties"]["receiptCount"] = json!({ "type": "integer",
+        "description": "How many receipts are attached (0 for none)." });
+    schema
+}
+
+/// Put each transaction's receipt count (0 for none) on it, from
+/// `householdReceiptCounts`.
+fn attach_receipt_counts(transactions: &mut Value, counts: &Value) {
+    let by_txn: std::collections::HashMap<&str, i64> = counts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some((c["txnId"].as_str()?, c["count"].as_i64()?)))
+        .collect();
+    for t in transactions.as_array_mut().into_iter().flatten() {
+        let count = t["id"].as_str().and_then(|id| by_txn.get(id)).copied();
+        t["receiptCount"] = json!(count.unwrap_or(0));
+    }
+}
+
+/// Keep the categories whose id, group and label together contain every word
+/// of `query`, ignoring case.
+fn filter_categories(categories: &mut Value, query: &str) {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if let Some(list) = categories.as_array_mut() {
+        list.retain(|c| {
+            let haystack = ["id", "group", "label"]
+                .iter()
+                .filter_map(|k| c[*k].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            words.iter().all(|w| haystack.contains(w.as_str()))
+        });
+    }
+}
+
 async fn update_account<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
 where
     A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
@@ -3008,11 +3122,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn categories_filter_by_every_word() {
+        let mut all = json!([
+            { "id": "home.garden", "group": "Home", "label": "Garden & lawn" },
+            { "id": "transport.fuel", "group": "Transport", "label": "Car fuel" },
+            { "id": "food.groceries", "group": "Food", "label": "Groceries" },
+        ]);
+        filter_categories(&mut all, "GARDEN");
+        assert_eq!(all.as_array().unwrap().len(), 1);
+        let mut all = json!([
+            { "id": "home.garden", "group": "Home", "label": "Garden & lawn" },
+            { "id": "transport.fuel", "group": "Transport", "label": "Car fuel" },
+        ]);
+        filter_categories(&mut all, "car transport");
+        assert_eq!(all[0]["id"], "transport.fuel");
+        filter_categories(&mut all, "car lawn");
+        assert!(all.as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn account_input_merges_clears_and_requires() {
         let current = json!({
             "name": "Everyday", "institution": "nab", "accountType": "TRANSACTION",
             "currency": "AUD", "accountNumber": "366080922", "openedOn": "2021-12-03",
-            "closedOn": null, "notes": "debit cards",
+            "closedOn": null, "notes": "debit cards", "cardEndings": ["5037"],
             "holders": [{ "id": "p1", "name": "A" }, { "id": "p2", "name": "B" }],
             "offsetsAccount": { "id": "loan", "name": "Home loan" },
         });
@@ -3022,6 +3155,14 @@ mod tests {
         assert_eq!(merged["accountNumber"], "366080922");
         assert_eq!(merged["offsetsAccountId"], "loan");
         assert_eq!(merged["holderPersonIds"], json!(["p1", "p2"]));
+        // Card endings are kept unless given, and replaced as a whole.
+        assert_eq!(merged["cardEndings"], json!(["5037"]));
+        let replaced = account_input(&json!({ "cardEndings": ["6600"] }), &current).unwrap();
+        assert_eq!(replaced["cardEndings"], json!(["6600"]));
+        assert_eq!(
+            account_input(&json!({ "cardEndings": [] }), &current).unwrap()["cardEndings"],
+            json!([])
+        );
 
         let cleared = account_input(
             &json!({ "offsetsAccountId": "", "holderPersonIds": [] }),

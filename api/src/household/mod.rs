@@ -10,6 +10,7 @@ pub mod category;
 pub mod coverage;
 pub mod enrich;
 pub mod event;
+pub mod filter;
 pub mod fx;
 pub mod import;
 pub mod links;
@@ -34,6 +35,8 @@ pub const MAX_INSTITUTION_LEN: usize = 40;
 /// Longest account number once spaces and hyphens are stripped — an IBAN's
 /// maximum, comfortably above any Australian or US account number.
 pub const MAX_ACCOUNT_NUMBER_LEN: usize = 34;
+/// Most card endings one account may list.
+pub const MAX_CARD_ENDINGS: usize = 10;
 /// Longest free-text note on an account.
 pub const MAX_NOTES_LEN: usize = 2000;
 
@@ -134,6 +137,23 @@ pub fn normalize_account_number(raw: Option<&str>) -> Result<Option<String>, Str
     Ok(Some(s))
 }
 
+/// A card ending as a receipt prints it — `5037`, `*5037`, `•••• 5037`,
+/// `xxxx-5037` — as its four digits. Anything else is refused.
+pub fn normalize_card_ending(raw: &str) -> Result<String, String> {
+    let digits: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '*' | '•' | '-' | 'x' | 'X' | '.'))
+        .collect();
+    if digits.len() == 4 && digits.chars().all(|c| c.is_ascii_digit()) {
+        Ok(digits)
+    } else {
+        Err(format!(
+            "{:?} is not a card ending (the last four digits, e.g. \"5037\")",
+            raw.trim()
+        ))
+    }
+}
+
 fn optional_date(raw: Option<&str>, field: &str) -> Result<Option<String>, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
@@ -153,6 +173,7 @@ pub struct AccountInput<'a> {
     /// Absent or blank means `AUD`.
     pub currency: Option<&'a str>,
     pub account_number: Option<&'a str>,
+    pub card_endings: &'a [String],
     pub holder_person_ids: &'a [String],
     pub offsets_account_id: Option<&'a str>,
     pub opened_on: Option<&'a str>,
@@ -166,6 +187,8 @@ pub struct AccountInput<'a> {
 ///
 /// - holders must be people of this instance (deduplicated, order kept);
 /// - an account number must be unique among the instance's accounts;
+/// - card endings are four digits, at most [`MAX_CARD_ENDINGS`], and no other
+///   account of the instance may list the same one;
 /// - `offsetsAccountId` must name another account of this instance that is a
 ///   mortgage or loan, and only a deposit account (transaction, savings,
 ///   offset) can offset one;
@@ -199,6 +222,31 @@ pub fn validate_account_fields(
             "account number {number} is already used by account {:?}",
             other.fields.name
         ));
+    }
+
+    let mut card_endings: Vec<String> = Vec::new();
+    for raw in input.card_endings {
+        let ending = normalize_card_ending(raw)?;
+        if !card_endings.contains(&ending) {
+            card_endings.push(ending);
+        }
+    }
+    card_endings.sort();
+    if card_endings.len() > MAX_CARD_ENDINGS {
+        return Err(format!(
+            "an account can list at most {MAX_CARD_ENDINGS} card endings"
+        ));
+    }
+    for ending in &card_endings {
+        if let Some(other) = accounts
+            .iter()
+            .find(|a| Some(a.id.as_str()) != self_id && a.fields.card_endings.contains(ending))
+        {
+            return Err(format!(
+                "card ending {ending} already belongs to account {:?}",
+                other.fields.name
+            ));
+        }
     }
 
     let mut holder_person_ids: Vec<String> = Vec::new();
@@ -254,6 +302,7 @@ pub fn validate_account_fields(
         account_type,
         currency,
         account_number,
+        card_endings,
         holder_person_ids,
         offsets_account_id,
         opened_on,
@@ -290,6 +339,7 @@ mod tests {
                 account_type: t,
                 currency: "AUD".into(),
                 account_number: number.map(Into::into),
+                card_endings: vec![],
                 holder_person_ids: vec![],
                 offsets_account_id: None,
                 opened_on: None,
@@ -309,6 +359,36 @@ mod tests {
             holder_person_ids: holders,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn card_endings_are_four_digits_unique_and_sorted() {
+        for (raw, want) in [
+            ("5037", "5037"),
+            ("•••• 6600", "6600"),
+            ("xxxx-0042", "0042"),
+        ] {
+            assert_eq!(normalize_card_ending(raw).unwrap(), want);
+        }
+        for bad in ["", "123", "12345", "abcd", "50 3"] {
+            assert!(normalize_card_ending(bad).is_err(), "{bad}");
+        }
+        let endings = ["6600".to_string(), "5037".to_string(), "*5037".to_string()];
+        let mut i = input(&[]);
+        i.card_endings = &endings;
+        let f = validate_account_fields(&i, None, &[], &[]).unwrap();
+        assert_eq!(f.card_endings, vec!["5037", "6600"]);
+
+        // Another account's ending is refused; the account's own is not.
+        let mut other = account("a1", HouseholdAccountType::CreditCard, None);
+        other.fields.card_endings = vec!["5037".into()];
+        let err = validate_account_fields(&i, None, &[other.clone()], &[]).unwrap_err();
+        assert!(err.contains("5037") && err.contains("Account a1"), "{err}");
+        validate_account_fields(&i, Some("a1"), &[other], &[]).unwrap();
+
+        let many: Vec<String> = (0..=MAX_CARD_ENDINGS).map(|n| format!("{n:04}")).collect();
+        i.card_endings = &many;
+        assert!(validate_account_fields(&i, None, &[], &[]).is_err());
     }
 
     #[test]

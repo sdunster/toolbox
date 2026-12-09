@@ -920,6 +920,11 @@ pub struct HouseholdAccountFields {
     /// and hyphens stripped). An import checks a file's own account number
     /// against it. Unique within the instance.
     pub account_number: Option<String>,
+    /// The last four digits of each card that draws on the account (a
+    /// physical card, a wallet's virtual one): what a receipt prints.
+    /// A string set (`card_endings`), absent when empty. Unique within the
+    /// instance, so an ending names one account.
+    pub card_endings: Vec<String>,
     /// Ids of the [`HouseholdPerson`]s who hold it — two for a joint account.
     /// A string set (`holder_person_ids`), absent when empty.
     pub holder_person_ids: Vec<String>,

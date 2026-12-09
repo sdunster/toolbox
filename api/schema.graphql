@@ -959,6 +959,11 @@ type HouseholdAccount {
 	"""
 	accountNumber: String
 	"""
+	The last four digits of each card that draws on it, sorted; empty
+	when none are recorded.
+	"""
+	cardEndings: [String!]!
+	"""
 	Who holds it — two people for a joint account.
 	"""
 	holders: [HouseholdPerson!]!
@@ -1009,6 +1014,9 @@ is removed).
 parser is chosen by.
 - `currency`: ISO code; `null`/blank means `AUD`.
 - `accountNumber`: spaces and `-` are stripped; unique in the household.
+- `cardEndings`: the last four digits of each card that draws on the
+account (`5037`; `•••• 5037` is accepted) — what a receipt prints.
+Replaces the whole list; no other account may list the same one.
 - `holderPersonIds`: people of this household (two for a joint account).
 - `offsetsAccountId`: the mortgage/loan this deposit account offsets.
 - `openedOn`/`closedOn`: `YYYY-MM-DD`; a `closedOn` marks it closed or
@@ -1020,6 +1028,7 @@ input HouseholdAccountInput {
 	accountType: HouseholdAccountTypeEnum!
 	currency: String
 	accountNumber: String
+	cardEndings: [String!]! = []
 	holderPersonIds: [ID!]! = []
 	offsetsAccountId: ID
 	openedOn: String
@@ -2798,6 +2807,33 @@ type HouseholdTransaction {
 }
 
 """
+What `householdTransactions` narrows its listing by; every condition
+given must hold.
+"""
+input HouseholdTransactionFilter {
+	"""
+	Words (at most 8) that must each appear in the description or the
+	bank's merchant name, ignoring case and order.
+	"""
+	descriptionContains: String
+	"""
+	Bounds on the amount's magnitude, in cents, inclusive: the sign is
+	ignored, so a purchase of -42.10 and its refund both match 4210.
+	Give both the same to look for one amount.
+	"""
+	minAmountCents: Int
+	maxAmountCents: Int
+	"""
+	Only transactions given this merchant.
+	"""
+	merchantId: ID
+	"""
+	`true`: only those with a receipt; `false`: only those without.
+	"""
+	hasReceipt: Boolean
+}
+
+"""
 A pair that looks like one transfer between two accounts.
 """
 type HouseholdTransferSuggestion {
@@ -4157,9 +4193,12 @@ type MutationRoot {
 	there with the same `Content-Type`, then call
 	`attachHouseholdReceipt` with the returned key. A PDF, an image
 	(JPEG, PNG, WebP, GIF, HEIC) or an emailed receipt (text, HTML, the
-	message); at most 20 MB. Member; refuses another kind.
+	message); at most 20 MB. `txnId` is optional: the key belongs to the
+	household, not a transaction, so a file can be uploaded before its
+	transaction exists (given, it is checked to be a live one). Member;
+	refuses another kind.
 	"""
-	createHouseholdReceiptUpload(instanceId: ID!, txnId: ID!, filename: String!, contentType: String!): HouseholdReceiptUpload!
+	createHouseholdReceiptUpload(instanceId: ID!, txnId: ID, filename: String!, contentType: String!): HouseholdReceiptUpload!
 	"""
 	Record a receipt on a transaction — imported or provisional: a file
 	uploaded to a `key` from `createHouseholdReceiptUpload` (with its
@@ -4172,7 +4211,9 @@ type MutationRoot {
 	attachHouseholdReceipt(instanceId: ID!, txnId: ID!, key: String, contentType: String, details: HouseholdReceiptDetailsInput): HouseholdReceipt!
 	"""
 	The same in one call for a small file: `contentBase64` is the file
-	itself, at most 3 MB decoded. Member; refuses another kind.
+	itself, at most 1 MiB decoded — a fallback for a client that can't
+	PUT to a URL, since every byte sent this way costs the caller. Member;
+	refuses another kind.
 	"""
 	uploadHouseholdReceipt(instanceId: ID!, txnId: ID!, filename: String!, contentType: String!, contentBase64: String!, details: HouseholdReceiptDetailsInput): HouseholdReceipt!
 	"""
@@ -4851,10 +4892,12 @@ type QueryRoot {
 	householdPerson(id: ID!): HouseholdPerson
 	"""
 	The accounts of a household instance: open ones by name, then (with
-	`includeClosed`) closed ones. Member; refuses another kind of
-	instance.
+	`includeClosed`) closed ones. With `cardEnding` (the last four
+	digits a receipt prints), only the account that lists it — closed
+	ones included only with `includeClosed`. Member; refuses another
+	kind of instance.
 	"""
-	householdAccounts(instanceId: ID!, includeClosed: Boolean! = false): [HouseholdAccount!]!
+	householdAccounts(instanceId: ID!, includeClosed: Boolean! = false, cardEnding: String): [HouseholdAccount!]!
 	"""
 	One household account by id — `null` when missing or in an instance
 	the caller isn't a member of, alike.
@@ -5038,10 +5081,11 @@ type QueryRoot {
 	householdBalanceChecks(instanceId: ID!, accountId: ID): [HouseholdBalanceCheck!]!
 	"""
 	A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
-	at most two years), oldest first — every account's, or one's.
+	at most two years), oldest first — every account's, or one's —
+	optionally narrowed by `filter` (text, amount, merchant, receipt).
 	Member; refuses another kind.
 	"""
-	householdTransactions(instanceId: ID!, accountId: ID, from: String!, to: String!): [HouseholdTransaction!]!
+	householdTransactions(instanceId: ID!, accountId: ID, from: String!, to: String!, filter: HouseholdTransactionFilter): [HouseholdTransaction!]!
 	"""
 	Every client of a finance instance, sorted by name
 	case-insensitively. Unpaginated, like `projects`, with the same

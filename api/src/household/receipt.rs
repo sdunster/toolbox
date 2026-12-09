@@ -17,9 +17,15 @@ use super::statement::normalize_description;
 
 /// Largest file a receipt may be, uploaded by presigned PUT.
 pub const MAX_RECEIPT_BYTES: u64 = 20 * 1024 * 1024;
-/// Largest file sent or returned inline (base64 in a request or response):
-/// a Lambda payload is 6 MB, and base64 adds a third.
+/// Largest file returned inline (base64 in a response): a Lambda payload is
+/// 6 MB, and base64 adds a third.
 pub const MAX_INLINE_BYTES: usize = 3 * 1024 * 1024;
+/// Largest file *sent* inline (`uploadHouseholdReceipt`). Lower than the
+/// download side on purpose: an AI client pays for every byte it sends as
+/// tokens — a 700 KB phone photo is roughly 200,000 of them — so the inline
+/// path is a fallback for small files and anything bigger is refused with
+/// a pointer to the presigned upload, which costs the client nothing.
+pub const MAX_INLINE_UPLOAD_BYTES: usize = 1024 * 1024;
 /// Longest transcription, in characters.
 pub const MAX_TEXT_LEN: usize = 20_000;
 /// Longest merchant name, item name or unit.

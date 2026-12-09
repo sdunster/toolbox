@@ -110,7 +110,7 @@ async fn text_receipt(w: &World) -> Value {
     call_tool(
         &w.f,
         &w.token,
-        "upload_household_receipt",
+        "upload_household_receipt_inline",
         json!({"instanceId": w.instance, "txnId": w.woolworths, "filename": "woolies.txt",
                "contentType": "text/plain", "contentText": RECEIPT_TEXT,
                "text": RECEIPT_TEXT, "merchantName": "Woolworths",
