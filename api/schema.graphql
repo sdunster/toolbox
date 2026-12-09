@@ -3429,8 +3429,8 @@ type MutationRoot {
 	one the caller belongs to; omitted means all of them, including any
 	joined later) and `readOnly` to looking without changing anything.
 	Both are the user's choice on the consent screen — nothing in the
-	client's own request can set or widen them — and are fixed for the life
-	of the grant: to change them, disconnect and connect again.
+	client's own request can set or widen them. They can be changed later
+	by the user with `updateOauthGrant`.
 	"""
 	approveOauthAuthorization(clientId: String!, redirectUri: String!, codeChallenge: String!, codeChallengeMethod: String!, scope: String, resource: String, state: String, instanceIds: [ID!], readOnly: Boolean): String!
 	"""
@@ -3988,6 +3988,18 @@ type MutationRoot {
 	of theirs, this one included, via `fetch_update_user_auth_info`.
 	"""
 	revokeOauthGrant(id: ID!): Boolean!
+	"""
+	Change the limits of one of the caller's own "connected AI apps": which
+	instances it may reach (`instanceIds`, `null` = every instance, including
+	any joined later) and whether it is `readOnly`. A full replace, with the
+	same validation as approval (each id one of the caller's memberships).
+	Same ownership-hiding "not found" and no superuser override as
+	[`Self::revoke_oauth_grant`]. Needs a real user session (`mtu_`): an
+	`mtoa_` token never reaches GraphQL, so a connection can't widen itself.
+	Takes effect on the connection's next request — limits are read from the
+	grant on every verify — and touches no token.
+	"""
+	updateOauthGrant(id: ID!, instanceIds: [ID!], readOnly: Boolean!): OauthGrant!
 	"""
 	Full-replace a finance instance's seller settings/payment footer —
 	`InstanceUpdateShape::SetFinanceSettings`. Owner-or-superuser, the

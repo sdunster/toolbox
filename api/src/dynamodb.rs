@@ -4408,6 +4408,54 @@ impl db::Handler for Handler {
                     CapKind::Write,
                 );
             }
+            db::OAuthGrantUpdateShape::SetLimits {
+                instance_ids,
+                read_only,
+            } => {
+                let mut sets: Vec<&str> = Vec::new();
+                let mut removes: Vec<&str> = Vec::new();
+                let mut req = self
+                    .client
+                    .update_item()
+                    .table_name(self.table_name("oauth_grant"))
+                    .key("id", AttributeValue::S(id.to_string()))
+                    .condition_expression("attribute_exists(id)");
+                match instance_ids.filter(|ids| !ids.is_empty()) {
+                    Some(ids) => {
+                        sets.push("instance_ids = :instance_ids");
+                        req = req
+                            .expression_attribute_values(":instance_ids", AttributeValue::Ss(ids));
+                    }
+                    None => removes.push("instance_ids"),
+                }
+                if read_only {
+                    sets.push("read_only = :read_only");
+                    req = req.expression_attribute_values(":read_only", AttributeValue::Bool(true));
+                } else {
+                    removes.push("read_only");
+                }
+                let mut expr = String::new();
+                if !sets.is_empty() {
+                    expr.push_str(&format!("SET {}", sets.join(", ")));
+                }
+                if !removes.is_empty() {
+                    if !expr.is_empty() {
+                        expr.push(' ');
+                    }
+                    expr.push_str(&format!("REMOVE {}", removes.join(", ")));
+                }
+                let resp = req
+                    .update_expression(expr)
+                    .return_consumed_capacity(ReturnConsumedCapacity::Total)
+                    .send()
+                    .await
+                    .map_err(|e| map_update_err(e, format!("OAuthGrant {id}")))?;
+                record_capacity(
+                    "update_oauth_grant",
+                    resp.consumed_capacity(),
+                    CapKind::Write,
+                );
+            }
             db::OAuthGrantUpdateShape::TouchLastUsed => {
                 let now = crate::clock::now_sec();
                 let resp = self

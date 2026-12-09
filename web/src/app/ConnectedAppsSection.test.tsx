@@ -82,7 +82,22 @@ const me = (grants: ReturnType<typeof grant>[]) => ({
   id: "u1",
   oauthGrants: grants,
   memberships: [
-    { instance: { __typename: "Instance", id: "inst-a", name: "Home" } },
+    {
+      instance: {
+        __typename: "Instance",
+        id: "inst-a",
+        name: "Home",
+        kind: "HOUSEHOLD",
+      },
+    },
+    {
+      instance: {
+        __typename: "Instance",
+        id: "inst-b",
+        name: "Books",
+        kind: "FINANCE",
+      },
+    },
   ],
 });
 
@@ -195,5 +210,43 @@ describe("ConnectedAppsSection", () => {
       "OAuth grant not found",
     );
     expect(screen.getByText(/^Claude/)).toBeInTheDocument();
+  });
+
+  it("edits an app's limits and shows the saved result", async () => {
+    let sent: unknown;
+    server.use(
+      relayEndpoint.query("ConnectedAppsSectionHarnessQuery", () =>
+        HttpResponse.json({ data: { me: me([grant("g1", "Claude", null)]) } }),
+      ),
+      relayEndpoint.mutation("ConnectedAppsSection_UpdateMutation", (info) => {
+        sent = info.variables;
+        return HttpResponse.json({
+          data: {
+            updateOauthGrant: {
+              __typename: "OAuthGrant",
+              id: "g1",
+              instanceIds: ["inst-b"],
+              readOnly: true,
+            },
+          },
+        });
+      }),
+    );
+    renderHarness();
+    const ui = UserEvent.setup();
+    await ui.click(await screen.findByRole("button", { name: "Edit access" }));
+    await ui.click(
+      screen.getByRole("radio", { name: "Only the instances I pick" }),
+    );
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await ui.click(screen.getByRole("checkbox", { name: /Books/ }));
+    await ui.click(screen.getByRole("radio", { name: /^Read only/ }));
+    await ui.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(
+      await screen.findByText("Read only · only Books"),
+    ).toBeInTheDocument();
+    expect(sent).toEqual({ id: "g1", instanceIds: ["inst-b"], readOnly: true });
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
 });

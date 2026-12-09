@@ -2,10 +2,12 @@ import { useState } from "react";
 import { graphql, useFragment, useMutation } from "react-relay";
 import type { RecordSourceSelectorProxy } from "relay-runtime";
 import type { ConnectedAppsSection_user$key } from "./__generated__/ConnectedAppsSection_user.graphql";
+import type { ConnectedAppsSection_UpdateMutation } from "./__generated__/ConnectedAppsSection_UpdateMutation.graphql";
 import type { ConnectedAppsSection_RevokeMutation } from "./__generated__/ConnectedAppsSection_RevokeMutation.graphql";
 import { formatRelativeTime } from "../lib/relativeTime";
 import { relayMutationErrorMessage } from "../lib/relayMutationError";
 import { Button } from "../components/ui/Button";
+import { GrantLimitsFields } from "./GrantLimitsFields";
 
 const connectedAppsFragment = graphql`
   fragment ConnectedAppsSection_user on User {
@@ -24,6 +26,7 @@ const connectedAppsFragment = graphql`
       instance {
         id
         name
+        kind
       }
     }
   }
@@ -31,7 +34,9 @@ const connectedAppsFragment = graphql`
 
 /**
  * "Connected AI apps": the MCP clients this user has authorized to act as
- * them, with a Disconnect button per app. Revoking removes the row from the
+ * them, with an Edit access button (which instances, read only or not) and a
+ * Disconnect button per app. Editing returns the grant, which Relay merges by
+ * id, so the list needs no updater. Revoking removes the row from the
  * store with an updater rather than refetching, same as `PasskeyList`.
  */
 export function ConnectedAppsSection({
@@ -41,6 +46,11 @@ export function ConnectedAppsSection({
 }) {
   const data = useFragment(connectedAppsFragment, user);
   const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{
+    id: string;
+    chosen: ReadonlySet<string> | null;
+    readOnly: boolean;
+  } | null>(null);
   const instanceName = new Map(
     data.memberships.map((m) => [m.instance.id, m.instance.name]),
   );
@@ -64,6 +74,42 @@ export function ConnectedAppsSection({
         revokeOauthGrant(id: $id)
       }
     `);
+
+  const [commitUpdate, isUpdating] =
+    useMutation<ConnectedAppsSection_UpdateMutation>(graphql`
+      mutation ConnectedAppsSection_UpdateMutation(
+        $id: ID!
+        $instanceIds: [ID!]
+        $readOnly: Boolean!
+      ) {
+        updateOauthGrant(
+          id: $id
+          instanceIds: $instanceIds
+          readOnly: $readOnly
+        ) {
+          id
+          instanceIds
+          readOnly
+        }
+      }
+    `);
+
+  function saveLimits(clientName: string) {
+    if (!editing) return;
+    setError(null);
+    commitUpdate({
+      variables: {
+        id: editing.id,
+        instanceIds: editing.chosen === null ? null : [...editing.chosen],
+        readOnly: editing.readOnly,
+      },
+      onCompleted: () => setEditing(null),
+      onError: (err) =>
+        setError(
+          relayMutationErrorMessage(err, `Couldn't update "${clientName}"`),
+        ),
+    });
+  }
 
   function disconnect(id: string, clientName: string) {
     if (
@@ -133,13 +179,77 @@ export function ConnectedAppsSection({
                   {new Date(grant.refreshExpiresAt * 1000).toLocaleDateString()}
                 </span>
               </div>
-              <Button
-                variant="danger"
-                disabled={isRevoking}
-                onClick={() => disconnect(grant.id, grant.clientName)}
-              >
-                Disconnect
-              </Button>
+              <div className="flex gap-2">
+                <Button
+                  variant="secondary"
+                  disabled={isUpdating}
+                  onClick={() =>
+                    setEditing({
+                      id: grant.id,
+                      // Only instances the user is still in can be kept.
+                      chosen: grant.instanceIds
+                        ? new Set(
+                            grant.instanceIds.filter((id) =>
+                              instanceName.has(id),
+                            ),
+                          )
+                        : null,
+                      readOnly: grant.readOnly,
+                    })
+                  }
+                >
+                  Edit access
+                </Button>
+                <Button
+                  variant="danger"
+                  disabled={isRevoking}
+                  onClick={() => disconnect(grant.id, grant.clientName)}
+                >
+                  Disconnect
+                </Button>
+              </div>
+              {editing?.id === grant.id && (
+                <div className="basis-full">
+                  <GrantLimitsFields
+                    name={`grant-${grant.id}`}
+                    instances={data.memberships.map(({ instance: i }) => ({
+                      id: i.id,
+                      name: i.name,
+                      kind: i.kind,
+                    }))}
+                    chosen={editing.chosen}
+                    onChosenChange={(chosen) =>
+                      setEditing({ ...editing, chosen })
+                    }
+                    readOnly={editing.readOnly}
+                    onReadOnlyChange={(readOnly) =>
+                      setEditing({ ...editing, readOnly })
+                    }
+                  />
+                  <p className="mt-2 text-sm text-ink-muted">
+                    Applies on its next request; no need to reconnect.
+                  </p>
+                  <div className="mt-3 flex gap-2">
+                    <Button
+                      variant="primary"
+                      disabled={
+                        isUpdating ||
+                        (editing.chosen !== null && editing.chosen.size === 0)
+                      }
+                      onClick={() => saveLimits(grant.clientName)}
+                    >
+                      {isUpdating ? "Saving…" : "Save"}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      disabled={isUpdating}
+                      onClick={() => setEditing(null)}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              )}
             </li>
           ))}
         </ul>

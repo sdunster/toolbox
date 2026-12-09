@@ -267,3 +267,105 @@ async fn a_requester_cannot_list_or_revoke() {
     assert!(!response.errors.is_empty());
     assert!(f.app.db.get_oauth_grant(&grant.id).await.unwrap().is_some());
 }
+
+const UPDATE: &str = "mutation($id: ID!, $ids: [ID!], $ro: Boolean!) { \
+    updateOauthGrant(id: $id, instanceIds: $ids, readOnly: $ro) { id instanceIds readOnly } }";
+
+fn auth_in(user_id: &str, instances: &[&str]) -> AuthInfo {
+    AuthInfo::User {
+        id: user_id.to_string(),
+        memberships: instances
+            .iter()
+            .map(|i| toolbox::auth::Membership {
+                instance_id: i.to_string(),
+                is_owner: false,
+            })
+            .collect(),
+        is_superuser: false,
+        token_id: None,
+        grant_id: None,
+    }
+}
+
+#[tokio::test]
+async fn update_replaces_limits_and_removes_attributes_when_cleared() {
+    let prefix = require_local_db!();
+    let f = fixture(&prefix).await;
+    let user = make_user(&f).await;
+    let (grant, access) = store_grant(&f, &user, "Mine", 10, false).await;
+    let who = || auth_in(&user, &["inst-a", "inst-b"]);
+
+    // Narrow and make read-only.
+    let r = run(
+        &f,
+        UPDATE,
+        json!({"id": grant.id, "ids": ["inst-b"], "ro": true}),
+        who(),
+    )
+    .await;
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let stored = f.app.db.get_oauth_grant(&grant.id).await.unwrap().unwrap();
+    assert_eq!(stored.instance_ids, Some(vec!["inst-b".to_string()]));
+    assert!(stored.read_only);
+    // Same token keeps working, now limited.
+    let v = oauth::verify_access(&*f.app, &access, RESOURCE)
+        .await
+        .unwrap();
+    assert!(v.read_only && v.instance_limited);
+
+    // Widen back to everything: the attributes are removed, not nulled.
+    let r = run(
+        &f,
+        UPDATE,
+        json!({"id": grant.id, "ids": null, "ro": false}),
+        who(),
+    )
+    .await;
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let stored = f.app.db.get_oauth_grant(&grant.id).await.unwrap().unwrap();
+    assert_eq!(stored.instance_ids, None);
+    assert!(!stored.read_only);
+    // Tokens were untouched.
+    assert_eq!(stored.access_token_hash, grant.access_token_hash);
+    assert_eq!(stored.refresh_token_hash, grant.refresh_token_hash);
+}
+
+#[tokio::test]
+async fn update_rejects_instances_the_caller_is_not_in_or_none_at_all() {
+    let prefix = require_local_db!();
+    let f = fixture(&prefix).await;
+    let user = make_user(&f).await;
+    let (grant, _) = store_grant(&f, &user, "Mine", 10, false).await;
+    for ids in [json!(["inst-z"]), json!([])] {
+        let r = run(
+            &f,
+            UPDATE,
+            json!({"id": grant.id, "ids": ids, "ro": false}),
+            auth_in(&user, &["inst-a"]),
+        )
+        .await;
+        assert!(!r.errors.is_empty());
+    }
+    let stored = f.app.db.get_oauth_grant(&grant.id).await.unwrap().unwrap();
+    assert_eq!(stored.instance_ids, None);
+}
+
+#[tokio::test]
+async fn updating_someone_elses_grant_looks_exactly_like_a_missing_one() {
+    let prefix = require_local_db!();
+    let f = fixture(&prefix).await;
+    let (owner, other, admin) = (
+        make_user(&f).await,
+        make_user(&f).await,
+        make_user(&f).await,
+    );
+    let (grant, _) = store_grant(&f, &owner, "Mine", 10, false).await;
+    let vars = |id: &str| json!({"id": id, "ids": null, "ro": true});
+    let missing = run(&f, UPDATE, vars("no-such-grant"), auth(&other, false)).await;
+    for who in [auth(&other, false), auth(&admin, true)] {
+        let theirs = run(&f, UPDATE, vars(&grant.id), who).await;
+        assert_eq!(theirs.errors[0].message, missing.errors[0].message);
+    }
+    let stored = f.app.db.get_oauth_grant(&grant.id).await.unwrap().unwrap();
+    assert!(!stored.read_only);
+}

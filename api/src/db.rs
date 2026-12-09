@@ -230,6 +230,14 @@ pub enum OAuthGrantUpdateShape {
         refresh_expires_at: u64,
     },
     TouchLastUsed,
+    /// Replace the grant's limits (the user editing them from Settings).
+    /// Full replace: `None` removes `instance_ids` (every instance) and
+    /// `false` removes `read_only`, never writing an explicit null/false.
+    /// Tokens are untouched: limits are read from the row on every verify.
+    SetLimits {
+        instance_ids: Option<Vec<String>>,
+        read_only: bool,
+    },
 }
 
 /// An instance-scoped integration credential (`mta_{id}.{secret}`) — see

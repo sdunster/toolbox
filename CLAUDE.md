@@ -1196,8 +1196,14 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   - **A connection is limited by the user on the consent screen, never by what the client asks
     for** (`approveOauthAuthorization`'s `instanceIds`/`readOnly`, carried in the authorization
     code and stored on the grant as `instance_ids`/`read_only` — absent means every instance and
-    read-write, so grants from before this existed are unchanged). Fixed for the life of the
-    grant, refreshes included: changing them is disconnect and connect again. The OAuth `scope`
+    read-write, so grants from before this existed are unchanged). Kept for the life of the
+    grant, refreshes included; only the user changes them afterwards, from Settings → "Connected
+    AI apps" (`updateOauthGrant`: a full replace validated like approval, same ownership-hiding
+    `NOT_FOUND` and no superuser override as `revokeOauthGrant`, a real `mtu_` session only —
+    never an `mtoa_` token, so a connection can't widen itself). It rewrites only
+    `instance_ids`/`read_only` (`OAuthGrantUpdateShape::SetLimits`, `REMOVE` for a cleared
+    value) and touches no token: limits are read from the row on every verify, so it applies on
+    the connection's next request. There is deliberately no MCP tool for it. The OAuth `scope`
     stays the one `toolbox`.
     - **Instances: narrowed once, where the token is verified** (`oauth::limit_auth_info`, in
       `oauth::verify_access`). Only the memberships in `instance_ids` go into the `AuthInfo`, and

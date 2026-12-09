@@ -1624,8 +1624,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// one the caller belongs to; omitted means all of them, including any
     /// joined later) and `readOnly` to looking without changing anything.
     /// Both are the user's choice on the consent screen — nothing in the
-    /// client's own request can set or widen them — and are fixed for the life
-    /// of the grant: to change them, disconnect and connect again.
+    /// client's own request can set or widen them. They can be changed later
+    /// by the user with `updateOauthGrant`.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     #[allow(clippy::too_many_arguments)]
     async fn approve_oauth_authorization(
@@ -4443,6 +4443,64 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
 
         self.app.db().delete_oauth_grant(&id).await?;
         Ok(true)
+    }
+
+    /// Change the limits of one of the caller's own "connected AI apps": which
+    /// instances it may reach (`instanceIds`, `null` = every instance, including
+    /// any joined later) and whether it is `readOnly`. A full replace, with the
+    /// same validation as approval (each id one of the caller's memberships).
+    /// Same ownership-hiding "not found" and no superuser override as
+    /// [`Self::revoke_oauth_grant`]. Needs a real user session (`mtu_`): an
+    /// `mtoa_` token never reaches GraphQL, so a connection can't widen itself.
+    /// Takes effect on the connection's next request — limits are read from the
+    /// grant on every verify — and touches no token.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_oauth_grant(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        instance_ids: Option<Vec<ID>>,
+        read_only: bool,
+    ) -> Result<crate::graphql::OAuthGrant> {
+        let user_id = require_user_id(ctx)?;
+
+        let mut grant = self
+            .app
+            .db()
+            .get_oauth_grant(&id)
+            .await?
+            .ok_or_else(|| anyhow!("OAuth grant not found"))?;
+        if grant.user_id != user_id {
+            return Err(anyhow!("OAuth grant not found"));
+        }
+
+        let instance_ids = match instance_ids {
+            None => None,
+            Some(ids) => {
+                let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
+                    return Err(ApiError::forbidden("Must be authenticated as a user").into());
+                };
+                let chosen: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+                Some(
+                    crate::oauth::validate_grant_instances(&chosen, memberships)
+                        .map_err(|e| anyhow!(e))?,
+                )
+            }
+        };
+
+        self.app
+            .db()
+            .update_oauth_grant(
+                &id,
+                db::OAuthGrantUpdateShape::SetLimits {
+                    instance_ids: instance_ids.clone(),
+                    read_only,
+                },
+            )
+            .await?;
+        grant.instance_ids = instance_ids;
+        grant.read_only = read_only;
+        Ok(crate::graphql::OAuthGrant::new(grant))
     }
 
     // ── Finance settings ────────────────────────────────────────────────────

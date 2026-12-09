@@ -8,14 +8,9 @@ import { useCurrentUser } from "../auth/useCurrentUser";
 import { relayMutationErrorMessage } from "../lib/relayMutationError";
 import { Card } from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
+import { GrantLimitsFields } from "./GrantLimitsFields";
 import type { OAuthAuthorizeQuery } from "./__generated__/OAuthAuthorizeQuery.graphql";
 import type { OAuthAuthorizeMutation } from "./__generated__/OAuthAuthorizeMutation.graphql";
-
-const KIND_LABELS: Record<string, string> = {
-  SUPPORT: "Support",
-  FINANCE: "Finance",
-  HOUSEHOLD: "Household",
-};
 
 /** Everything the consent screen needs out of the query string, once shape-checked. */
 interface AuthorizationParams {
@@ -221,14 +216,12 @@ function ConsentScreen({
 
   const { clientName, redirectHost } = data.oauthAuthorizationRequest;
   const busy = isApproving || denying;
-  const instances = data.me.memberships.map((m) => m.instance);
+  const instances = data.me.memberships.map(({ instance: i }) => ({
+    id: i.id,
+    name: i.name,
+    kind: i.kind,
+  }));
   const noneChosen = chosen !== null && chosen.size === 0;
-  const toggleInstance = (id: string) =>
-    setChosen((prev) => {
-      const next = new Set(prev ?? []);
-      if (!next.delete(id)) next.add(id);
-      return next;
-    });
 
   return (
     <Card className="mx-auto mt-16 max-w-lg">
@@ -249,77 +242,17 @@ function ConsentScreen({
       </p>
       <p className="mt-4 text-ink">
         This will let it act as you (<strong>{user.email}</strong>) in Toolbox,
-        within the limits you choose here. They can&rsquo;t be changed later: to
-        change them, disconnect it and connect again.
+        within the limits you choose here. You can change them later in
+        Settings.
       </p>
-      {instances.length > 0 && (
-        <fieldset className="mt-4 flex flex-col gap-2 text-sm text-ink">
-          <legend className="font-medium text-ink-strong">
-            What it can reach
-          </legend>
-          <label className="flex items-center gap-2">
-            <input
-              type="radio"
-              name="reach"
-              checked={chosen === null}
-              onChange={() => setChosen(null)}
-            />
-            All of my instances, including any I join later
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="radio"
-              name="reach"
-              checked={chosen !== null}
-              onChange={() => setChosen(new Set())}
-            />
-            Only the instances I pick
-          </label>
-          {chosen !== null && (
-            <div className="ml-6 flex flex-col gap-1">
-              {instances.map((i) => (
-                <label key={i.id} className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={chosen.has(i.id)}
-                    onChange={() => toggleInstance(i.id)}
-                  />
-                  {i.name}
-                  <span className="text-ink-muted">
-                    {KIND_LABELS[i.kind] ?? i.kind}
-                  </span>
-                </label>
-              ))}
-              <span className="text-ink-muted">
-                {noneChosen
-                  ? "Pick at least one."
-                  : "It won\u2019t see that the others exist."}
-              </span>
-            </div>
-          )}
-        </fieldset>
-      )}
-      <fieldset className="mt-4 flex flex-col gap-2 text-sm text-ink">
-        <legend className="font-medium text-ink-strong">What it can do</legend>
-        <label className="flex items-center gap-2">
-          <input
-            type="radio"
-            name="access"
-            checked={!readOnly}
-            onChange={() => setReadOnly(false)}
-          />
-          Read and make changes, with my permissions
-        </label>
-        <label className="flex items-center gap-2">
-          <input
-            type="radio"
-            name="access"
-            checked={readOnly}
-            onChange={() => setReadOnly(true)}
-          />
-          Read only: it can look, but not change or send anything
-        </label>
-      </fieldset>
+      <GrantLimitsFields
+        name="consent"
+        instances={instances}
+        chosen={chosen}
+        onChosenChange={setChosen}
+        readOnly={readOnly}
+        onReadOnlyChange={setReadOnly}
+      />
       {error && (
         <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">
           {error}
