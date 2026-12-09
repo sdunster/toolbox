@@ -3234,6 +3234,8 @@ fn page_scan_direction(has_after: bool, has_before: bool, descending: bool) -> (
 /// enrichment itself (a provisional match sets or removes its record).
 #[derive(Default)]
 struct EnrichmentExtras {
+    /// `#alias` → attribute name, for an extra assignment that needs one.
+    names: Vec<(&'static str, &'static str)>,
     sets: Vec<&'static str>,
     removes: Vec<&'static str>,
     values: Vec<(&'static str, AttributeValue)>,
@@ -3264,6 +3266,9 @@ impl Handler {
         let (expression, values) =
             enrichment_update_with(&w.enrichment, &extras.sets, &extras.removes)?;
         update = update.update_expression(expression);
+        for (alias, name) in &extras.names {
+            update = update.expression_attribute_names(*alias, *name);
+        }
         for (name, value) in values.into_iter().chain(extras.values.iter().cloned()) {
             update = update.expression_attribute_values(name, value);
         }
@@ -5276,6 +5281,55 @@ impl db::Handler for Handler {
         conditional_write_result("void_household_provisional", resp)
     }
 
+    async fn update_household_provisional(&self, w: &db::ProvisionalEditWrite) -> db::Result<bool> {
+        let str_ = |v: &str| AttributeValue::S(v.to_string());
+        let t = &w.txn;
+        let mut sets = vec![
+            "posted_date = :pd",
+            "posted_key = :pk",
+            "provisional_key = :pk",
+            "amount_cents = :amt",
+            "#ccy = :ccy",
+            "raw_description = :rd",
+            "description_norm = :dn",
+        ];
+        let mut removes = Vec::new();
+        let mut values = vec![
+            (":pd", str_(&t.posted_date)),
+            (":pk", str_(&t.posted_key)),
+            (":amt", AttributeValue::N(t.amount_cents.to_string())),
+            (":ccy", str_(&t.currency)),
+            (":rd", str_(&t.raw_description)),
+            (":dn", str_(&t.description_norm)),
+        ];
+        // An account is only ever set here, never cleared: absent stays absent.
+        match &t.account_id {
+            Some(a) => {
+                sets.push("expected_account_id = :acct");
+                values.push((":acct", str_(a)));
+            }
+            None => removes.push("expected_account_id"),
+        }
+        let [update, event] = self.enrichment_write_items(
+            &db::TxnEnrichmentWrite {
+                txn_id: t.id.clone(),
+                expected_version: w.expected_version,
+                enrichment: t.enrichment.clone(),
+                event: w.event.clone(),
+            },
+            &EnrichmentExtras {
+                names: vec![("#ccy", "currency")],
+                sets,
+                removes,
+                values,
+                // Still open: a matched or voided one has no `provisional_key`.
+                condition: Some("attribute_exists(provisional_key)"),
+            },
+        )?;
+        self.transact_write("update_household_provisional", vec![update, event])
+            .await
+    }
+
     async fn match_household_provisional(&self, w: &db::ProvisionalMatchWrite) -> db::Result<bool> {
         let str_ = |v: &str| AttributeValue::S(v.to_string());
         let matched = w.matched.as_ref().ok_or_else(|| {
@@ -5287,6 +5341,7 @@ impl db::Handler for Handler {
             .enrichment_write_items(
                 &w.bank,
                 &EnrichmentExtras {
+                    names: Vec::new(),
                     sets: vec!["provisional_match = :pm"],
                     removes: Vec::new(),
                     values: vec![(":pm", str_(&record))],
@@ -5331,6 +5386,7 @@ impl db::Handler for Handler {
             .enrichment_write_items(
                 &w.bank,
                 &EnrichmentExtras {
+                    names: Vec::new(),
                     sets: Vec::new(),
                     removes: vec!["provisional_match"],
                     values: Vec::new(),

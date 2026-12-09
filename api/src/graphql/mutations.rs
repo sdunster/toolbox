@@ -5230,6 +5230,33 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         .await
     }
 
+    /// Correct a provisional transaction in place: its date, amount,
+    /// currency, description or account (only what is passed changes; the
+    /// currency is never defaulted from the account). Refused for an
+    /// imported, matched or voided one. Prefer this to voiding a
+    /// transaction entered with a wrong figure — a void is permanent and
+    /// keeps the `sourceRef`. Its enrichment, receipts and identity are
+    /// untouched, except that a split is scaled to a new amount; an exact
+    /// AUD amount or a finance link that the change would contradict
+    /// must be cleared first. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn update_household_provisional_transaction(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        txn_id: ID,
+        input: hp::HouseholdProvisionalUpdateInput,
+    ) -> Result<HouseholdTransaction> {
+        hp::update(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            &input,
+        )
+        .await
+    }
+
     /// Give up on a provisional transaction: entered by mistake, or it
     /// never reached the account. It is kept, with its receipts, out of
     /// every listing and total; there is no un-void. Member; refuses

@@ -140,6 +140,111 @@ pub fn build(
     })
 }
 
+/// What `updateHouseholdProvisionalTransaction` may correct; `None` leaves
+/// a field as it is. The account is passed to [`edit`] separately (it is
+/// an object, not a string), and `sourceRef` can't change at all — it is
+/// the idempotency key the row's reservation was written under.
+#[derive(Clone, Debug, Default)]
+pub struct ProvisionalEdit<'a> {
+    pub date: Option<&'a str>,
+    pub amount_cents: Option<i64>,
+    pub currency: Option<&'a str>,
+    pub description: Option<&'a str>,
+}
+
+impl ProvisionalEdit<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.date.is_none()
+            && self.amount_cents.is_none()
+            && self.currency.is_none()
+            && self.description.is_none()
+    }
+}
+
+/// An open provisional transaction with `changes` applied, and the
+/// enrichment fields that had to follow (a split's parts, scaled to a new
+/// amount). `account` is the account it should have afterwards — the
+/// current one unless the caller is changing it.
+///
+/// Everything goes through [`build`] again, so a corrected row is held to
+/// exactly what a new one is. **A currency is never defaulted here**: an
+/// edit that names none keeps the row's own, even when the account
+/// changes, so moving a purchase to another card never silently
+/// re-denominates it.
+///
+/// Values that were made *about* the old figures aren't carried over
+/// quietly: an exact AUD amount, or a finance link whose direction a new
+/// sign would contradict, is refused (the caller clears it first); a
+/// split is scaled pro rata to the new amount, or refused if a part would
+/// round to nothing.
+pub fn edit(
+    current: &HouseholdTxn,
+    account: Option<&HouseholdAccount>,
+    changes: &ProvisionalEdit<'_>,
+    today: &str,
+) -> Result<(HouseholdTxn, Vec<Field>), String> {
+    let manual = current
+        .manual
+        .as_ref()
+        .ok_or("only a provisional transaction can be edited")?;
+    if current.superseded_at.is_some() {
+        return Err(if manual.voided_at.is_some() {
+            "it was voided, and a voided transaction can't be edited".to_string()
+        } else {
+            "it was matched to an imported transaction: edit the imported one's meaning \
+             instead, or unmatch it first"
+                .to_string()
+        });
+    }
+    let mut next = build(
+        &current.id,
+        &current.instance_id,
+        account,
+        &RawProvisional {
+            date: changes.date.unwrap_or(&current.posted_date),
+            amount_cents: changes.amount_cents.unwrap_or(current.amount_cents),
+            currency: Some(changes.currency.unwrap_or(&current.currency)),
+            description: changes.description.unwrap_or(&current.raw_description),
+            source_ref: manual.source_ref.as_deref(),
+        },
+        manual.created_by_user_id.as_deref(),
+        current.created_at,
+        today,
+    )?;
+    next.manual = current.manual.clone();
+    next.enrichment = current.enrichment.clone();
+    next.enrichment_version = current.enrichment_version;
+
+    let amount_changed = next.amount_cents != current.amount_cents;
+    let currency_changed = next.currency != current.currency;
+    let e = &current.enrichment;
+    if (amount_changed || currency_changed) && e.aud_cents.is_some() {
+        return Err(
+            "it carries an exact AUD amount worked out from the old figures: clear it first \
+             (confirm_household_enrichment with clear: [AUD_AMOUNT], the user's decision), \
+             then set it again"
+                .into(),
+        );
+    }
+    if e.finance_link.is_some() && next.amount_cents.signum() != current.amount_cents.signum() {
+        return Err(
+            "it is linked to a finance record, which fixes whether it is money in or out: \
+             remove the link first (confirm_household_enrichment with clear: [FINANCE])"
+                .into(),
+        );
+    }
+    let mut changed = Vec::new();
+    if amount_changed && !e.splits.is_empty() {
+        let scaled = scale_splits(&e.splits, current.amount_cents, next.amount_cents).ok_or(
+            "its split can't follow the new amount (a part would round to nothing): clear the \
+             split first, or split it again afterwards",
+        )?;
+        next.enrichment.splits = scaled;
+        changed.push(Field::Splits);
+    }
+    Ok((next, changed))
+}
+
 pub fn validate_void_reason(reason: Option<&str>) -> Result<Option<String>, String> {
     match reason {
         Some(r) => text(r, "reason", MAX_VOID_REASON_LEN),
@@ -642,6 +747,241 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn usd_account() -> HouseholdAccount {
+        let mut a = account();
+        a.fields.currency = "USD".into();
+        a
+    }
+
+    /// A provisional row entered on a USD card without naming a currency —
+    /// the mistake `edit` exists to correct.
+    fn on_usd_card(amount: i64) -> HouseholdTxn {
+        build(
+            "t1",
+            "i1",
+            Some(&usd_account()),
+            &raw("2026-01-30", amount),
+            Some("u1"),
+            100,
+            "2026-02-01",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_wrong_currency_is_corrected_in_place() {
+        let t = on_usd_card(-20510);
+        assert_eq!(t.currency, "USD");
+        let (fixed, changed) = edit(
+            &t,
+            Some(&usd_account()),
+            &ProvisionalEdit {
+                currency: Some("aud"),
+                ..Default::default()
+            },
+            "2026-02-01",
+        )
+        .unwrap();
+        assert_eq!(fixed.currency, "AUD");
+        assert!(changed.is_empty());
+        // Everything else, identity included, is as it was.
+        assert_eq!(fixed.id, t.id);
+        assert_eq!(fixed.amount_cents, -20510);
+        assert_eq!(fixed.posted_key, t.posted_key);
+        assert_eq!(fixed.created_at, t.created_at);
+        assert_eq!(fixed.manual, t.manual);
+        assert_eq!(fixed.account_id, t.account_id);
+        assert_eq!(fixed.key_id(), t.key_id());
+    }
+
+    #[test]
+    fn an_edit_never_defaults_the_currency() {
+        let t = on_usd_card(-20510);
+        // Moving it to an AUD account leaves it in USD unless told otherwise.
+        let (moved, _) = edit(
+            &t,
+            Some(&account()),
+            &ProvisionalEdit {
+                description: Some("Bunnings"),
+                ..Default::default()
+            },
+            "2026-02-01",
+        )
+        .unwrap();
+        assert_eq!(moved.account_id.as_deref(), Some("a1"));
+        assert_eq!(moved.currency, "USD");
+        assert_eq!(moved.raw_description, "Bunnings");
+        assert_eq!(moved.description_norm, normalize_description("Bunnings"));
+    }
+
+    #[test]
+    fn a_new_date_moves_the_sort_key_and_is_checked_like_a_new_row() {
+        let t = on_usd_card(-20510);
+        let (moved, _) = edit(
+            &t,
+            Some(&usd_account()),
+            &ProvisionalEdit {
+                date: Some("2026-01-02"),
+                amount_cents: Some(-100),
+                ..Default::default()
+            },
+            "2026-02-01",
+        )
+        .unwrap();
+        assert_eq!(moved.posted_date, "2026-01-02");
+        assert_eq!(moved.posted_key, "2026-01-02#mt1");
+        assert_eq!(moved.amount_cents, -100);
+        let refused = |changes: ProvisionalEdit<'_>| {
+            edit(&t, Some(&usd_account()), &changes, "2026-02-01").unwrap_err()
+        };
+        assert!(
+            refused(ProvisionalEdit {
+                date: Some("2026-03-01"),
+                ..Default::default()
+            })
+            .contains("future")
+        );
+        assert!(
+            refused(ProvisionalEdit {
+                amount_cents: Some(0),
+                ..Default::default()
+            })
+            .contains("amountCents")
+        );
+        assert!(
+            refused(ProvisionalEdit {
+                description: Some("  "),
+                ..Default::default()
+            })
+            .contains("description")
+        );
+        assert!(
+            refused(ProvisionalEdit {
+                currency: Some("dollars"),
+                ..Default::default()
+            })
+            .contains("currency")
+        );
+    }
+
+    #[test]
+    fn only_an_open_provisional_row_can_be_edited() {
+        let changes = ProvisionalEdit {
+            currency: Some("AUD"),
+            ..Default::default()
+        };
+        let imported = bank("b1", "a1", "2026-01-30", -20510);
+        assert!(edit(&imported, Some(&account()), &changes, "2026-02-01").is_err());
+
+        let mut matched = on_usd_card(-20510);
+        matched.superseded_at = Some(200);
+        matched.manual.as_mut().unwrap().matched_txn_id = Some("b1".into());
+        let e = edit(&matched, Some(&usd_account()), &changes, "2026-02-01").unwrap_err();
+        assert!(e.contains("matched"), "{e}");
+
+        let mut voided = on_usd_card(-20510);
+        voided.superseded_at = Some(200);
+        voided.manual.as_mut().unwrap().voided_at = Some(200);
+        let e = edit(&voided, Some(&usd_account()), &changes, "2026-02-01").unwrap_err();
+        assert!(e.contains("voided"), "{e}");
+    }
+
+    #[test]
+    fn a_split_follows_a_corrected_amount_and_an_aud_amount_must_be_cleared() {
+        let mut t = on_usd_card(-1000);
+        t.enrichment.splits = vec![
+            TxnSplit {
+                amount_cents: -600,
+                note: None,
+                values: EnrichmentPatch::default(),
+            },
+            TxnSplit {
+                amount_cents: -400,
+                note: None,
+                values: EnrichmentPatch::default(),
+            },
+        ];
+        let (fixed, changed) = edit(
+            &t,
+            Some(&usd_account()),
+            &ProvisionalEdit {
+                amount_cents: Some(-2000),
+                ..Default::default()
+            },
+            "2026-02-01",
+        )
+        .unwrap();
+        assert_eq!(changed, vec![Field::Splits]);
+        let parts: Vec<i64> = fixed
+            .enrichment
+            .splits
+            .iter()
+            .map(|p| p.amount_cents)
+            .collect();
+        assert_eq!(parts, vec![-1200, -800]);
+
+        // Too small to carry two parts: refused, not silently dropped.
+        assert!(
+            edit(
+                &t,
+                Some(&usd_account()),
+                &ProvisionalEdit {
+                    amount_cents: Some(-1),
+                    ..Default::default()
+                },
+                "2026-02-01",
+            )
+            .is_err()
+        );
+
+        let mut aud = on_usd_card(-1000);
+        aud.enrichment.aud_cents = Some(1500);
+        let e = edit(
+            &aud,
+            Some(&usd_account()),
+            &ProvisionalEdit {
+                currency: Some("AUD"),
+                ..Default::default()
+            },
+            "2026-02-01",
+        )
+        .unwrap_err();
+        assert!(e.contains("AUD amount"), "{e}");
+        // Changing something else leaves it be.
+        assert!(
+            edit(
+                &aud,
+                Some(&usd_account()),
+                &ProvisionalEdit {
+                    description: Some("x"),
+                    ..Default::default()
+                },
+                "2026-02-01",
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_finance_link_fixes_the_direction() {
+        let mut t = on_usd_card(-1000);
+        t.enrichment.finance_link = Some(crate::db::TxnFinanceLink {
+            instance_id: "f1".into(),
+            kind: crate::db::FinanceLinkKind::Expense,
+            id: "e1".into(),
+        });
+        let flip = ProvisionalEdit {
+            amount_cents: Some(1000),
+            ..Default::default()
+        };
+        assert!(edit(&t, Some(&usd_account()), &flip, "2026-02-01").is_err());
+        let same = ProvisionalEdit {
+            amount_cents: Some(-1200),
+            ..Default::default()
+        };
+        assert!(edit(&t, Some(&usd_account()), &same, "2026-02-01").is_ok());
     }
 
     #[test]

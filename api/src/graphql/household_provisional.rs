@@ -39,6 +39,23 @@ pub struct HouseholdProvisionalInput {
     pub source_ref: Option<String>,
 }
 
+/// What `updateHouseholdProvisionalTransaction` corrects: only what is
+/// passed changes. The `sourceRef` can't — it is the idempotency key the
+/// row was entered under.
+#[derive(InputObject, Clone, Debug)]
+pub struct HouseholdProvisionalUpdateInput {
+    /// Move it to another account. An account can't be taken off.
+    pub account_id: Option<ID>,
+    /// `YYYY-MM-DD`.
+    pub date: Option<String>,
+    /// Signed from the account's side: a purchase is negative.
+    pub amount_cents: Option<i64>,
+    /// ISO code. Never defaulted: an edit that names none keeps the
+    /// row's own, even when the account changes.
+    pub currency: Option<String>,
+    pub description: Option<String>,
+}
+
 /// `createHouseholdProvisionalTransaction`'s result.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdProvisionalCreateResult {
@@ -402,6 +419,77 @@ pub async fn void<A: App + HasDb>(
         return Err(conflict());
     }
     Ok(manual_txn(app, &instance, txn_id).await?.into())
+}
+
+/// `updateHouseholdProvisionalTransaction`: correct an open provisional
+/// transaction in place — a wrong currency, amount, date, description or
+/// account — instead of voiding it and entering it again (a void is
+/// permanent and keeps the `sourceRef`, so the purchase couldn't be
+/// re-entered under it). Refused for an imported, matched or voided one.
+/// The row's enrichment values, receipts and identity are untouched; one
+/// versioned write also appends an `EDIT` history row.
+pub async fn update<A: App + HasDb>(
+    ctx: &Context<'_>,
+    app: &A,
+    instance_id: &str,
+    txn_id: &str,
+    input: &HouseholdProvisionalUpdateInput,
+) -> Result<HouseholdTransaction> {
+    let instance = hh::household_instance(app, instance_id).await?;
+    let changes = provisional::ProvisionalEdit {
+        date: input.date.as_deref(),
+        amount_cents: input.amount_cents,
+        currency: input.currency.as_deref(),
+        description: input.description.as_deref(),
+    };
+    if changes.is_empty() && input.account_id.is_none() {
+        return Err(anyhow!(
+            "nothing to change: give a date, amountCents, currency, description or accountId"
+        ));
+    }
+    let user_id = hh::caller_user_id(ctx);
+    for _ in 0..3 {
+        let current = manual_txn(app, &instance, txn_id).await?;
+        let account_id = match &input.account_id {
+            Some(a) => Some(a.to_string()),
+            None => current.account_id.clone(),
+        };
+        let account = match &account_id {
+            Some(a) => Some(hh::instance_account(app, &instance.id, a).await?),
+            None => None,
+        };
+        let (next, changed) =
+            provisional::edit(&current, account.as_ref(), &changes, &finance::today_utc())
+                .map_err(|e| anyhow!(e))?;
+        let same = next.posted_date == current.posted_date
+            && next.amount_cents == current.amount_cents
+            && next.currency == current.currency
+            && next.raw_description == current.raw_description
+            && next.account_id == current.account_id;
+        if same {
+            return Ok(current.into());
+        }
+        let write = db::ProvisionalEditWrite {
+            expected_version: current.enrichment_version,
+            event: db::HouseholdEnrichmentEvent {
+                id: crate::dynamodb::new_id(),
+                instance_id: instance.id.clone(),
+                txn_id: current.id.clone(),
+                created_at: crate::clock::now_sec(),
+                actor_user_id: user_id.map(str::to_string),
+                action: db::EnrichmentAction::Edit,
+                source: db::EnrichmentSource::Llm,
+                confidence: None,
+                fields: changed.iter().map(|f| f.as_str().to_string()).collect(),
+                after: next.enrichment.clone(),
+            },
+            txn: next,
+        };
+        if app.db().update_household_provisional(&write).await? {
+            return Ok(manual_txn(app, &instance, txn_id).await?.into());
+        }
+    }
+    Err(conflict())
 }
 
 fn fields(v: Vec<enrich::Field>) -> Vec<HouseholdEnrichmentField> {

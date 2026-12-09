@@ -2838,6 +2838,10 @@ pub enum HouseholdEnrichmentAction {
     Match,
     /// That match was undone and the values put back as they were.
     Unmatch,
+    /// A provisional transaction's own facts (date, amount, currency,
+    /// description, account) were corrected; `fields` is empty and the
+    /// values didn't change (`updateHouseholdProvisionalTransaction`).
+    Edit,
 }
 
 /// One change to a transaction's enrichment (`household_enrichment_event`).
@@ -2888,6 +2892,7 @@ pub async fn enrichment_history<A: App + HasDb>(
                 db::EnrichmentAction::FollowUp => HouseholdEnrichmentAction::FollowUp,
                 db::EnrichmentAction::Match => HouseholdEnrichmentAction::Match,
                 db::EnrichmentAction::Unmatch => HouseholdEnrichmentAction::Unmatch,
+                db::EnrichmentAction::Edit => HouseholdEnrichmentAction::Edit,
             },
             source: e.source.into(),
             confidence: e.confidence.map(Into::into),

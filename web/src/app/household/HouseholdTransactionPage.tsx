@@ -133,6 +133,7 @@ const ACTION_LABELS: Record<string, string> = {
   FOLLOW_UP: "Follow-up flag changed",
   MATCH: "Matched to a provisional transaction",
   UNMATCH: "Match undone",
+  EDIT: "Provisional transaction corrected",
 };
 
 const linkClass =

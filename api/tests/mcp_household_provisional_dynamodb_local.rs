@@ -456,3 +456,186 @@ async fn it_is_matched_to_its_bank_transaction_and_counted_once() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_wrong_figure_is_corrected_in_place_not_voided() {
+    let Some(w) = world("prov-update").await else {
+        return;
+    };
+    // The mistake this exists for: an AUD receipt entered on a USD card
+    // without a currency, which defaults to the card's.
+    let usd = w
+        .call(
+            "create_household_account",
+            json!({"name": "Apple Card", "institution": "apple",
+                   "accountType": "CREDIT_CARD", "currency": "USD"}),
+        )
+        .await
+        .unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = w
+        .call(
+            "create_household_provisional_transaction",
+            json!({"accountId": usd, "date": "2026-01-30", "amountCents": -20510,
+                   "description": "Kmart", "sourceRef": "<kmart-1@example.test>",
+                   "enrichment": {"kind": "SPEND", "category": "food.groceries"},
+                   "confidence": 90, "verbose": true}),
+        )
+        .await
+        .unwrap()["result"]
+        .clone();
+    let id = r["transaction"]["id"].as_str().unwrap().to_string();
+    assert_eq!(r["transaction"]["currency"], "USD");
+    w.call(
+        "upload_household_receipt_inline",
+        json!({"txnId": id, "filename": "r.txt", "contentType": "text/plain",
+               "contentText": "KMART\nTOTAL 205.10", "text": "KMART\nTOTAL 205.10"}),
+    )
+    .await
+    .unwrap();
+    // No USD rate is loaded, so it can't be priced yet.
+    assert_eq!(w.summary().await["spendCents"], 0);
+
+    // Fixed in place: still open, same id, same meaning, now counted.
+    let fixed = w
+        .call(
+            "update_household_provisional_transaction",
+            json!({"txnId": id, "currency": "aud", "verbose": true}),
+        )
+        .await
+        .unwrap()["transaction"]
+        .clone();
+    assert_eq!(fixed["id"], id);
+    assert_eq!(fixed["currency"], "AUD");
+    assert_eq!(fixed["amountCents"], -20510);
+    assert_eq!(fixed["provisional"], true);
+    assert_eq!(fixed["kind"], "SPEND");
+    assert_eq!(fixed["category"], "food.groceries");
+    let s = w.summary().await;
+    assert_eq!(s["spendCents"], 20510);
+    assert_eq!(s["provisionalCount"], 1);
+    let receipts = w
+        .call("list_household_receipts", json!({"txnIds": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(receipts["receipts"].as_array().unwrap().len(), 1);
+
+    // The edit is in its history, and the receipt's source still finds it.
+    let history = w
+        .call("get_household_enrichment_history", json!({"txnId": id}))
+        .await
+        .unwrap();
+    let actions: Vec<&str> = history["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["action"].as_str().unwrap())
+        .collect();
+    assert!(actions.contains(&"EDIT"), "{actions:?}");
+    let again = w
+        .call(
+            "create_household_provisional_transaction",
+            json!({"accountId": usd, "date": "2026-01-30", "amountCents": -20510,
+                   "description": "Kmart", "sourceRef": "<kmart-1@example.test>"}),
+        )
+        .await
+        .unwrap()["result"]
+        .clone();
+    assert_eq!(again["alreadyExists"], true);
+    assert_eq!(again["transaction"]["id"], id);
+
+    // Several fields at once; the date moves where it is listed.
+    let moved = w
+        .call(
+            "update_household_provisional_transaction",
+            json!({"txnId": id, "date": "2026-01-29", "amountCents": -20000,
+                   "description": "Kmart Bondi", "accountId": w.account, "verbose": true}),
+        )
+        .await
+        .unwrap()["transaction"]
+        .clone();
+    assert_eq!(moved["postedDate"], "2026-01-29");
+    assert_eq!(moved["amountCents"], -20000);
+    assert_eq!(moved["description"], "Kmart Bondi");
+    assert_eq!(moved["accountId"], w.account);
+    assert_eq!(moved["currency"], "AUD");
+    let listed = w
+        .call("list_household_provisional_transactions", json!({}))
+        .await
+        .unwrap();
+    let rows = listed["provisional"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["transaction"]["postedDate"], "2026-01-29");
+    assert_eq!(w.summary().await["spendCents"], 20000);
+
+    // Repeating it changes nothing.
+    w.call(
+        "update_household_provisional_transaction",
+        json!({"txnId": id, "amountCents": -20000}),
+    )
+    .await
+    .unwrap();
+
+    // Refused: nothing to change, a bad value, another household's account,
+    // an outsider, an imported transaction, a voided one.
+    for bad in [
+        json!({"txnId": id}),
+        json!({"txnId": id, "amountCents": 0}),
+        json!({"txnId": id, "currency": "dollars"}),
+        json!({"txnId": id, "date": "2999-01-01"}),
+        json!({"txnId": id, "accountId": "nope"}),
+        json!({"txnId": "nope", "amountCents": -1}),
+    ] {
+        assert!(
+            w.call("update_household_provisional_transaction", bad.clone())
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    assert!(
+        call_tool(
+            &w.f,
+            &w.outsider_token,
+            "update_household_provisional_transaction",
+            json!({"instanceId": w.instance, "txnId": id, "amountCents": -1}),
+        )
+        .await
+        .is_err()
+    );
+    w.import().await;
+    let bank = w
+        .call(
+            "list_household_transactions",
+            json!({"accountId": w.account, "from": "2026-01-12", "to": "2026-01-12"}),
+        )
+        .await
+        .unwrap()["transactions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        w.call(
+            "update_household_provisional_transaction",
+            json!({"txnId": bank, "amountCents": -1}),
+        )
+        .await
+        .is_err()
+    );
+    w.call(
+        "void_household_provisional_transaction",
+        json!({"txnId": id}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        w.call(
+            "update_household_provisional_transaction",
+            json!({"txnId": id, "currency": "AUD"}),
+        )
+        .await
+        .is_err()
+    );
+}

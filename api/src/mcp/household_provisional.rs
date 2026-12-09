@@ -6,6 +6,9 @@
 //! Like every household tool these run one fixed GraphQL document as the
 //! caller and **never send email**. A match is a proposal with a
 //! confidence; undoing one, and voiding, record the user's decision.
+//! Correcting a wrong figure on an open one (`update_…`) is the agent
+//! fixing its own entry, so it needs no such word — which is why it exists:
+//! a void is permanent.
 
 use serde_json::{Value, json};
 
@@ -69,8 +72,12 @@ pub fn catalogue() -> Vec<Value> {
                         purchase." },
                     "amountCents": { "type": "integer", "description": "Signed: negative for \
                         a purchase, positive for money back." },
-                    "currency": { "type": "string", "description": "ISO code; defaults to \
-                        the account's. Required without `accountId`." },
+                    "currency": { "type": "string", "description": "ISO code of the amount \
+                        AS THE RECEIPT PRINTS IT. If omitted it defaults to the ACCOUNT's \
+                        currency, which is wrong for an AUD receipt paid on a USD card: \
+                        pass it whenever the receipt's currency isn't certain to be the \
+                        account's. Required without `accountId`. A wrong one can be fixed \
+                        with update_household_provisional_transaction." },
                     "description": { "type": "string", "description": "What it was - usually \
                         the merchant as the receipt names it. At most 200 characters." },
                     "sourceRef": { "type": "string", "description": "What it was entered \
@@ -110,8 +117,9 @@ pub fn catalogue() -> Vec<Value> {
                 unmatched, so its bank transaction is probably there under another \
                 amount or date (and the purchase is being counted twice) or it never \
                 reached the account. For each: match it \
-                (match_household_provisional_transaction), or ask the user whether to void \
-                it. Any member can read.",
+                (match_household_provisional_transaction), fix a wrong figure \
+                (update_household_provisional_transaction), or ask the user whether to \
+                void it. Any member can read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -182,6 +190,44 @@ pub fn catalogue() -> Vec<Value> {
             "annotations": { "title": "Undo a provisional match", "idempotentHint": false },
         }),
         json!({
+            "name": "update_household_provisional_transaction",
+            "title": "Correct a provisional transaction",
+            "description": "Correct a provisional transaction IN PLACE - a wrong currency, \
+                amount, date, description or account - instead of voiding it and entering \
+                it again (a void is permanent and keeps the sourceRef, so the purchase \
+                couldn't be re-entered under it). Only what you pass changes; the currency \
+                is never defaulted, so name it if it is the thing being fixed. Only an OPEN \
+                provisional transaction can be edited: not an imported one, nor one already \
+                matched or voided. Its meaning (category, merchant, ...), receipts and \
+                sourceRef are untouched; a split is scaled pro rata to a new amount. An \
+                exact AUD amount (set_household_aud_amounts) or a finance link that the \
+                change would contradict is refused until the user has cleared it. The edit \
+                is recorded in the transaction's history. This is correcting your own \
+                entry, not a decision of the user's. Any member. Sends no email.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "txnId": { "type": "string", "description": "The provisional \
+                        transaction." },
+                    "accountId": { "type": "string", "description": "Move it to another \
+                        account (list_household_accounts). It can't be taken off." },
+                    "date": { "type": "string", "description": "YYYY-MM-DD." },
+                    "amountCents": { "type": "integer", "description": "Signed: negative \
+                        for a purchase." },
+                    "currency": { "type": "string", "description": "ISO code of the amount \
+                        as the receipt prints it." },
+                    "description": { "type": "string", "description": "At most 200 \
+                        characters." },
+                    "verbose": verbose_prop(),
+                },
+                "required": ["instanceId", "txnId"],
+            },
+            "outputSchema": wrap("transaction", json!({ "type": "object" })),
+            "annotations": { "title": "Correct a provisional transaction",
+                "idempotentHint": true },
+        }),
+        json!({
             "name": "void_household_provisional_transaction",
             "title": "Void a provisional transaction",
             "description": "Record the USER'S decision to give up on a provisional \
@@ -222,6 +268,7 @@ where
             | "match_household_provisional_transaction"
             | "unmatch_household_provisional_transaction"
             | "void_household_provisional_transaction"
+            | "update_household_provisional_transaction"
     ) {
         return None;
     }
@@ -335,6 +382,30 @@ where
                 ctx.run(&doc, vars).await,
                 "unmatchHouseholdProvisionalTransaction",
                 "result",
+            )
+        }
+        "update_household_provisional_transaction" => {
+            let doc = format!(
+                "mutation McpUpdateProvisional($instanceId: ID!, $txnId: ID!, \
+                 $input: HouseholdProvisionalUpdateInput!) {{ \
+                 updateHouseholdProvisionalTransaction(instanceId: $instanceId, txnId: $txnId, \
+                 input: $input) {{ {brief} }} }}"
+            );
+            let vars = json!({
+                "instanceId": instance_id,
+                "txnId": need!("txnId"),
+                "input": {
+                    "accountId": string_arg(arguments, "accountId"),
+                    "date": string_arg(arguments, "date"),
+                    "amountCents": arguments.get("amountCents").and_then(Value::as_i64),
+                    "currency": string_arg(arguments, "currency"),
+                    "description": string_arg(arguments, "description"),
+                },
+            });
+            rename(
+                ctx.run(&doc, vars).await,
+                "updateHouseholdProvisionalTransaction",
+                "transaction",
             )
         }
         "void_household_provisional_transaction" => {

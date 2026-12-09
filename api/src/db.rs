@@ -1504,6 +1504,10 @@ pub enum EnrichmentAction {
     Match,
     /// That match was undone and the enrichment put back as it was.
     Unmatch,
+    /// A provisional transaction's own facts (date, amount, currency,
+    /// description, account) were corrected; the enrichment values are
+    /// untouched.
+    Edit,
 }
 
 impl EnrichmentAction {
@@ -1514,6 +1518,7 @@ impl EnrichmentAction {
             Self::FollowUp => "follow_up",
             Self::Match => "match",
             Self::Unmatch => "unmatch",
+            Self::Edit => "edit",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1523,6 +1528,7 @@ impl EnrichmentAction {
             "follow_up" => Some(Self::FollowUp),
             "match" => Some(Self::Match),
             "unmatch" => Some(Self::Unmatch),
+            "edit" => Some(Self::Edit),
             _ => None,
         }
     }
@@ -1646,6 +1652,20 @@ pub struct ProvisionalMatchWrite {
     /// (every live one of the provisional's), back to the provisional on
     /// an unmatch (those that came from it).
     pub receipt_ids: Vec<String>,
+}
+
+/// One `update_household_provisional`: an open provisional transaction's
+/// corrected facts, with the history row that records the edit.
+#[derive(Clone, Debug)]
+pub struct ProvisionalEditWrite {
+    /// The row as it should now be: `posted_date`, `posted_key`,
+    /// `amount_cents`, `currency`, descriptions and account. Its
+    /// enrichment is the one already stored.
+    pub txn: HouseholdTxn,
+    /// The `enrichment_version` the caller read; the write bumps it and
+    /// appends `event` (action [`EnrichmentAction::Edit`]).
+    pub expected_version: u32,
+    pub event: HouseholdEnrichmentEvent,
 }
 
 impl HasID for HouseholdTxn {
@@ -4264,6 +4284,14 @@ pub trait Handler: Sync {
         id: &str,
         at: u64,
         reason: Option<&str>,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// Correct an open provisional transaction's date, amount, currency,
+    /// description and account, with a history row, conditioned on its
+    /// still being open (`provisional_key`) and on `expected_version`.
+    /// `false` when either no longer holds.
+    fn update_household_provisional(
+        &self,
+        write: &ProvisionalEditWrite,
     ) -> impl Future<Output = Result<bool>> + Send;
     /// Match a provisional transaction to an imported one, all or nothing:
     /// the imported one's enrichment (conditioned on its version, and on

@@ -1183,6 +1183,12 @@ enum HouseholdEnrichmentAction {
 	That match was undone and the values put back as they were.
 	"""
 	UNMATCH
+	"""
+	A provisional transaction's own facts (date, amount, currency,
+	description, account) were corrected; `fields` is empty and the
+	values didn't change (`updateHouseholdProvisionalTransaction`).
+	"""
+	EDIT
 }
 
 """
@@ -1954,6 +1960,32 @@ type HouseholdProvisionalSuggestion {
 	provisional: HouseholdTransaction!
 	transaction: HouseholdTransaction!
 	daysApart: Int!
+}
+
+"""
+What `updateHouseholdProvisionalTransaction` corrects: only what is
+passed changes. The `sourceRef` can't — it is the idempotency key the
+row was entered under.
+"""
+input HouseholdProvisionalUpdateInput {
+	"""
+	Move it to another account. An account can't be taken off.
+	"""
+	accountId: ID
+	"""
+	`YYYY-MM-DD`.
+	"""
+	date: String
+	"""
+	Signed from the account's side: a purchase is negative.
+	"""
+	amountCents: Int
+	"""
+	ISO code. Never defaulted: an edit that names none keeps the
+	row's own, even when the account changes.
+	"""
+	currency: String
+	description: String
 }
 
 """
@@ -4254,6 +4286,18 @@ type MutationRoot {
 	kind.
 	"""
 	unmatchHouseholdProvisionalTransaction(instanceId: ID!, provisionalTxnId: ID!): HouseholdProvisionalMatchResult!
+	"""
+	Correct a provisional transaction in place: its date, amount,
+	currency, description or account (only what is passed changes; the
+	currency is never defaulted from the account). Refused for an
+	imported, matched or voided one. Prefer this to voiding a
+	transaction entered with a wrong figure — a void is permanent and
+	keeps the `sourceRef`. Its enrichment, receipts and identity are
+	untouched, except that a split is scaled to a new amount; an exact
+	AUD amount or a finance link that the change would contradict
+	must be cleared first. Member; refuses another kind.
+	"""
+	updateHouseholdProvisionalTransaction(instanceId: ID!, txnId: ID!, input: HouseholdProvisionalUpdateInput!): HouseholdTransaction!
 	"""
 	Give up on a provisional transaction: entered by mistake, or it
 	never reached the account. It is kept, with its receipts, out of

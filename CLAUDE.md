@@ -1129,6 +1129,25 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       came from it. A void keeps the row and its receipts, out of every total; **there is no
       un-void**, and no permanent manual (cash) transaction — a provisional one ends matched
       or voided.
+    - **A wrong figure is corrected in place (`updateHouseholdProvisionalTransaction`,
+      `update_household_provisional_transaction`), not voided.** A void is permanent and keeps
+      the `sourceRef` reservation, so the purchase couldn't be re-entered under it, and a
+      void-and-re-enter would strand its receipts and meaning. The edit takes `date`,
+      `amountCents`, `currency`, `description` and `accountId` (only what is passed changes;
+      an account can be moved but not taken off), and **never defaults the currency** — the
+      create path's default to the account's currency is how an AUD receipt landed on a USD
+      card as USD, so an edit that names no currency keeps the row's own even when the account
+      changes. It is refused unless the row is open (`attribute_exists(provisional_key)`, in
+      the write's condition): not imported, matched or voided. `sourceRef` can't change, as it
+      is the reservation key. `provisional::edit` re-runs `build`, so a corrected row is held
+      to exactly what a new one is; what was made *about* the old figures isn't carried over
+      quietly — an exact AUD amount (amount or currency changed) or a finance link (sign
+      changed) is refused until cleared, and a split is scaled pro rata, or refused if a part
+      would round to nothing. One transaction writes the row (conditioned on
+      `enrichment_version`, which it bumps) and an `EnrichmentAction::Edit` history row (empty
+      `fields`, or `splits` when scaled; it records *that* an edit happened and by whom, not the
+      old values). It is the agent correcting its own entry, so — unlike void — its tool
+      description doesn't say to wait for the user's word.
     - **Idempotent by `sourceRef`**: the reservation `{instance_id}#manual#{sha256(source_ref)}`
       in `household_import_key` is written with the row, so the same email read twice is one
       transaction (`alreadyExists`).

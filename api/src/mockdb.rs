@@ -461,6 +461,13 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn update_household_provisional(
+        &self,
+        _write: &db::ProvisionalEditWrite,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
     async fn match_household_provisional(
         &self,
         _write: &db::ProvisionalMatchWrite,
