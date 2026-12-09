@@ -290,7 +290,7 @@ pub fn held_to_txns(
         .map(|h| db::HouseholdTxn {
             id: crate::dynamodb::new_id(),
             instance_id: conflict.instance_id.clone(),
-            account_id: conflict.account_id.clone(),
+            account_id: Some(conflict.account_id.clone()),
             posted_date: h.posted_date.clone(),
             posted_key: h.posted_key.clone(),
             amount_cents: h.amount_cents,
@@ -567,7 +567,7 @@ pub async fn import_file<D: db::Handler, S: storage::Handler>(
                     Some(db::HouseholdTxn {
                         id: crate::dynamodb::new_id(),
                         instance_id: account.instance_id.clone(),
-                        account_id: account.id.clone(),
+                        account_id: Some(account.id.clone()),
                         posted_date: r.posted_date.clone(),
                         posted_key: p.posted_key.clone(),
                         amount_cents: r.amount_cents,
@@ -740,7 +740,7 @@ mod tests {
         db::HouseholdTxn {
             id: "t".into(),
             instance_id: "i".into(),
-            account_id: "a".into(),
+            account_id: Some("a".into()),
             posted_date: date.into(),
             posted_key: format!("{date}#0000"),
             amount_cents: amount,

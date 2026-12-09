@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<e54219b41014db67b43dddedfc9697d3>>
+ * @generated SignedSource<<1ec1fbe9dc0df38f7acb65598bd7fd2a>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -32,7 +32,7 @@ export type HouseholdReviewPageQuery$data = {
     readonly name: string;
   }>;
   readonly householdFollowUps: ReadonlyArray<{
-    readonly accountId: string;
+    readonly accountId: string | null | undefined;
     readonly amountCents: number;
     readonly audCents: number | null | undefined;
     readonly balanceAfterCents: number | null | undefined;
@@ -96,7 +96,7 @@ export type HouseholdReviewPageQuery$data = {
     readonly txnId: string;
   }>;
   readonly householdUnconfirmedTransactions: ReadonlyArray<{
-    readonly accountId: string;
+    readonly accountId: string | null | undefined;
     readonly amountCents: number;
     readonly audCents: number | null | undefined;
     readonly balanceAfterCents: number | null | undefined;

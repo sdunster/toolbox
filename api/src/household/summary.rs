@@ -578,7 +578,7 @@ pub fn summarize(
                 .map(|c| category_group(c).to_string()),
             GroupBy::Merchant => line.merchant_id.clone(),
             GroupBy::Beneficiary => line.beneficiary_person_id.clone(),
-            GroupBy::Account => Some(line.txn.account_id.clone()),
+            GroupBy::Account => line.txn.account_id.clone(),
             GroupBy::Month => line.date.get(..7).map(str::to_string),
             GroupBy::Event => line.event_id.clone(),
         };
@@ -612,7 +612,7 @@ mod tests {
         HouseholdTxn {
             id: id.into(),
             instance_id: "i1".into(),
-            account_id: "acc1".into(),
+            account_id: Some("acc1".into()),
             posted_date: date.into(),
             posted_key: format!("{date}#0001"),
             amount_cents: amount,

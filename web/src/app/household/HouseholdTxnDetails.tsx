@@ -9,6 +9,7 @@ import { HouseholdReceiptList } from "./HouseholdReceiptList";
 import { openPendingTab, txnReceiptViewLink } from "./openReceipt";
 import { formatCents } from "../../lib/money";
 import {
+  accountLabel,
   audEquivalentCents,
   exactAudCents,
   EXACT_AUD_HINT,
@@ -73,7 +74,7 @@ function LinkedSummary({ label, t }: { label: string; t: Txn }) {
     <span className={detail}>
       {label}:{" "}
       <Link to={txnPath(t.id)} className={txnLink}>
-        {account.get(t.accountId) ?? t.accountId} · {t.postedDate} ·{" "}
+        {accountLabel(account, t.accountId)} · {t.postedDate} ·{" "}
         <span className="font-mono">
           {formatCents(t.amountCents)}
           {t.currency !== "AUD" ? ` ${t.currency}` : ""}

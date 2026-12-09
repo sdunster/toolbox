@@ -1224,7 +1224,7 @@ mod tests {
         let txn = |currency: &str, amount_cents: i64, aud: Option<i64>| crate::db::HouseholdTxn {
             id: "t1".into(),
             instance_id: "i1".into(),
-            account_id: "acc1".into(),
+            account_id: Some("acc1".into()),
             posted_date: "2026-03-03".into(),
             posted_key: "2026-03-03#0001".into(),
             amount_cents,

@@ -156,7 +156,7 @@ mod tests {
         db::HouseholdTxn {
             id: "t".into(),
             instance_id: "i".into(),
-            account_id: "a".into(),
+            account_id: Some("a".into()),
             posted_date: date.into(),
             posted_key: format!("{date}#0000"),
             amount_cents: amount,

@@ -610,7 +610,7 @@ mod tests {
         HouseholdTxn {
             id: id.into(),
             instance_id: "i1".into(),
-            account_id: account.into(),
+            account_id: Some(account.into()),
             posted_date: date.into(),
             posted_key: format!("{date}#0001"),
             amount_cents: amount,

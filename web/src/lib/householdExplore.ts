@@ -37,7 +37,7 @@ export interface ExploreLine {
   readonly merchantId: string | null;
   readonly personId: string | null;
   readonly eventId: string | null;
-  readonly accountId: string;
+  readonly accountId: string | null;
   readonly business: boolean;
   /** Counts in household spending. */
   readonly spending: boolean;

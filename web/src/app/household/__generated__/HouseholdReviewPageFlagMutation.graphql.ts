@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<cced95fab6e1641f52b052354e1595ed>>
+ * @generated SignedSource<<c3cbe9cb1a61ae5036755dac60dc2d46>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -20,7 +20,7 @@ export type HouseholdReviewPageFlagMutation$variables = {
 };
 export type HouseholdReviewPageFlagMutation$data = {
   readonly flagHouseholdFollowUp: ReadonlyArray<{
-    readonly accountId: string;
+    readonly accountId: string | null | undefined;
     readonly amountCents: number;
     readonly audCents: number | null | undefined;
     readonly balanceAfterCents: number | null | undefined;

@@ -14,6 +14,7 @@ import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import {
+  accountLabel,
   daysInclusive,
   isoDaysAgo,
   KIND_LABELS,
@@ -178,7 +179,7 @@ function valueLabel(d: Dimension, value: string, names: Names): string {
       event: "No event (baseline)",
       merchant: "No merchant",
       person: "The household",
-      account: "",
+      account: "Account not known",
     }[d];
   }
   switch (d) {
@@ -577,7 +578,7 @@ function toLine(l: ApiLine): ExploreLine {
     merchantId: l.merchantId ?? null,
     personId: l.beneficiaryPersonId ?? null,
     eventId: l.eventId ?? null,
-    accountId: l.transaction.accountId,
+    accountId: l.transaction.accountId ?? null,
     business: l.business,
     spending: l.spending,
   };
@@ -1047,7 +1048,7 @@ function Content({
           </Panel>
           <Panel title="Accounts">
             <RankedBars
-              rows={rowsFor("account", (l) => l.accountId, "")}
+              rows={rowsFor("account", (l) => l.accountId, "Account not known")}
               selected={filters.account}
               onSelect={toggle("account")}
               empty="Nothing in this selection."
@@ -1310,7 +1311,7 @@ function Content({
                           )}
                         </td>
                         <td className={td}>
-                          {names.account.get(l.accountId) ?? l.accountId}
+                          {accountLabel(names.account, l.accountId)}
                         </td>
                         <td className={td}>
                           {l.category

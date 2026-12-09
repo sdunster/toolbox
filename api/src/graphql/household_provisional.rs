@@ -19,14 +19,16 @@ use super::household::{
 #[derive(InputObject, Clone, Debug)]
 pub struct HouseholdProvisionalInput {
     /// The account it was paid from — where its bank transaction is
-    /// expected to turn up.
-    pub account_id: ID,
+    /// expected to turn up. Leave it out when that isn't known: candidates
+    /// are then looked for in every account, and matching it to its bank
+    /// transaction settles the account.
+    pub account_id: Option<ID>,
     /// `YYYY-MM-DD`, the day of the purchase.
     pub date: String,
     /// Signed from the account's side: a purchase is negative, a refund
     /// positive.
     pub amount_cents: i64,
-    /// Defaults to the account's currency.
+    /// Defaults to the account's currency; required without `accountId`.
     pub currency: Option<String>,
     /// What it was, in a few words — usually the merchant as the receipt
     /// names it (at most 200 characters).
@@ -62,7 +64,8 @@ pub struct HouseholdProvisionalItem {
     /// Its account's imports have gone a week or more past it and it is
     /// still unmatched: its bank transaction is probably there under
     /// another amount or date (and counted twice), or it never reached
-    /// the account.
+    /// the account. Without an account: every open account in its currency
+    /// has been imported that far.
     pub stale: bool,
     /// Imported transactions that could be its bank side — the same
     /// amount, within a week — closest first.
@@ -140,10 +143,26 @@ pub(super) async fn waiting<A: App + HasDb>(
         return Ok(Vec::new());
     }
     let covered = covered_through(app, &instance.id).await?;
+    let accounts = if open.iter().any(|t| t.account_id.is_none()) {
+        app.db()
+            .list_household_accounts_by_instance(&instance.id)
+            .await?
+    } else {
+        Vec::new()
+    };
     Ok(open
         .into_iter()
         .map(|t| {
-            let stale = provisional::is_stale(&t, covered.get(&t.account_id).map(String::as_str));
+            let through = match &t.account_id {
+                Some(a) => covered.get(a).map(String::as_str),
+                None => provisional::covered_through_any(
+                    &t,
+                    accounts
+                        .iter()
+                        .map(|a| (a, covered.get(&a.id).map(String::as_str))),
+                ),
+            };
+            let stale = provisional::is_stale(&t, through);
             (t, stale)
         })
         .collect())
@@ -214,7 +233,7 @@ pub(super) async fn suggestions_for_account<A: App + HasDb>(
     let bank: Vec<db::HouseholdTxn> = bank_txns_near(app, &account.instance_id, &open)
         .await?
         .into_iter()
-        .filter(|t| t.account_id == account.id)
+        .filter(|t| t.account_id.as_deref() == Some(account.id.as_str()))
         .collect();
     Ok(provisional::suggest(&open, &bank)
         .into_iter()
@@ -258,11 +277,15 @@ pub async fn create<A: App + HasDb>(
     create_anyway: bool,
 ) -> Result<HouseholdProvisionalCreateResult> {
     let instance = hh::household_instance(app, instance_id).await?;
-    let account = hh::instance_account(app, &instance.id, input.account_id.as_str()).await?;
+    let account = match &input.account_id {
+        Some(a) => Some(hh::instance_account(app, &instance.id, a.as_str()).await?),
+        None => None,
+    };
     let user_id = hh::caller_user_id(ctx);
     let mut txn = provisional::build(
         &crate::dynamodb::new_id(),
-        &account,
+        &instance.id,
+        account.as_ref(),
         &provisional::RawProvisional {
             date: &input.date,
             amount_cents: input.amount_cents,

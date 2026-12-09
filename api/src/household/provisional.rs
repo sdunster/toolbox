@@ -38,7 +38,7 @@ pub struct RawProvisional<'a> {
     pub date: &'a str,
     /// Signed from the account's side: a purchase is negative.
     pub amount_cents: i64,
-    /// Defaults to the account's.
+    /// Defaults to the account's; required when no account is given.
     pub currency: Option<&'a str>,
     pub description: &'a str,
     pub source_ref: Option<&'a str>,
@@ -53,11 +53,14 @@ fn text(raw: &str, field: &str, max: usize) -> Result<Option<String>, String> {
 }
 
 /// Check a provisional transaction and build its row (not yet enriched).
-/// `today` (`YYYY-MM-DD`) bounds the date: a receipt is never from the
-/// future, bar a day's slack for time zones.
+/// `account` is where its bank transaction is expected, `None` when that
+/// isn't known (matching it settles it). `today` (`YYYY-MM-DD`) bounds the
+/// date: a receipt is never from the future, bar a day's slack for time
+/// zones.
 pub fn build(
     id: &str,
-    account: &HouseholdAccount,
+    instance_id: &str,
+    account: Option<&HouseholdAccount>,
     raw: &RawProvisional<'_>,
     created_by_user_id: Option<&str>,
     now: u64,
@@ -67,11 +70,12 @@ pub fn build(
     if finance::report::days_between(today, &date) > 1 {
         return Err(format!("{date} is in the future"));
     }
-    if account
-        .fields
-        .closed_on
-        .as_deref()
-        .is_some_and(|closed| closed < date.as_str())
+    if let Some(account) = account
+        && account
+            .fields
+            .closed_on
+            .as_deref()
+            .is_some_and(|closed| closed < date.as_str())
     {
         return Err(format!(
             "account {} was closed before {date}",
@@ -89,7 +93,10 @@ pub fn build(
             crate::db::validate_currency_code(&c)?;
             c
         }
-        None => account.fields.currency.clone(),
+        None => match account {
+            Some(a) => a.fields.currency.clone(),
+            None => return Err("currency is required when no account is given".into()),
+        },
     };
     let description = text(raw.description, "description", MAX_DESCRIPTION_LEN)?
         .ok_or_else(|| "description cannot be empty".to_string())?;
@@ -99,8 +106,8 @@ pub fn build(
     };
     Ok(HouseholdTxn {
         id: id.to_string(),
-        instance_id: account.instance_id.clone(),
-        account_id: account.id.clone(),
+        instance_id: instance_id.to_string(),
+        account_id: account.map(|a| a.id.clone()),
         // After the day's imported rows (`#0001`…), and unique.
         posted_key: format!("{date}#m{id}"),
         posted_date: date,
@@ -152,7 +159,8 @@ pub fn is_matchable(bank: &HouseholdTxn) -> bool {
 /// How good a candidate pair is; smaller is better.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Closeness {
-    /// The provisional one named another account.
+    /// The provisional one named another account (never set when it named
+    /// none: every account is as likely).
     pub other_account: bool,
     pub days_apart: i64,
 }
@@ -172,7 +180,10 @@ pub fn closeness(provisional: &HouseholdTxn, bank: &HouseholdTxn) -> Option<Clos
     let days_apart =
         finance::report::days_between(&provisional.posted_date, &bank.posted_date).abs();
     (days_apart <= MATCH_WINDOW_DAYS).then_some(Closeness {
-        other_account: bank.account_id != provisional.account_id,
+        other_account: provisional
+            .account_id
+            .as_ref()
+            .is_some_and(|a| bank.account_id.as_ref() != Some(a)),
         days_apart,
     })
 }
@@ -226,12 +237,41 @@ pub fn suggest(provisionals: &[HouseholdTxn], bank: &[HouseholdTxn]) -> Vec<(usi
 /// imports of its account are complete through `covered_through`
 /// (`YYYY-MM-DD`), which is [`STALE_AFTER_DAYS`] or more past it, and it is
 /// still unmatched — so it is probably being counted twice, or never
-/// reached the account.
+/// reached the account. For one with no account, `covered_through` is how
+/// far every account it could be in is covered ([`covered_through_any`]).
 pub fn is_stale(provisional: &HouseholdTxn, covered_through: Option<&str>) -> bool {
     provisional.is_provisional()
         && covered_through.is_some_and(|through| {
             finance::report::days_between(&provisional.posted_date, through) >= STALE_AFTER_DAYS
         })
+}
+
+/// How far the imports reach of every account an account-less provisional
+/// transaction could have been paid from — the open accounts in its
+/// currency, given as `(account, covered through)` — which is the earliest
+/// of them: it is only stale once none of them could still be hiding its
+/// bank side. `None` when any of them has no imports, or there are none.
+pub fn covered_through_any<'a>(
+    provisional: &HouseholdTxn,
+    accounts: impl IntoIterator<Item = (&'a HouseholdAccount, Option<&'a str>)>,
+) -> Option<&'a str> {
+    let mut earliest: Option<&str> = None;
+    let mut any = false;
+    for (account, covered) in accounts {
+        if account.fields.currency != provisional.currency
+            || account
+                .fields
+                .closed_on
+                .as_deref()
+                .is_some_and(|closed| closed < provisional.posted_date.as_str())
+        {
+            continue;
+        }
+        any = true;
+        let covered = covered?;
+        earliest = Some(earliest.map_or(covered, |e| e.min(covered)));
+    }
+    if any { earliest } else { None }
 }
 
 /// What [`merge`] made of a pair.
@@ -498,7 +538,8 @@ mod tests {
     fn provisional(id: &str, date: &str, amount: i64) -> HouseholdTxn {
         build(
             id,
-            &account(),
+            "i1",
+            Some(&account()),
             &raw(date, amount),
             Some("u1"),
             100,
@@ -510,7 +551,7 @@ mod tests {
     fn bank(id: &str, account: &str, date: &str, amount: i64) -> HouseholdTxn {
         HouseholdTxn {
             id: id.into(),
-            account_id: account.into(),
+            account_id: Some(account.into()),
             posted_date: date.into(),
             posted_key: format!("{date}#0001"),
             amount_cents: amount,
@@ -552,7 +593,16 @@ mod tests {
         assert_eq!(t.key_id(), provisional("p2", "2026-01-11", -1).key_id());
         let mut anonymous = raw("2026-01-10", -3300);
         anonymous.source_ref = None;
-        let a = build("p3", &account(), &anonymous, None, 0, "2026-02-01").unwrap();
+        let a = build(
+            "p3",
+            "i1",
+            Some(&account()),
+            &anonymous,
+            None,
+            0,
+            "2026-02-01",
+        )
+        .unwrap();
         assert_eq!(a.key_id(), "i1#manual#id#p3");
 
         let a = account();
@@ -562,17 +612,17 @@ mod tests {
             raw("2026-01-10", 0),
         ] {
             assert!(
-                build("p", &a, &bad, None, 0, "2026-02-01").is_err(),
+                build("p", "i1", Some(&a), &bad, None, 0, "2026-02-01").is_err(),
                 "{bad:?}"
             );
         }
         let mut blank = raw("2026-01-10", -3300);
         blank.description = "  ";
-        assert!(build("p", &a, &blank, None, 0, "2026-02-01").is_err());
+        assert!(build("p", "i1", Some(&a), &blank, None, 0, "2026-02-01").is_err());
         let mut usd = raw("2026-01-10", -3300);
         usd.currency = Some("usd");
         assert_eq!(
-            build("p", &a, &usd, None, 0, "2026-02-01")
+            build("p", "i1", Some(&a), &usd, None, 0, "2026-02-01")
                 .unwrap()
                 .currency,
             "USD"
@@ -582,7 +632,8 @@ mod tests {
         assert!(
             build(
                 "p",
-                &closed,
+                "i1",
+                Some(&closed),
                 &raw("2026-01-10", -3300),
                 None,
                 0,
@@ -590,6 +641,65 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_provisional_row_may_name_no_account() {
+        let mut r = raw("2026-01-10", -3300);
+        // Without an account there is no currency to default to.
+        assert!(
+            build("p", "i1", None, &r, None, 0, "2026-02-01")
+                .unwrap_err()
+                .contains("currency")
+        );
+        r.currency = Some("aud");
+        let t = build("p", "i1", None, &r, None, 0, "2026-02-01").unwrap();
+        assert_eq!(t.account_id, None);
+        assert_eq!(t.instance_id, "i1");
+        assert_eq!(t.currency, "AUD");
+        assert!(t.is_provisional());
+        // Every account is as likely: candidates are ranked by date alone.
+        let rows = [
+            bank("b1", "a1", "2026-01-12", -3300),
+            bank("b2", "a2", "2026-01-11", -3300),
+        ];
+        assert_eq!(candidates(&t, &rows), vec![1, 0]);
+        assert!(check_pair(&t, &rows[0], false).is_ok());
+    }
+
+    #[test]
+    fn an_account_less_one_is_stale_only_once_every_account_is_past_it() {
+        let mut r = raw("2026-01-10", -3300);
+        r.currency = Some("AUD");
+        let t = build("p", "i1", None, &r, None, 0, "2026-02-01").unwrap();
+        let a1 = account();
+        let mut a2 = account();
+        a2.id = "a2".into();
+        let mut usd = account();
+        usd.id = "a3".into();
+        usd.fields.currency = "USD".into();
+        let mut closed = account();
+        closed.id = "a4".into();
+        closed.fields.closed_on = Some("2025-12-31".into());
+        // The earliest of the accounts it could be in; another currency's
+        // and one closed before it don't count.
+        let through = covered_through_any(
+            &t,
+            [
+                (&a1, Some("2026-01-20")),
+                (&a2, Some("2026-01-17")),
+                (&usd, None),
+                (&closed, None),
+            ],
+        );
+        assert_eq!(through, Some("2026-01-17"));
+        assert!(is_stale(&t, through));
+        // One with no imports could still be hiding it.
+        assert_eq!(
+            covered_through_any(&t, [(&a1, Some("2026-01-20")), (&a2, None)]),
+            None
+        );
+        assert_eq!(covered_through_any(&t, [(&usd, Some("2026-03-01"))]), None);
     }
 
     #[test]

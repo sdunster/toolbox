@@ -562,10 +562,14 @@ impl TryInto<db::HouseholdTxn> for Item {
             id: self.id()?,
             instance_id: s("instance_id")?,
             // A manual transaction keeps its account out of the account
-            // index, under another name (`db::ManualTxn`).
+            // index, under another name (`db::ManualTxn`) — and may have
+            // none. An imported one always has one.
             account_id: match self.string_field("account_id")? {
-                Some(a) => a,
-                None => s("expected_account_id")?,
+                Some(a) => Some(a),
+                None if self.string_field("origin")?.is_some() => {
+                    self.string_field("expected_account_id")?
+                }
+                None => return Err(need("account_id").into()),
             },
             posted_date: s("posted_date")?,
             posted_key: s("posted_key")?,
@@ -1933,7 +1937,7 @@ fn household_conflict_item(c: &db::HouseholdConflict) -> HashMap<String, Attribu
 }
 
 /// A `household_txn` row. Optional attributes are omitted when absent.
-fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
+fn household_txn_item(t: &db::HouseholdTxn) -> db::Result<HashMap<String, AttributeValue>> {
     let str_ = |v: &str| AttributeValue::S(v.to_string());
     let num = |v: i64| AttributeValue::N(v.to_string());
     let mut item = HashMap::from([
@@ -1948,7 +1952,10 @@ fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
     match &t.manual {
         // An imported transaction: the bank's facts and where they came from.
         None => {
-            item.insert("account_id".to_string(), str_(&t.account_id));
+            let account_id = t.account_id.as_deref().ok_or_else(|| {
+                db::Error::Infrastructure(format!("imported transaction {} has no account", t.id))
+            })?;
+            item.insert("account_id".to_string(), str_(account_id));
             item.insert("fingerprint".to_string(), str_(&t.fingerprint));
             item.insert(
                 "fingerprint_version".to_string(),
@@ -1958,11 +1965,14 @@ fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
             item.insert("batch_id".to_string(), str_(&t.batch_id));
             item.insert("line_no".to_string(), num(t.line_no.into()));
         }
-        // A manual one: its account under `expected_account_id`, so it is in
-        // no account's index, and `provisional_key` while it is open.
+        // A manual one: its account (if it has one) under
+        // `expected_account_id`, so it is in no account's index, and
+        // `provisional_key` while it is open.
         Some(m) => {
             item.insert("origin".to_string(), str_("manual"));
-            item.insert("expected_account_id".to_string(), str_(&t.account_id));
+            if let Some(a) = &t.account_id {
+                item.insert("expected_account_id".to_string(), str_(a));
+            }
             if t.superseded_at.is_none() {
                 item.insert("provisional_key".to_string(), str_(&t.posted_key));
             }
@@ -2010,7 +2020,7 @@ fn household_txn_item(t: &db::HouseholdTxn) -> HashMap<String, AttributeValue> {
     if let Some(end) = spread_end(&t.enrichment) {
         item.insert("spread_end".to_string(), str_(&end));
     }
-    item
+    Ok(item)
 }
 
 /// A receipt's details as `(name, placeholder, value)` for a full replace:
@@ -5015,7 +5025,7 @@ impl db::Handler for Handler {
         for t in txns {
             let put_txn = Put::builder()
                 .table_name(self.table_name("household_txn"))
-                .set_item(Some(household_txn_item(t)))
+                .set_item(Some(household_txn_item(t)?))
                 .condition_expression("attribute_not_exists(id)")
                 .build()
                 .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
@@ -5176,7 +5186,7 @@ impl db::Handler for Handler {
         for t in insert {
             let put_txn = Put::builder()
                 .table_name(self.table_name("household_txn"))
-                .set_item(Some(household_txn_item(t)))
+                .set_item(Some(household_txn_item(t)?))
                 .condition_expression("attribute_not_exists(id)")
                 .build()
                 .map_err(|e| db::Error::Infrastructure(e.to_string()))?;

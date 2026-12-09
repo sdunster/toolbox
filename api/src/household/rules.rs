@@ -151,7 +151,9 @@ pub fn matches(m: &RuleMatch, txn: &HouseholdTxn) -> bool {
             .is_none_or(|d| txn.description_norm.contains(d))
         && same(&m.bank_txn_type, &txn.bank_txn_type)
         && same(&m.bank_category, &txn.bank_category)
-        && m.account_id.as_deref().is_none_or(|a| a == txn.account_id)
+        && m.account_id
+            .as_deref()
+            .is_none_or(|a| txn.account_id.as_deref() == Some(a))
         && m.amount_min_cents.is_none_or(|min| txn.amount_cents >= min)
         && m.amount_max_cents.is_none_or(|max| txn.amount_cents <= max)
 }
@@ -222,7 +224,7 @@ mod tests {
         HouseholdTxn {
             id: "t".into(),
             instance_id: "i".into(),
-            account_id: "acct".into(),
+            account_id: Some("acct".into()),
             posted_date: "2026-01-09".into(),
             posted_key: "2026-01-09#0000".into(),
             amount_cents: amount,

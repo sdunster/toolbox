@@ -1086,7 +1086,10 @@ impl HouseholdRawRow {
 pub struct HouseholdTxn {
     pub id: String,
     pub instance_id: String,
-    pub account_id: String,
+    /// Always set on an imported transaction. On a provisional one, the
+    /// account it is expected to be paid from — `None` when whoever entered
+    /// it didn't know which; matching it to its bank side settles that.
+    pub account_id: Option<String>,
     /// `YYYY-MM-DD`.
     pub posted_date: String,
     /// `{posted_date}#{seq:04}` — the sort key of both listing GSIs; `seq`
@@ -1549,7 +1552,9 @@ impl HouseholdTxn {
             Some(m) => ManualTxn::key_id(&self.instance_id, m.source_ref.as_deref(), &self.id),
             None => format!(
                 "{}#fp#{}#{}",
-                self.account_id, self.fingerprint, self.occurrence_idx
+                self.account_id.as_deref().unwrap_or_default(),
+                self.fingerprint,
+                self.occurrence_idx
             ),
         }
     }
@@ -1566,7 +1571,8 @@ impl HouseholdTxn {
 /// like an imported one, so enrichment, splits, spreads and reports treat
 /// it the same — but it is **not a fact from a bank**: it has no
 /// fingerprint, batch or balance, and it is stored under
-/// `expected_account_id` rather than `account_id`, which keeps it out of
+/// `expected_account_id` (absent when no account was given) rather than
+/// `account_id`, which keeps it out of
 /// `account_id-posted_key-index` and so out of everything that reasons
 /// about what a bank said (overlap, reconciliation, balance checks). While
 /// open it carries `provisional_key`, the sparse

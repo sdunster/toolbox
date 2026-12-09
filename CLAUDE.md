@@ -1075,6 +1075,13 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       `provisional`/`staleProvisional` on the review queue, `HouseholdTransaction.provisional`.
       One is `stale` once its account's imports reach `STALE_AFTER_DAYS` (7) past it: its bank
       side is probably there unmatched, and the purchase counted twice.
+    - **Its account is optional.** Given when the receipt or the user says which card paid;
+      left out when nobody knows (then `currency` is required — there is no account to take it
+      from). Nothing is guessed: candidates are looked for in every account, unranked by
+      account, and **matching is what settles the account** — the imported row is kept, with
+      its own. One with no account is `stale` only once every open account in its currency
+      has been imported past it (`provisional::covered_through_any`). `HouseholdTransaction.accountId`
+      is therefore nullable, but only ever `null` on a manual row.
     - **Matching (`matchHouseholdProvisionalTransaction`) keeps the imported row** — the
       bank's fact, with the identity later imports compare against, and **its posted date and
       amount**. One `TransactWriteItems` (`match_household_provisional`): the imported row's

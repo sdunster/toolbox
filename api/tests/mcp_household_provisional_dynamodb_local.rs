@@ -205,6 +205,67 @@ async fn a_purchase_is_entered_from_its_receipt_and_counted() {
 }
 
 #[tokio::test]
+async fn a_purchase_may_be_entered_without_its_account() {
+    let Some(w) = world("prov-no-account").await else {
+        return;
+    };
+    let enter = |currency: Option<&str>| {
+        let mut args = json!({"date": "2026-01-11", "amountCents": -3300,
+               "description": "Bunnings Warehouse", "verbose": true,
+               "enrichment": {"kind": "SPEND"}, "confidence": 90});
+        if let Some(c) = currency {
+            args["currency"] = json!(c);
+        }
+        w.call("create_household_provisional_transaction", args)
+    };
+    // Without an account there is no currency to default to.
+    let refused = enter(None).await.unwrap_err();
+    assert!(refused.contains("currency"), "{refused}");
+    let r = enter(Some("AUD")).await.unwrap()["result"].clone();
+    assert_eq!(r["created"], true);
+    let p = r["transaction"]["id"].as_str().unwrap().to_string();
+    assert_eq!(r["transaction"]["accountId"], Value::Null);
+    assert_eq!(r["transaction"]["provisional"], true);
+
+    // Counted, but in no account's listing.
+    assert_eq!(w.summary().await["provisionalSpendCents"], 3300);
+    let listed = w
+        .call(
+            "list_household_transactions",
+            json!({"accountId": w.account, "from": "2026-01-01", "to": "2026-01-31"}),
+        )
+        .await
+        .unwrap();
+    assert!(listed["transactions"].as_array().unwrap().is_empty());
+
+    // Importing any account suggests it; matching gives it that account.
+    let imported = w.import().await;
+    let suggestions = imported["provisionalSuggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0]["provisional"]["id"], p);
+    let bank = suggestions[0]["transaction"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let waiting = w
+        .call("list_household_provisional_transactions", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(waiting["provisional"][0]["candidates"][0]["id"], bank);
+    let m = w
+        .call(
+            "match_household_provisional_transaction",
+            json!({"provisionalTxnId": p, "txnId": bank, "confidence": 95, "verbose": true}),
+        )
+        .await
+        .unwrap()["result"]
+        .clone();
+    assert_eq!(m["changed"], true);
+    assert_eq!(m["transaction"]["accountId"], w.account);
+    assert_eq!(w.summary().await["provisionalCount"], 0);
+}
+
+#[tokio::test]
 async fn it_is_matched_to_its_bank_transaction_and_counted_once() {
     let Some(w) = world("prov-match").await else {
         return;

@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<50f941fad84950fbbbcba624fa4b57c5>>
+ * @generated SignedSource<<67c36fbd1121bad328bcef669076ab4f>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -15,7 +15,7 @@ export type HouseholdFinanceLinkKind = "EXPENSE" | "INVOICE_PAYMENT" | "%future 
 export type HouseholdTxnKind = "FEE" | "INCOME" | "INTEREST" | "INVESTMENT" | "NOTICE" | "REFUND" | "SPEND" | "TAX" | "TRANSFER" | "%future added value";
 import { FragmentRefs } from "relay-runtime";
 export type HouseholdReviewTxn_txn$data = {
-  readonly accountId: string;
+  readonly accountId: string | null | undefined;
   readonly amountCents: number;
   readonly audCents: number | null | undefined;
   readonly balanceAfterCents: number | null | undefined;

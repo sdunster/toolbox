@@ -49,7 +49,10 @@ pub fn catalogue() -> Vec<Value> {
                 back as `candidates` - attach the receipt to the right one instead, and \
                 pass `createAnyway: true` only if none of them is this purchase. \
                 `amountCents` is signed from the account's side: NEGATIVE for a purchase. \
-                Give `sourceRef` (the email's Message-ID, the receipt or order number) \
+                Give `accountId` when the receipt or the user says which card or account \
+                paid; when nobody knows, leave it out and give `currency` - candidates are \
+                then looked for in every account, and matching it later settles the \
+                account. Don't guess one. Give `sourceRef` (the email's Message-ID, the receipt or order number) \
                 whenever there is one: entering the same one again returns the first \
                 (`alreadyExists`) instead of a duplicate. `enrichment` is recorded as an AI \
                 proposal with your `confidence`. Any member. Sends no email.",
@@ -59,13 +62,13 @@ pub fn catalogue() -> Vec<Value> {
                     "instanceId": { "type": "string" },
                     "accountId": { "type": "string", "description": "The account it was paid \
                         from (list_household_accounts) - where its bank transaction will \
-                        turn up." },
+                        turn up. Optional: leave it out when it isn't known." },
                     "date": { "type": "string", "description": "YYYY-MM-DD, the day of the \
                         purchase." },
                     "amountCents": { "type": "integer", "description": "Signed: negative for \
                         a purchase, positive for money back." },
                     "currency": { "type": "string", "description": "ISO code; defaults to \
-                        the account's." },
+                        the account's. Required without `accountId`." },
                     "description": { "type": "string", "description": "What it was - usually \
                         the merchant as the receipt names it. At most 200 characters." },
                     "sourceRef": { "type": "string", "description": "What it was entered \
@@ -77,7 +80,7 @@ pub fn catalogue() -> Vec<Value> {
                     "createAnyway": { "type": "boolean", "default": false },
                     "verbose": verbose_prop(),
                 },
-                "required": ["instanceId", "accountId", "date", "amountCents", "description"],
+                "required": ["instanceId", "date", "amountCents", "description"],
             },
             "outputSchema": wrap("result", json!({ "type": "object", "properties": {
                 "transaction": { "type": ["object", "null"], "description": "null when \
@@ -97,8 +100,9 @@ pub fn catalogue() -> Vec<Value> {
             "description": "The provisional transactions of a HOUSEHOLD instance still \
                 waiting for their bank transaction, oldest first. Each has `candidates` - \
                 imported transactions of the same amount within a week, closest first - \
-                and `stale`: its account's imports have gone a week past it and it is \
-                still unmatched, so its bank transaction is probably there under another \
+                and `stale`: its account's imports (for one with no account, every \
+                account's in its currency) have gone a week past it and it is still \
+                unmatched, so its bank transaction is probably there under another \
                 amount or date (and the purchase is being counted twice) or it never \
                 reached the account. For each: match it \
                 (match_household_provisional_transaction), or ask the user whether to void \
@@ -259,7 +263,7 @@ where
             let vars = json!({
                 "instanceId": instance_id,
                 "input": {
-                    "accountId": need!("accountId"),
+                    "accountId": string_arg(arguments, "accountId"),
                     "date": need!("date"),
                     "amountCents": amount,
                     "currency": string_arg(arguments, "currency"),

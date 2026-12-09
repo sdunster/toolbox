@@ -721,7 +721,10 @@ pub struct HouseholdImportResult {
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdTransaction {
     pub id: ID,
-    pub account_id: ID,
+    /// Always set on an imported transaction. On a provisional one, the
+    /// account it is expected to be paid from — `null` when that wasn't
+    /// known; matching it to its bank transaction settles it.
+    pub account_id: Option<ID>,
     /// `YYYY-MM-DD`.
     pub posted_date: String,
     /// Signed from the account's perspective (a purchase is negative), in
@@ -795,7 +798,7 @@ impl From<db::HouseholdTxn> for HouseholdTransaction {
         let provisional = t.is_provisional();
         Self {
             id: ID(t.id),
-            account_id: ID(t.account_id),
+            account_id: t.account_id.map(ID),
             posted_date: t.posted_date,
             amount_cents: t.amount_cents,
             currency: t.currency,
@@ -987,7 +990,9 @@ pub(super) async fn open_provisionals<A: App + HasDb>(
         .list_household_provisional_txns(instance_id)
         .await?
         .into_iter()
-        .filter(|t| t.is_provisional() && account_id.is_none_or(|a| t.account_id == a))
+        .filter(|t| {
+            t.is_provisional() && account_id.is_none_or(|a| t.account_id.as_deref() == Some(a))
+        })
         .collect())
 }
 
@@ -1033,7 +1038,7 @@ async fn report_txns<A: App + HasDb>(
         .await?
         .into_iter()
         .filter(|t| t.superseded_at.is_none() && !have.contains(&t.id))
-        .filter(|t| account_id.is_none_or(|a| t.account_id == a))
+        .filter(|t| account_id.is_none_or(|a| t.account_id.as_deref() == Some(a)))
         // The index says where each ends; this is where it starts.
         .filter(|t| {
             household::spread::bounds(&t.enrichment).is_some_and(|(start, _)| start.as_str() <= to)

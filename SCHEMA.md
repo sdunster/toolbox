@@ -799,7 +799,9 @@ were posted, and checks where each starts from the row itself.
 - `origin` (S) = `manual`; absent on an imported row.
 - `expected_account_id` (S) **instead of `account_id`**, so the row is in no account's index and
   nothing that reasons about what a bank said (overlap, reconciliation neighbours, balance checks)
-  can see it. Hydration reads either into the same field.
+  can see it. Hydration reads either into the same field. **Optional**: absent when whoever
+  entered it didn't know which account paid (matching it settles that); an imported row without
+  `account_id` fails hydration.
 - No `fingerprint`, `fingerprint_version`, `occurrence_idx`, `batch_id`, `line_no` or
   `balance_after_cents`. `posted_key` is `{date}#m{id}` (after the day's imported rows).
 - `provisional_key` (S) = `posted_key`, present **only while it is open**; `REMOVE`d by a match or

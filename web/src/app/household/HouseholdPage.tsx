@@ -8,6 +8,7 @@ import { RequireInstanceKind } from "../RequireInstanceKind";
 import { Link } from "react-router";
 import { formatCents } from "../../lib/money";
 import {
+  accountLabel,
   audEquivalentCents,
   exactAudCents,
   EXACT_AUD_HINT,
@@ -813,7 +814,9 @@ function Content({ instanceId }: { instanceId: string }) {
                     <td className={`${td} whitespace-nowrap`}>
                       {t.postedDate}
                     </td>
-                    <td className={td}>{accountName.get(t.accountId)}</td>
+                    <td className={td}>
+                      {accountLabel(accountName, t.accountId)}
+                    </td>
                     <td className={td}>
                       <Link to={txnPath(t.id)} className={link}>
                         {t.description}

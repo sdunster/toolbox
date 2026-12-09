@@ -33,7 +33,12 @@ import TextInput from "../../components/ui/TextInput";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
-import { FIELD_LABELS, isoDaysAgo, txnPath } from "../../lib/household";
+import {
+  accountLabel,
+  FIELD_LABELS,
+  isoDaysAgo,
+  txnPath,
+} from "../../lib/household";
 import {
   chunks,
   groupForReview,
@@ -305,7 +310,7 @@ function TxnTable({
                   </td>
                   <td className={`${td} whitespace-nowrap`}>{t.postedDate}</td>
                   <td className={`${td} whitespace-nowrap`}>
-                    {names.account.get(t.accountId) ?? t.accountId}
+                    {accountLabel(names.account, t.accountId)}
                   </td>
                   <td className={td}>
                     <Link to={txnPath(t.id)} className={txnLink}>

@@ -14,6 +14,7 @@ import { RequireInstanceKind } from "../RequireInstanceKind";
 import { HouseholdReceiptList } from "./HouseholdReceiptList";
 import { formatCents } from "../../lib/money";
 import {
+  accountLabel,
   audEquivalentCents,
   exactAudCents,
   daysInclusive,
@@ -251,7 +252,7 @@ function LinkedTransactions({
             <span className="text-ink-muted">{label}: </span>
             {t ? (
               <Link to={txnPath(id)} className={linkClass}>
-                {t.postedDate} · {accountName.get(t.accountId) ?? t.accountId} ·{" "}
+                {t.postedDate} · {accountLabel(accountName, t.accountId)} ·{" "}
                 {money(t.amountCents, t.currency)} · {t.description}
               </Link>
             ) : (
@@ -430,7 +431,7 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
           {t.description}
         </h1>
         <p className="text-sm text-ink-muted">
-          {t.postedDate} · {account.get(t.accountId) ?? t.accountId} ·{" "}
+          {t.postedDate} · {accountLabel(account, t.accountId)} ·{" "}
           <span className="font-mono text-ink">
             {money(t.amountCents, t.currency)}
           </span>
@@ -453,7 +454,7 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
         <Facts
           rows={[
             ["Date", t.postedDate],
-            ["Account", account.get(t.accountId) ?? t.accountId],
+            ["Account", accountLabel(account, t.accountId)],
             ["Amount", money(t.amountCents, t.currency)],
             [
               "In AUD",

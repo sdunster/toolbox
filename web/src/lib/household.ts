@@ -26,6 +26,19 @@ export function sourceLabel(source: string): string {
   return SOURCE_LABELS[source] ?? source.toLowerCase();
 }
 
+/**
+ * A transaction's account by name. Only a provisional transaction can have
+ * none — entered before anyone knew which account paid — until it is
+ * matched to its bank transaction.
+ */
+export function accountLabel(
+  names: ReadonlyMap<string, string>,
+  accountId: string | null | undefined,
+): string {
+  if (accountId == null) return "Account not known";
+  return names.get(accountId) ?? accountId;
+}
+
 /** `/app/household/txn/{id}` — one transaction, everything known about it. */
 export function txnPath(id: string): string {
   return `/app/household/txn/${encodeURIComponent(id)}`;

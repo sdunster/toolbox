@@ -1830,9 +1830,11 @@ A purchase entered from its receipt.
 input HouseholdProvisionalInput {
 	"""
 	The account it was paid from — where its bank transaction is
-	expected to turn up.
+	expected to turn up. Leave it out when that isn't known: candidates
+	are then looked for in every account, and matching it to its bank
+	transaction settles the account.
 	"""
-	accountId: ID!
+	accountId: ID
 	"""
 	`YYYY-MM-DD`, the day of the purchase.
 	"""
@@ -1843,7 +1845,7 @@ input HouseholdProvisionalInput {
 	"""
 	amountCents: Int!
 	"""
-	Defaults to the account's currency.
+	Defaults to the account's currency; required without `accountId`.
 	"""
 	currency: String
 	"""
@@ -1868,7 +1870,8 @@ type HouseholdProvisionalItem {
 	Its account's imports have gone a week or more past it and it is
 	still unmatched: its bank transaction is probably there under
 	another amount or date (and counted twice), or it never reached
-	the account.
+	the account. Without an account: every open account in its currency
+	has been imported that far.
 	"""
 	stale: Boolean!
 	"""
@@ -2656,7 +2659,12 @@ edited.
 """
 type HouseholdTransaction {
 	id: ID!
-	accountId: ID!
+	"""
+	Always set on an imported transaction. On a provisional one, the
+	account it is expected to be paid from — `null` when that wasn't
+	known; matching it to its bank transaction settles it.
+	"""
+	accountId: ID
 	"""
 	`YYYY-MM-DD`.
 	"""

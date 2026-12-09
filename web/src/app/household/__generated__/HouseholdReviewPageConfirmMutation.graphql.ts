@@ -1,5 +1,5 @@
 /**
- * @generated SignedSource<<ee93c17de1c52e5d0c4728499a301b15>>
+ * @generated SignedSource<<fbad44f28204692e8d38120dcc96dbbd>>
  * @lightSyntaxTransform
  * @nogrep
  */
@@ -39,7 +39,7 @@ export type HouseholdReviewPageConfirmMutation$variables = {
 export type HouseholdReviewPageConfirmMutation$data = {
   readonly confirmHouseholdEnrichment: ReadonlyArray<{
     readonly transaction: {
-      readonly accountId: string;
+      readonly accountId: string | null | undefined;
       readonly amountCents: number;
       readonly audCents: number | null | undefined;
       readonly balanceAfterCents: number | null | undefined;
