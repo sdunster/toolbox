@@ -8,8 +8,9 @@
 
 /// `login_code`: 10-minute code validity.
 pub const LOGIN_CODE_EXPIRE_S: u64 = 60 * 10;
-/// `user_token`: 8-hour opaque `mtu_` session token.
-pub const USER_TOKEN_EXPIRE_S: u64 = 60 * 60 * 8;
+/// `user_token`: opaque `mtu_` session token, valid for 72 hours after its last
+/// use (each verification slides `expires_at` forward, throttled to once a minute).
+pub const USER_TOKEN_EXPIRE_S: u64 = 60 * 60 * 72;
 /// `ephemeral_state`, `kind: "submit_code"`: the public submit form's 6-digit
 /// email-verification code — same 10-minute window as `login_code`, but stored
 /// separately (see `auth::submit_code_state_id`'s doc comment for why the
@@ -61,8 +62,8 @@ mod tests {
     }
 
     #[test]
-    fn user_token_expires_in_eight_hours() {
-        assert_eq!(ExpirePolicy::UserToken.expires_at(1_000), 1_000 + 28_800);
+    fn user_token_expires_in_seventy_two_hours() {
+        assert_eq!(ExpirePolicy::UserToken.expires_at(1_000), 1_000 + 259_200);
     }
 
     #[test]

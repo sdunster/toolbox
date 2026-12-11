@@ -400,7 +400,8 @@ request with no GSI eventual-consistency window.
 
 - `user_id` (S)
 - `token_hash` (S) — sha256 of the full `mtu_{id}.{secret}` token; the token itself is never stored
-- `expires_at` (N) — 8 hours from issuance. Not the table's TTL attribute — `user_token` is a
+- `expires_at` (N) — 72 hours from issuance, pushed forward to 72 hours from now on each use
+  (throttled to once a minute). Not the table's TTL attribute — `user_token` is a
   durable table with deletion protection + PITR, not one of the three ephemeral tables, so expiry
   is enforced by application-layer comparison against `expires_at`, not by DynamoDB TTL
 
