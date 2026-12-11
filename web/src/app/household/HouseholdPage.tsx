@@ -7,15 +7,7 @@ import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { Link } from "react-router";
 import { formatCents } from "../../lib/money";
-import {
-  accountLabel,
-  audEquivalentCents,
-  exactAudCents,
-  EXACT_AUD_HINT,
-  isoDaysAgo,
-  KIND_LABELS,
-  txnPath,
-} from "../../lib/household";
+import { isoDaysAgo, transactionsPath } from "../../lib/household";
 
 const householdPageQuery = graphql`
   query HouseholdPageQuery(
@@ -23,7 +15,6 @@ const householdPageQuery = graphql`
     $fxFrom: String!
     $fxTo: String!
     $txnFrom: String!
-    $rateFrom: String!
     $eventsFrom: String!
   ) @throwOnFieldError {
     householdAccounts(instanceId: $instanceId, includeClosed: true) {
@@ -55,14 +46,6 @@ const householdPageQuery = graphql`
       date
       rate
       source
-    }
-    txnRates: householdFxRates(
-      instanceId: $instanceId
-      from: $rateFrom
-      to: $fxTo
-    ) {
-      date
-      rate
     }
     householdMerchants(instanceId: $instanceId) {
       id
@@ -198,104 +181,16 @@ const householdPageQuery = graphql`
         count
       }
     }
-    householdTransactions(instanceId: $instanceId, from: $txnFrom, to: $fxTo) {
-      id
-      accountId
-      postedDate
-      amountCents
-      currency
-      description
-      balanceAfterCents
-      bankTxnType
-      bankCategory
-      bankMerchant
-      kind
-      category
-      merchantId
-      tags
-      beneficiaryPersonId
-      business
-      eventId
-      audCents
-      transferTxnId
-      refundOfTxnId
-      refundedByTxnIds
-      splits {
-        amountCents
-        category
-      }
-      financeLink {
-        kind
-      }
-      provenance {
-        confirmed
-      }
-      followUp {
-        note
-      }
-    }
   }
 `;
 
 const link =
   "text-accent underline-offset-2 hover:underline focus-visible:underline";
 
-/**
- * What ties a transaction to others: each linked transaction a link to its
- * own page, then the split and finance link in a few words.
- */
-function TxnLinks({
-  t,
-}: {
-  t: {
-    readonly amountCents: number;
-    readonly transferTxnId: string | null | undefined;
-    readonly refundOfTxnId: string | null | undefined;
-    readonly refundedByTxnIds: readonly string[];
-    readonly splits: readonly unknown[];
-    readonly financeLink: { readonly kind: string } | null | undefined;
-  };
-}) {
-  const linked = [
-    ...(t.transferTxnId
-      ? [
-          {
-            id: t.transferTxnId,
-            label: t.amountCents < 0 ? "Transfer to" : "Transfer from",
-          },
-        ]
-      : []),
-    ...(t.refundOfTxnId ? [{ id: t.refundOfTxnId, label: "Refund of" }] : []),
-    ...t.refundedByTxnIds.map((id) => ({ id, label: "Refunded by" })),
-  ];
-  const rest = [
-    t.splits.length > 0 ? `Split ×${t.splits.length}` : null,
-    t.financeLink
-      ? t.financeLink.kind === "EXPENSE"
-        ? "Business expense"
-        : "Invoice payment"
-      : null,
-  ].filter(Boolean);
-  return (
-    <span className="flex flex-col gap-0.5">
-      {linked.map((l) => (
-        <Link
-          key={`${l.label}:${l.id}`}
-          to={txnPath(l.id)}
-          className={`${link} whitespace-nowrap`}
-        >
-          {l.label} →
-        </Link>
-      ))}
-      {rest.length > 0 && <span>{rest.join(", ")}</span>}
-    </span>
-  );
-}
-
 /** How many days of exchange rates the page lists. */
 const FX_DAYS = 30;
 
-/** How many days of transactions the page lists. */
+/** How many days the spending summary covers. */
 const TXN_DAYS = 60;
 
 /** How far back events' totals reach: the most the API reads at once. */
@@ -335,9 +230,6 @@ function Content({ instanceId }: { instanceId: string }) {
     fxFrom: isoDaysAgo(FX_DAYS),
     fxTo: isoDaysAgo(0),
     txnFrom: isoDaysAgo(TXN_DAYS),
-    // A fortnight earlier than the transactions, so the first of them has
-    // a rate on or before it.
-    rateFrom: isoDaysAgo(TXN_DAYS + 14),
     eventsFrom: isoDaysAgo(EVENT_DAYS),
   }));
   const data = useRetryableLazyLoadQuery<HouseholdPageQuery>(
@@ -350,13 +242,6 @@ function Content({ instanceId }: { instanceId: string }) {
   const accountName = new Map(
     data.householdAccounts.map((a) => [a.id, a.name] as const),
   );
-  const personName = new Map(data.householdPeople.map((p) => [p.id, p.name]));
-  const merchantName = new Map(
-    data.householdMerchants.map((m) => [m.id, m.name]),
-  );
-  const categoryLabel = new Map(
-    data.householdCategories.map((c) => [c.id, c.label]),
-  );
   const eventSpend = new Map(
     data.eventSpending.groups.map((g) => [g.key ?? "", g]),
   );
@@ -365,7 +250,12 @@ function Content({ instanceId }: { instanceId: string }) {
     <div className="flex flex-col gap-8">
       <p className="text-sm text-ink-muted">
         A read-only view of what the household MCP tools have written. Make
-        changes through an AI client connected to Toolbox.
+        changes through an AI client connected to Toolbox. Follow an account,
+        person, event or statement to its{" "}
+        <Link to={transactionsPath()} className={link}>
+          transactions
+        </Link>
+        .
       </p>
 
       <section className="flex flex-col gap-3">
@@ -390,7 +280,15 @@ function Content({ instanceId }: { instanceId: string }) {
           >
             {data.householdAccounts.map((a) => (
               <tr key={a.id} className={a.closedOn ? "opacity-60" : undefined}>
-                <td className={`${td} font-medium`}>{a.name}</td>
+                <td className={`${td} font-medium`}>
+                  <Link
+                    to={transactionsPath({ account: a.id })}
+                    className={link}
+                    title="This account's transactions"
+                  >
+                    {a.name}
+                  </Link>
+                </td>
                 <td className={td}>{a.institution}</td>
                 <td className={td}>{a.accountType}</td>
                 <td className={td}>{a.currency}</td>
@@ -419,7 +317,15 @@ function Content({ instanceId }: { instanceId: string }) {
           <Table headings={["Name", "Kind", "Archived", "Id"]}>
             {data.householdPeople.map((p) => (
               <tr key={p.id}>
-                <td className={`${td} font-medium`}>{p.name}</td>
+                <td className={`${td} font-medium`}>
+                  <Link
+                    to={transactionsPath({ person: p.id })}
+                    className={link}
+                    title="Transactions for this person"
+                  >
+                    {p.name}
+                  </Link>
+                </td>
                 <td className={td}>{p.kind}</td>
                 <td className={td}>{p.archived ? "Yes" : ""}</td>
                 <td className={`${td} font-mono text-xs text-ink-muted`}>
@@ -447,7 +353,14 @@ function Content({ instanceId }: { instanceId: string }) {
           >
             {data.householdCoverage.map((c) => (
               <tr key={c.accountId}>
-                <td className={`${td} font-medium`}>{c.accountName}</td>
+                <td className={`${td} font-medium`}>
+                  <Link
+                    to={transactionsPath({ account: c.accountId })}
+                    className={link}
+                  >
+                    {c.accountName}
+                  </Link>
+                </td>
                 <td className={td}>
                   {c.ranges.map((r) => `${r.start} – ${r.end}`).join(", ")}
                 </td>
@@ -478,7 +391,20 @@ function Content({ instanceId }: { instanceId: string }) {
                 <td className={td} title={c.detail ?? undefined}>
                   {c.kind}
                 </td>
-                <td className={td}>{c.postedDate}</td>
+                <td className={td}>
+                  {c.postedDate ? (
+                    <Link
+                      to={transactionsPath({
+                        account: c.accountId,
+                        from: c.postedDate,
+                        to: c.postedDate,
+                      })}
+                      className={link}
+                    >
+                      {c.postedDate}
+                    </Link>
+                  ) : null}
+                </td>
                 <td className={td}>
                   {c.existingTransactions
                     .map(
@@ -539,7 +465,18 @@ function Content({ instanceId }: { instanceId: string }) {
                         <span className="text-ink-muted">No description</span>
                       )}
                     </td>
-                    <td className={td}>{spent?.count ?? 0}</td>
+                    <td className={td}>
+                      <Link
+                        to={transactionsPath({
+                          event: e.id,
+                          from: isoDaysAgo(EVENT_DAYS),
+                        })}
+                        className={link}
+                        title="The transactions in this event"
+                      >
+                        {spent?.count ?? 0}
+                      </Link>
+                    </td>
                     <td className={`${td} text-right font-mono`}>
                       {formatCents(spent?.spendCents ?? 0)}
                     </td>
@@ -677,7 +614,20 @@ function Content({ instanceId }: { instanceId: string }) {
                   {new Date(b.createdAt * 1000).toLocaleString()}
                 </td>
                 <td className={td}>{accountName.get(b.accountId)}</td>
-                <td className={td}>{b.filename}</td>
+                <td className={td}>
+                  <Link
+                    to={transactionsPath({
+                      batch: b.id,
+                      account: b.accountId,
+                      from: b.rangeStart,
+                      to: b.rangeEnd,
+                    })}
+                    className={link}
+                    title="The transactions this import added"
+                  >
+                    {b.filename}
+                  </Link>
+                </td>
                 <td className={td}>
                   {b.rangeStart} – {b.rangeEnd}
                 </td>
@@ -742,7 +692,22 @@ function Content({ instanceId }: { instanceId: string }) {
           <Table headings={["Category", "Lines", "Spent"]}>
             {data.householdSpendingSummary.groups.map((g) => (
               <tr key={g.key ?? ""}>
-                <td className={td}>{g.label}</td>
+                <td className={td}>
+                  {g.key ? (
+                    <Link
+                      to={transactionsPath({
+                        category: g.key,
+                        kind: "SPEND",
+                        from: fxRange.txnFrom,
+                      })}
+                      className={link}
+                    >
+                      {g.label}
+                    </Link>
+                  ) : (
+                    g.label
+                  )}
+                </td>
                 <td className={td}>{g.count}</td>
                 <td className={`${td} text-right font-mono`}>
                   {formatCents(g.spendCents)}
@@ -750,154 +715,6 @@ function Content({ instanceId }: { instanceId: string }) {
               </tr>
             ))}
           </Table>
-        )}
-      </section>
-
-      <section className="flex flex-col gap-3">
-        <h2 className="text-lg font-semibold text-ink-strong">Transactions</h2>
-        {data.householdTransactions.length === 0 ? (
-          <p className="text-sm text-ink-muted">
-            No transactions in the last {TXN_DAYS} days.
-          </p>
-        ) : (
-          <>
-            <p className="text-sm text-ink-muted">
-              Every account, the last {TXN_DAYS} days, newest first. Follow a
-              description for everything known about that transaction; the{" "}
-              <Link to="/app/household/explore" className={link}>
-                explore page
-              </Link>{" "}
-              goes further back.
-            </p>
-            <Table
-              headings={[
-                "Date",
-                "Account",
-                "Description",
-                "Type",
-                "What it is",
-                "Links",
-                "Amount",
-                "Balance",
-              ]}
-            >
-              {[...data.householdTransactions].reverse().map((t) => {
-                // The exact AUD amount when a receipt gave one, else a
-                // rough equivalent at the day's rate.
-                const exactAud =
-                  t.currency === "AUD"
-                    ? null
-                    : exactAudCents(t.amountCents, t.audCents);
-                const aud =
-                  t.currency === "AUD"
-                    ? null
-                    : (exactAud ??
-                      audEquivalentCents(
-                        t.amountCents,
-                        t.currency,
-                        t.postedDate,
-                        data.txnRates,
-                      ));
-                const chips = [
-                  t.eventId
-                    ? `Event: ${eventName.get(t.eventId) ?? t.eventId}`
-                    : null,
-                  t.beneficiaryPersonId
-                    ? `For ${personName.get(t.beneficiaryPersonId) ?? t.beneficiaryPersonId}`
-                    : null,
-                  t.business ? "Business" : null,
-                  t.followUp ? "Flagged for follow-up" : null,
-                  ...t.tags.map((tag) => `#${tag}`),
-                ].filter((c): c is string => c !== null);
-                return (
-                  <tr key={t.id}>
-                    <td className={`${td} whitespace-nowrap`}>
-                      {t.postedDate}
-                    </td>
-                    <td className={td}>
-                      {accountLabel(accountName, t.accountId)}
-                    </td>
-                    <td className={td}>
-                      <Link to={txnPath(t.id)} className={link}>
-                        {t.description}
-                      </Link>
-                    </td>
-                    <td className={td}>
-                      {t.bankTxnType}
-                      {t.bankCategory || t.bankMerchant ? (
-                        <span className="block text-xs text-ink-muted">
-                          {[t.bankMerchant, t.bankCategory]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td
-                      className={td}
-                      title={
-                        t.provenance.length === 0
-                          ? undefined
-                          : t.provenance.every((p) => p.confirmed)
-                            ? "Confirmed"
-                            : "Not yet confirmed"
-                      }
-                    >
-                      {[
-                        t.kind ? (KIND_LABELS[t.kind] ?? t.kind) : null,
-                        t.category
-                          ? (categoryLabel.get(t.category) ?? t.category)
-                          : null,
-                        t.merchantId
-                          ? (merchantName.get(t.merchantId) ?? t.merchantId)
-                          : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                      {chips.length > 0 && (
-                        <span className="block text-xs text-ink-muted">
-                          {chips.join(" · ")}
-                        </span>
-                      )}
-                    </td>
-                    <td
-                      className={td}
-                      title={
-                        t.splits.length === 0
-                          ? undefined
-                          : t.splits
-                              .map(
-                                (p) =>
-                                  `${formatCents(p.amountCents)} ${p.category ?? ""}`,
-                              )
-                              .join("; ")
-                      }
-                    >
-                      <TxnLinks t={t} />
-                    </td>
-                    <td
-                      className={`${td} text-right font-mono whitespace-nowrap`}
-                    >
-                      {formatCents(t.amountCents)}
-                      {t.currency === "AUD" ? "" : ` ${t.currency}`}
-                      {aud !== null && (
-                        <span
-                          className="block text-xs text-ink-muted"
-                          title={exactAud === null ? undefined : EXACT_AUD_HINT}
-                        >
-                          {exactAud === null ? "≈" : "="} {formatCents(aud)} AUD
-                        </span>
-                      )}
-                    </td>
-                    <td className={`${td} text-right font-mono`}>
-                      {t.balanceAfterCents == null
-                        ? ""
-                        : formatCents(t.balanceAfterCents)}
-                    </td>
-                  </tr>
-                );
-              })}
-            </Table>
-          </>
         )}
       </section>
 
@@ -934,9 +751,8 @@ function Content({ instanceId }: { instanceId: string }) {
  * `/app/household` — the selected household instance's accounts (closed
  * ones dimmed), people (archived ones included), import coverage, open
  * conflicts and balance checks, events with what each has cost, statement
- * imports, the last two months of transactions (a foreign amount with a
- * rough AUD equivalent, each linked transaction a link) and the last month
- * of AUD/USD rates, read-only: the household
+ * imports and the last month of AUD/USD rates — each account, person,
+ * event and statement a link into the transactions list — read-only: the household
  * feature is driven through MCP, and this page exists to see what's in the
  * database.
  */

@@ -946,6 +946,27 @@ pub struct HouseholdTransactionFilter {
     pub merchant_id: Option<ID>,
     /// `true`: only those with a receipt; `false`: only those without.
     pub has_receipt: Option<bool>,
+    /// Only transactions of this kind.
+    pub kind: Option<HouseholdTxnKind>,
+    /// A category id (`food.groceries`), or a group (`food`) for every
+    /// category in it. A split transaction matches when any part does.
+    pub category: Option<String>,
+    /// Only transactions of this event (any part of a split one).
+    pub event_id: Option<ID>,
+    /// Only transactions for this person (any part of a split one).
+    pub beneficiary_person_id: Option<ID>,
+    /// Only the transactions this statement import added.
+    pub batch_id: Option<ID>,
+    /// `true`: money in only; `false`: money out only.
+    pub money_in: Option<bool>,
+    /// `true`: only those with a value still waiting for a person's yes;
+    /// `false`: only those with none.
+    pub unconfirmed: Option<bool>,
+    /// `true`: only those flagged for follow-up; `false`: only the others.
+    pub flagged: Option<bool>,
+    /// `true`: only open provisional transactions; `false`: only the
+    /// bank's.
+    pub provisional: Option<bool>,
 }
 
 /// `householdTransactions`: dated `from..=to` (at most two years), oldest
@@ -968,6 +989,18 @@ pub async fn list_transactions<A: App + HasDb>(
             f.merchant_id.as_ref().map(|m| m.as_str()),
             f.has_receipt,
         )
+        .map(|mut base| {
+            base.kind = f.kind.map(Into::into);
+            base.category = f.category.clone().filter(|c| !c.is_empty());
+            base.event_id = f.event_id.as_ref().map(|i| i.to_string());
+            base.beneficiary_person_id = f.beneficiary_person_id.as_ref().map(|i| i.to_string());
+            base.batch_id = f.batch_id.as_ref().map(|i| i.to_string());
+            base.money_in = f.money_in;
+            base.unconfirmed = f.unconfirmed;
+            base.flagged = f.flagged;
+            base.provisional = f.provisional;
+            base
+        })
         .map_err(|e| anyhow!(e))?,
     };
     let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;

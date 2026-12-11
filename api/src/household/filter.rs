@@ -5,7 +5,7 @@
 //! Pure: [`TxnFilter::matches`] looks at one row and whether it has a
 //! receipt (the caller reads that once, instance-wide).
 
-use crate::db::HouseholdTxn;
+use crate::db::{HouseholdTxn, TxnKind};
 
 /// The most words a description filter may have.
 pub const MAX_FILTER_WORDS: usize = 8;
@@ -24,6 +24,25 @@ pub struct TxnFilter {
     pub merchant_id: Option<String>,
     /// Whether the transaction has a (live) receipt.
     pub has_receipt: Option<bool>,
+    /// The kind it was given.
+    pub kind: Option<TxnKind>,
+    /// A category id (`food.groceries`), or a group (`food`) for every
+    /// category in it. A split transaction matches when any part does.
+    pub category: Option<String>,
+    /// An event's id; a split transaction matches when any part has it.
+    pub event_id: Option<String>,
+    /// Who it was for; a split transaction matches when any part was.
+    pub beneficiary_person_id: Option<String>,
+    /// The statement import that added it.
+    pub batch_id: Option<String>,
+    /// `true`: money in only; `false`: money out only.
+    pub money_in: Option<bool>,
+    /// `true`: only those with a value still waiting for a person's yes.
+    pub unconfirmed: Option<bool>,
+    /// `true`: only those flagged for follow-up.
+    pub flagged: Option<bool>,
+    /// `true`: only provisional ones; `false`: only the bank's.
+    pub provisional: Option<bool>,
 }
 
 impl TxnFilter {
@@ -67,6 +86,7 @@ impl TxnFilter {
             max_amount_cents,
             merchant_id: merchant_id.map(str::to_string),
             has_receipt,
+            ..Default::default()
         })
     }
 
@@ -77,6 +97,15 @@ impl TxnFilter {
             && self.max_amount_cents.is_none()
             && self.merchant_id.is_none()
             && self.has_receipt.is_none()
+            && self.kind.is_none()
+            && self.category.is_none()
+            && self.event_id.is_none()
+            && self.beneficiary_person_id.is_none()
+            && self.batch_id.is_none()
+            && self.money_in.is_none()
+            && self.unconfirmed.is_none()
+            && self.flagged.is_none()
+            && self.provisional.is_none()
     }
 
     /// Whether any condition needs to know about receipts.
@@ -105,6 +134,65 @@ impl TxnFilter {
         {
             return false;
         }
+        let e = &txn.enrichment;
+        if self.kind.is_some() && e.kind != self.kind {
+            return false;
+        }
+        if let Some(c) = &self.category
+            && !any_value(
+                txn,
+                |p| p.category.as_deref(),
+                e.category.as_deref(),
+                |v| category_matches(v, c),
+            )
+        {
+            return false;
+        }
+        if let Some(id) = &self.event_id
+            && !any_value(
+                txn,
+                |p| p.event_id.as_deref(),
+                e.event_id.as_deref(),
+                |v| v == id,
+            )
+        {
+            return false;
+        }
+        if let Some(id) = &self.beneficiary_person_id
+            && !any_value(
+                txn,
+                |p| p.beneficiary_person_id.as_deref(),
+                e.beneficiary_person_id.as_deref(),
+                |v| v == id,
+            )
+        {
+            return false;
+        }
+        if let Some(b) = &self.batch_id
+            && (txn.manual.is_some() || &txn.batch_id != b)
+        {
+            return false;
+        }
+        if let Some(want) = self.money_in
+            && want != (txn.amount_cents > 0)
+        {
+            return false;
+        }
+        if let Some(want) = self.unconfirmed
+            && want != e.prov.values().any(|p| !p.confirmed)
+        {
+            return false;
+        }
+        if let Some(want) = self.flagged
+            && want != e.follow_up.is_some()
+        {
+            return false;
+        }
+        if let Some(want) = self.provisional
+            && want != txn.is_provisional()
+        {
+            return false;
+        }
         if !self.words.is_empty() {
             let merchant = txn.bank_merchant.as_deref().unwrap_or_default();
             let haystack = format!(
@@ -118,6 +206,33 @@ impl TxnFilter {
         }
         true
     }
+}
+
+/// Whether `id` is the category `want`, or in the group `want` when that
+/// has no dot.
+fn category_matches(id: &str, want: &str) -> bool {
+    if want.contains('.') {
+        id == want
+    } else {
+        id.split_once('.').is_some_and(|(group, _)| group == want)
+    }
+}
+
+/// Whether the transaction's own value, or any split part's (a part
+/// without one has the transaction's), passes `test`.
+fn any_value<'a>(
+    txn: &'a HouseholdTxn,
+    part_value: impl Fn(&'a crate::db::EnrichmentPatch) -> Option<&'a str>,
+    own: Option<&'a str>,
+    test: impl Fn(&str) -> bool,
+) -> bool {
+    let splits = &txn.enrichment.splits;
+    if splits.is_empty() {
+        return own.is_some_and(&test);
+    }
+    splits
+        .iter()
+        .any(|p| part_value(&p.values).or(own).is_some_and(&test))
 }
 
 #[cfg(test)]
@@ -178,6 +293,72 @@ mod tests {
         assert!(f.matches(&t, false));
         t.enrichment.merchant_id = None;
         assert!(!f.matches(&t, false));
+    }
+
+    #[test]
+    fn category_matches_an_id_or_a_group_and_any_split_part() {
+        let mut t = txn(-100, "x", None);
+        t.enrichment.category = Some("food.groceries".into());
+        let f = |c: &str| TxnFilter {
+            category: Some(c.into()),
+            ..Default::default()
+        };
+        assert!(f("food.groceries").matches(&t, false));
+        assert!(f("food").matches(&t, false));
+        assert!(!f("food.eating_out").matches(&t, false));
+        assert!(!f("foo").matches(&t, false));
+        // A part with its own category matches; one without has the
+        // transaction's.
+        t.enrichment.splits = vec![
+            crate::db::TxnSplit {
+                amount_cents: -60,
+                values: crate::db::EnrichmentPatch {
+                    category: Some("shopping.gifts".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            crate::db::TxnSplit {
+                amount_cents: -40,
+                ..Default::default()
+            },
+        ];
+        assert!(f("shopping").matches(&t, false));
+        assert!(f("food.groceries").matches(&t, false));
+        t.enrichment.splits[1].values.category = Some("health.pharmacy".into());
+        assert!(!f("food.groceries").matches(&t, false));
+    }
+
+    #[test]
+    fn status_conditions() {
+        let mut t = txn(-100, "x", None);
+        let f = |g: fn(&mut TxnFilter)| {
+            let mut f = TxnFilter::default();
+            g(&mut f);
+            f
+        };
+        assert!(f(|f| f.money_in = Some(false)).matches(&t, false));
+        assert!(!f(|f| f.money_in = Some(true)).matches(&t, false));
+        assert!(!f(|f| f.kind = Some(TxnKind::Spend)).matches(&t, false));
+        t.enrichment.kind = Some(TxnKind::Spend);
+        assert!(f(|f| f.kind = Some(TxnKind::Spend)).matches(&t, false));
+        assert!(f(|f| f.batch_id = Some("b".into())).matches(&t, false));
+        assert!(!f(|f| f.batch_id = Some("c".into())).matches(&t, false));
+        assert!(f(|f| f.unconfirmed = Some(false)).matches(&t, false));
+        t.enrichment.prov.insert(
+            "kind".into(),
+            crate::db::FieldProvenance {
+                source: crate::db::EnrichmentSource::Llm,
+                confidence: 90,
+                confirmed: false,
+                rule_id: None,
+            },
+        );
+        assert!(f(|f| f.unconfirmed = Some(true)).matches(&t, false));
+        assert!(!f(|f| f.flagged = Some(true)).matches(&t, false));
+        assert!(f(|f| f.provisional = Some(false)).matches(&t, false));
+        assert!(!f(|f| f.provisional = Some(true)).matches(&t, false));
+        assert!(!f(|f| f.event_id = Some("e".into())).matches(&t, false));
     }
 
     #[test]

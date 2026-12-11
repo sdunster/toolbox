@@ -686,8 +686,17 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     1,400 proposals are not confirmed one sentence at a time. It has no edit forms and must
     not grow any: changing a value is still a conversation with an AI client. Don't add
     other forms to the web app — add a tool.
-  - **The read-only pages are three.** `/app/household` lists what is in the database
-    (events with what each has cost over the last two years). `/app/household/explore`
+  - **The read-only pages are four.** `/app/household` lists what is in the database
+    (events with what each has cost over the last two years) — but not transactions:
+    each account, person, event, statement import and spending category links into
+    `/app/household/transactions`, the one list of transactions. That list is
+    chronological, its every filter a URL parameter (`lib/householdTransactions.ts`:
+    `account`, `q`, `kind`, `category` — an id, or a group for all of it — `merchant`,
+    `event`, `person`, `batch`, `dir`, `min`/`max`, `receipt`, `unconfirmed`, `flagged`,
+    `provisional`, `from`/`to`, `order`), and **the API does the filtering**
+    (`householdTransactions(filter:)`, `household::filter::TxnFilter`; a split
+    transaction matches a category, event or person when any part does). A row opens
+    to the shared details panel. `/app/household/explore`
     is for looking around in the spending: by month (baseline and one-off events
     stacked), category, event, merchant, beneficiary and account, each a list of buttons
     that narrows all the others, a person-by-category table, and the lines behind the

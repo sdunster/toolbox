@@ -159,3 +159,19 @@ export function spreadLabel(spread: Spread, postedDate: string): string {
   if (spread.to === postedDate) return `Spread over the ${months} to payment`;
   return `Spread over ${spread.from} to ${spread.to}`;
 }
+
+/**
+ * `/app/household/transactions` narrowed by `filters` — the URL parameters
+ * the transactions list reads (`account`, `event`, `batch`, `from`, `to`…);
+ * an empty or missing value is left out.
+ */
+export function transactionsPath(
+  filters: Readonly<Record<string, string | null | undefined>> = {},
+): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value) params.set(key, value);
+  }
+  const query = params.toString();
+  return `/app/household/transactions${query ? `?${query}` : ""}`;
+}

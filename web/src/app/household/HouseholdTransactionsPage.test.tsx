@@ -1,0 +1,214 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { setupServer } from "msw/node";
+import { graphql as mswGraphql, HttpResponse } from "msw";
+import { RelayEnvironmentProvider } from "react-relay";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { getGraphQLEndpoint } from "../../lib/api";
+import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
+import { SelectedInstanceContext } from "../SelectedInstanceContext";
+import type { SelectedInstance } from "../selectedInstance";
+import { HouseholdTransactionsPage } from "./HouseholdTransactionsPage";
+
+const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
+const server = setupServer();
+
+beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+afterEach(() => server.resetHandlers());
+afterAll(() => server.close());
+
+const instance: SelectedInstance = {
+  id: "inst-home",
+  slug: "home",
+  name: "Example Household",
+  role: "OWNER",
+  kind: "HOUSEHOLD",
+};
+
+function txn(id: string, over: Record<string, unknown> = {}) {
+  return {
+    __typename: "HouseholdTransaction",
+    id,
+    accountId: "acc-1",
+    postedDate: "2026-11-05",
+    amountCents: -4500,
+    currency: "AUD",
+    description: `SHOP ${id.toUpperCase()}`,
+    balanceAfterCents: 10000,
+    bankTxnType: "DEBIT",
+    bankCategory: null,
+    bankMerchant: null,
+    provisional: false,
+    kind: "SPEND",
+    category: "food.groceries",
+    merchantId: "m1",
+    tags: [],
+    beneficiaryPersonId: null,
+    essential: null,
+    business: null,
+    eventId: null,
+    spread: null,
+    audCents: null,
+    transferTxnId: null,
+    refundOfTxnId: null,
+    refundedByTxnIds: [],
+    splits: [],
+    financeLink: null,
+    provenance: [
+      { field: "KIND", source: "LLM", confidence: 90, confirmed: false },
+    ],
+    followUp: null,
+    ...over,
+  };
+}
+
+/** Serves both queries, recording each transactions query's variables. */
+function usePage(calls: Record<string, unknown>[]) {
+  server.use(
+    relayEndpoint.query("HouseholdTransactionsPageNamesQuery", () =>
+      HttpResponse.json({
+        data: {
+          householdAccounts: [
+            {
+              __typename: "HouseholdAccount",
+              id: "acc-1",
+              name: "Everyday",
+              closedOn: null,
+            },
+          ],
+          householdPeople: [],
+          householdMerchants: [
+            { __typename: "HouseholdMerchant", id: "m1", name: "Grocer" },
+          ],
+          householdEvents: [],
+          householdCategories: [
+            {
+              id: "food.groceries",
+              group: "food",
+              label: "Food: Groceries",
+            },
+          ],
+          householdImportBatches: [
+            {
+              __typename: "HouseholdImportBatch",
+              id: "b1",
+              accountId: "acc-1",
+              filename: "nov.csv",
+              rangeStart: "2026-11-01",
+              rangeEnd: "2026-11-30",
+            },
+          ],
+        },
+      }),
+    ),
+    relayEndpoint.query("HouseholdTransactionsPageQuery", ({ variables }) => {
+      calls.push(variables);
+      const q = (variables.filter as { descriptionContains?: string } | null)
+        ?.descriptionContains;
+      const all = [
+        txn("t1", { postedDate: "2026-11-01" }),
+        txn("t2", { postedDate: "2026-11-05", amountCents: 2000 }),
+      ];
+      return HttpResponse.json({
+        data: {
+          householdTransactions: q
+            ? all.filter((t) => t.description.includes(q.toUpperCase()))
+            : all,
+          householdFxRates: [],
+          householdReceiptCounts: [],
+        },
+      });
+    }),
+    relayEndpoint.query("HouseholdTxnDetailsReceiptsQuery", () =>
+      HttpResponse.json({ data: { householdReceipts: [] } }),
+    ),
+  );
+}
+
+function renderPage(url: string) {
+  const environment = createUnauthenticatedGraphQLEnvironment();
+  return render(
+    <MemoryRouter initialEntries={[url]}>
+      <RelayEnvironmentProvider environment={environment}>
+        <SelectedInstanceContext value={instance}>
+          <Routes>
+            <Route
+              path="/app/household/transactions"
+              element={<HouseholdTransactionsPage />}
+            />
+          </Routes>
+        </SelectedInstanceContext>
+      </RelayEnvironmentProvider>
+    </MemoryRouter>,
+  );
+}
+
+describe("HouseholdTransactionsPage", () => {
+  it("asks for what the URL says and lists newest first", async () => {
+    const calls: Record<string, unknown>[] = [];
+    usePage(calls);
+    renderPage(
+      "/app/household/transactions?batch=b1&account=acc-1&from=2026-11-01&to=2026-11-30",
+    );
+    const t2 = await screen.findByRole("link", { name: "SHOP T2" });
+    const t1 = screen.getByRole("link", { name: "SHOP T1" });
+    // Newest first.
+    expect(
+      t2.compareDocumentPosition(t1) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(calls[0]).toMatchObject({
+      instanceId: "inst-home",
+      accountId: "acc-1",
+      from: "2026-11-01",
+      to: "2026-11-30",
+      filter: { batchId: "b1" },
+    });
+    expect(screen.getByLabelText("Statement")).toHaveValue("b1");
+    expect(screen.getByText(/2 transactions/)).toHaveTextContent(
+      "20.00 in, 45.00 out",
+    );
+  });
+
+  it("opens a row's details behind its triangle", async () => {
+    const calls: Record<string, unknown>[] = [];
+    usePage(calls);
+    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    await screen.findByRole("link", { name: "SHOP T1" });
+    const row = screen.getByRole("link", { name: "SHOP T1" }).closest("tr")!;
+    expect(
+      within(row).getByText(/Spending · Food: Groceries · Grocer/),
+    ).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Details of SHOP T1" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Details of SHOP T1" }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("searches descriptions after typing stops", async () => {
+    const calls: Record<string, unknown>[] = [];
+    usePage(calls);
+    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    await screen.findByRole("link", { name: "SHOP T1" });
+    await userEvent.type(screen.getByLabelText("Description"), "t2");
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("link", { name: "SHOP T1" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("link", { name: "SHOP T2" })).toBeInTheDocument();
+    expect(calls.at(-1)).toMatchObject({
+      filter: { descriptionContains: "t2" },
+    });
+  });
+
+  it("says what is wrong with the range instead of asking", async () => {
+    usePage([]);
+    renderPage("/app/household/transactions?from=2026-12-01&to=2026-11-01");
+    expect(
+      await screen.findByText("The start date is after the end date."),
+    ).toBeInTheDocument();
+  });
+});

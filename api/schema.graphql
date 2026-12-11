@@ -2863,6 +2863,45 @@ input HouseholdTransactionFilter {
 	`true`: only those with a receipt; `false`: only those without.
 	"""
 	hasReceipt: Boolean
+	"""
+	Only transactions of this kind.
+	"""
+	kind: HouseholdTxnKind
+	"""
+	A category id (`food.groceries`), or a group (`food`) for every
+	category in it. A split transaction matches when any part does.
+	"""
+	category: String
+	"""
+	Only transactions of this event (any part of a split one).
+	"""
+	eventId: ID
+	"""
+	Only transactions for this person (any part of a split one).
+	"""
+	beneficiaryPersonId: ID
+	"""
+	Only the transactions this statement import added.
+	"""
+	batchId: ID
+	"""
+	`true`: money in only; `false`: money out only.
+	"""
+	moneyIn: Boolean
+	"""
+	`true`: only those with a value still waiting for a person's yes;
+	`false`: only those with none.
+	"""
+	unconfirmed: Boolean
+	"""
+	`true`: only those flagged for follow-up; `false`: only the others.
+	"""
+	flagged: Boolean
+	"""
+	`true`: only open provisional transactions; `false`: only the
+	bank's.
+	"""
+	provisional: Boolean
 }
 
 """
