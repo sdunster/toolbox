@@ -288,7 +288,7 @@ function TxnTable({
             <th className={`${th} w-8`} />
             <th className={th}>Date</th>
             <th className={th}>Account</th>
-            <th className={th}>Bank description</th>
+            <th className={th}>Description</th>
             <th className={`${th} text-right`}>Amount</th>
             {extra && <th className={th}>{extra.heading}</th>}
             <th className={th} />
@@ -727,8 +727,8 @@ function Content({ instanceId }: { instanceId: string }) {
             </div>
             <TextInput
               type="search"
-              aria-label="Search bank descriptions"
-              placeholder="Search bank descriptions"
+              aria-label="Search descriptions"
+              placeholder="Search descriptions"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-64"

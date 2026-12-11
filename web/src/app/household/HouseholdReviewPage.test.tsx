@@ -339,10 +339,7 @@ describe("HouseholdReviewPage", () => {
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "All" }));
-    await user.type(
-      screen.getByLabelText("Search bank descriptions"),
-      "shop g2",
-    );
+    await user.type(screen.getByLabelText("Search descriptions"), "shop g2");
     expect(
       screen.queryByRole("heading", { name: "Income · Salary · Acme" }),
     ).not.toBeInTheDocument();
