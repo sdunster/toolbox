@@ -769,14 +769,17 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     one account, by MCP `import_household_statement` (`importHouseholdStatement`, any member;
     monthly files inline) or `cli household import` (the multi-year backfill; matches each file
     to its account by the account number it names). A parser yields whole days, oldest first, or
-    refuses the file naming the line. Three so far, each only into an account whose
-    `institution` matches: NAB CSV (`nab`, header-detected), Apple Card OFX (`apple`) and
-    Capital One OFX (`capital_one`). The two OFX parsers share one reader (`ofx.rs`: OFX 1.x
+    refuses the file naming the line. Four so far, each only into an account whose
+    `institution` matches: NAB CSV (`nab`, header-detected), Apple Card OFX (`apple`),
+    Capital One OFX (`capital_one`), and Chase checking CSV (`chase`, header-detected). The two OFX parsers share one reader (`ofx.rs`: OFX 1.x
     SGML and 2.x XML, picked between by the file's `<ORG>`; another institution's OFX is
     refused, and so is a transaction element the parser's spec doesn't list). **Apple's
     QFX/QBO are refused by name** — they are its OFX with every description cut to 32
     characters, which would give the same transaction a different fingerprint; Capital One's
-    three are the same file, so any is taken. An OFX row is dated by its posted (clearing)
+    three are the same file, so any is taken. **Chase's QFX/QBO are refused too** (`<ORG>B1`):
+    32-character `NAME`s with the rest split into `MEMO` mid-word, and no balance; its CSV has
+    the whole description and a running balance that chains, but names no account (pass it)
+    and no currency (Chase is USD, stated by the parser so an AUD account refuses it). An OFX row is dated by its posted (clearing)
     date; Capital One's purchase date and the last four digits of the card used
     (`CCACCTTO.ACCTID` — an authorised user's card differs from the account's) are kept in
     the raw row only. A Capital One file names its account only by the primary card's last
@@ -1140,12 +1143,12 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       changes. It is refused unless the row is open (`attribute_exists(provisional_key)`, in
       the write's condition): not imported, matched or voided. `sourceRef` can't change, as it
       is the reservation key. `provisional::edit` re-runs `build`, so a corrected row is held
-      to exactly what a new one is; what was made *about* the old figures isn't carried over
+      to exactly what a new one is; what was made _about_ the old figures isn't carried over
       quietly — an exact AUD amount (amount or currency changed) or a finance link (sign
       changed) is refused until cleared, and a split is scaled pro rata, or refused if a part
       would round to nothing. One transaction writes the row (conditioned on
       `enrichment_version`, which it bumps) and an `EnrichmentAction::Edit` history row (empty
-      `fields`, or `splits` when scaled; it records *that* an edit happened and by whom, not the
+      `fields`, or `splits` when scaled; it records _that_ an edit happened and by whom, not the
       old values). It is the agent correcting its own entry, so — unlike void — its tool
       description doesn't say to wait for the user's word.
     - **Idempotent by `sourceRef`**: the reservation `{instance_id}#manual#{sha256(source_ref)}`
@@ -1278,7 +1281,7 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   repeat — the transaction is idempotent by `sourceRef`, a transaction that already has a
   receipt gets no second one (`receiptAlreadyAttached`), and the lines are a replace. Imported
   candidates stop it with nothing created, as `create_household_provisional_transaction` does.
-  The receipt's *file* is never an argument: upload it first with
+  The receipt's _file_ is never an argument: upload it first with
   `create_household_receipt_upload` (no transaction needed) and pass the `key`.
   `list_household_transactions` narrows by `descriptionContains`, a `minAmountCents`/
   `maxAmountCents` **magnitude** (the sign is ignored), `merchantId` and `hasReceipt`

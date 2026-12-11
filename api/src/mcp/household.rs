@@ -832,11 +832,12 @@ pub fn catalogue() -> Vec<Value> {
             "title": "Import a bank statement",
             "description": "Import one bank export into a HOUSEHOLD account, passed inline as \
                 `content` (the file's full text). NAB CSV transaction exports, Apple Card OFX \
-                exports (not its QFX/QBO/CSV) and Capital One OFX exports (its QFX/QBO are \
-                the same file; not its CSV) are supported so far; the account's \
-                `institution` must be `nab`, `apple` or `capital_one` to match, and a \
-                Capital One account's `accountNumber` is the last four digits of its \
-                primary card. Use it for a month or so of new transactions; years of history are \
+                exports (not its QFX/QBO/CSV), Capital One OFX exports (its QFX/QBO are \
+                the same file; not its CSV) and Chase checking CSV exports (not its \
+                QFX/QBO) are supported so far; the account's `institution` must be `nab`, \
+                `apple`, `capital_one` or `chase` to match, a Capital One account's \
+                `accountNumber` is the last four digits of its primary card, and a Chase \
+                account must be USD. Use it for a month or so of new transactions; years of history are \
                 better loaded with the CLI (`cli household import`). Everything is checked \
                 before anything is written — the account number in the file against the \
                 account's, its currency, and the running balance row by row where the export has \
