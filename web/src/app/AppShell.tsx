@@ -39,8 +39,8 @@ const FINANCE_NAV_ITEMS = [
   { to: "/app/expenses", label: "Expenses" },
   { to: "/app/reports", label: "Reports" },
 ];
-// Household instances: a read-only view of the data the MCP tools write —
-// for checking what's in the database, not a UI for doing the work — the
+// Household instances: a view of the data the MCP tools write — for
+// checking what's in the database, with a per-transaction editor — the
 // transactions list (every transaction, filtered), the explore page (spending by month, category, event…, also read-only), and
 // the review page, where a person confirms or flags what was proposed.
 const HOUSEHOLD_NAV_ITEMS = [

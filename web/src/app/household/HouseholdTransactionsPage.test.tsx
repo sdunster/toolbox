@@ -228,6 +228,66 @@ describe("HouseholdTransactionsPage", () => {
     expect(await screen.findByText(/Tag it no-receipt/)).toBeInTheDocument();
   });
 
+  it("edits a transaction from its details", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const saved: Record<string, unknown>[] = [];
+    usePage(calls);
+    server.use(
+      relayEndpoint.mutation("HouseholdTxnEditorMutation", ({ variables }) => {
+        saved.push(variables);
+        return HttpResponse.json({
+          data: {
+            confirmHouseholdEnrichment: [
+              {
+                transaction: txn("t1", {
+                  postedDate: "2026-11-01",
+                  tags: ["garden"],
+                  provenance: [
+                    {
+                      field: "KIND",
+                      source: "LLM",
+                      confidence: 90,
+                      confirmed: true,
+                    },
+                    {
+                      field: "TAGS",
+                      source: "HUMAN",
+                      confidence: 100,
+                      confirmed: true,
+                    },
+                  ],
+                }),
+              },
+            ],
+          },
+        });
+      }),
+    );
+    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    await screen.findByRole("link", { name: "SHOP T1" });
+    await userEvent.click(
+      screen.getByRole("button", { name: "Details of SHOP T1" }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Edit SHOP T1" }));
+    const form = screen.getByRole("form", { name: "Edit this transaction" });
+    expect(within(form).getByLabelText("Category")).toHaveValue(
+      "food.groceries",
+    );
+    await userEvent.type(within(form).getByLabelText("Tags"), "garden");
+    await userEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("form", { name: "Edit this transaction" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(saved[0]).toEqual({
+      instanceId: "inst-home",
+      confirmations: [{ txnId: "t1", tags: ["garden"], clear: [] }],
+    });
+    // The row shows the saved value.
+    expect(screen.getAllByText(/#garden/).length).toBeGreaterThan(0);
+  });
+
   it("says what is wrong with the range instead of asking", async () => {
     usePage([]);
     renderPage("/app/household/transactions?from=2026-12-01&to=2026-11-01");

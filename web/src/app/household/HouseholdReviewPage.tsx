@@ -758,8 +758,8 @@ function Content({ instanceId }: { instanceId: string }) {
  * data: a person confirms what was proposed for their transactions
  * (`confirmHouseholdEnrichment`, with no values — "what's there is right"),
  * or flags them for follow-up so an AI client asks about them
- * (`flagHouseholdFollowUp`). Changing a value still goes through an AI
- * client; there are deliberately no edit forms here.
+ * (`flagHouseholdFollowUp`). A row's details panel has the transaction
+ * editor (`HouseholdTxnEditor`) for changing one transaction's values.
  */
 export function HouseholdReviewPage() {
   return (

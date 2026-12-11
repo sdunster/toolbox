@@ -249,9 +249,10 @@ function Content({ instanceId }: { instanceId: string }) {
   return (
     <div className="flex flex-col gap-8">
       <p className="text-sm text-ink-muted">
-        A read-only view of what the household MCP tools have written. Make
-        changes through an AI client connected to Toolbox. Follow an account,
-        person, event or statement to its{" "}
+        What the household MCP tools have written. A transaction&rsquo;s values
+        can be edited from its details; anything else is changed through an AI
+        client connected to Toolbox. Follow an account, person, event or
+        statement to its{" "}
         <Link to={transactionsPath()} className={link}>
           transactions
         </Link>

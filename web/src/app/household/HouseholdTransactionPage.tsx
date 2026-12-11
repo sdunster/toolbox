@@ -1,4 +1,4 @@
-import { Suspense, type ReactNode } from "react";
+import { Suspense, useState, type ReactNode } from "react";
 import { graphql, useLazyLoadQuery } from "react-relay";
 import { ErrorBoundary } from "react-error-boundary";
 import { Link, useParams } from "react-router";
@@ -12,6 +12,8 @@ import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { HouseholdReceiptList } from "./HouseholdReceiptList";
+import { HouseholdTxnEditor } from "./HouseholdTxnEditor";
+import { pinnedKindNote } from "../../lib/householdEdit";
 import { formatCents } from "../../lib/money";
 import {
   accountLabel,
@@ -115,6 +117,7 @@ const householdTransactionPageQuery = graphql`
       id
       name
       description
+      archived
     }
     householdCategories {
       id
@@ -142,10 +145,22 @@ const muted = "text-sm text-ink-muted";
 const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
 const td = "px-3 py-2 align-top text-sm text-ink";
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({
+  title,
+  action,
+  children,
+}: {
+  title: string;
+  /** Beside the heading: a button for the section. */
+  action?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <section className="flex flex-col gap-3">
-      <h2 className="text-base font-semibold text-ink-strong">{title}</h2>
+      <div className="flex items-center gap-3">
+        <h2 className="text-base font-semibold text-ink-strong">{title}</h2>
+        {action}
+      </div>
       {children}
     </section>
   );
@@ -368,6 +383,7 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
     { instanceId, ids: [txnId] },
     { fetchPolicy: "store-and-network" },
   );
+  const [editing, setEditing] = useState(false);
   const t = data.householdTransactionsById[0];
   if (!t) {
     return (
@@ -496,92 +512,141 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
         />
       </Section>
 
-      <Section title="What it means">
-        <Facts
-          rows={[
-            ["Kind", t.kind ? (KIND_LABELS[t.kind] ?? t.kind) : "Not set yet"],
-            [
-              "Category",
-              t.category && (category.get(t.category) ?? t.category),
-            ],
-            [
-              "Merchant",
-              t.merchantId && (merchant.get(t.merchantId) ?? t.merchantId),
-            ],
-            [
-              "Who it was for",
-              t.beneficiaryPersonId &&
-                (person.get(t.beneficiaryPersonId) ?? t.beneficiaryPersonId),
-            ],
-            [
-              "Event",
-              t.eventId && (
-                <>
-                  <Link
-                    to={`/app/household/explore?period=24m&event=${encodeURIComponent(t.eventId)}`}
-                    className={linkClass}
-                  >
-                    {event?.name ?? t.eventId}
-                  </Link>
-                  {event?.description && (
-                    <span className="block whitespace-pre-wrap text-ink-muted">
-                      {event.description}
-                    </span>
-                  )}
-                </>
+      <Section
+        title="What it means"
+        action={
+          editing || t.voidedAt != null || t.matchedTxnId ? null : (
+            <button
+              type="button"
+              onClick={() => setEditing(true)}
+              className={`${linkClass} text-sm`}
+            >
+              Edit
+            </button>
+          )
+        }
+      >
+        {editing ? (
+          <HouseholdTxnEditor
+            instanceId={instanceId}
+            t={t}
+            names={{
+              account,
+              person,
+              merchant,
+              event: new Map(
+                data.householdEvents
+                  .filter((e) => !e.archived || e.id === t.eventId)
+                  .map((e) => [e.id, e.name]),
               ),
-            ],
-            [
-              "Essential",
-              t.essential == null ? null : t.essential ? "Yes" : "No",
-            ],
-            [
-              "Business",
-              t.business ? "Yes — the business’s, not the household’s" : null,
-            ],
-            [
-              "Spread",
-              t.spread && (
-                <>
-                  {t.spread.from} to {t.spread.to}
-                  <span className="block text-ink-muted">
-                    {spreadLabel(t.spread, t.postedDate)}: counted over these{" "}
-                    {daysInclusive(t.spread.from, t.spread.to)} days, not on the
-                    day it was paid.
-                  </span>
-                </>
-              ),
-            ],
-            ["Tags", t.tags.map((tag) => `#${tag}`).join(" ")],
-          ]}
-        />
-        {t.provenance.length > 0 && (
-          <div className="overflow-x-auto rounded-lg border border-line">
-            <table className="w-full divide-y divide-line-faint">
-              <thead className="bg-surface-sunken">
-                <tr>
-                  {["Field", "Set by", "Confidence", "Confirmed"].map((h) => (
-                    <th key={h} className={th}>
-                      {h}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line-faint">
-                {t.provenance.map((p) => (
-                  <tr key={p.field}>
-                    <td className={td}>{FIELD_LABELS[p.field] ?? p.field}</td>
-                    <td className={td}>
-                      {sourceLabel(p.source)}
-                      {p.ruleId ? ` (${rule.get(p.ruleId) ?? p.ruleId})` : ""}
-                    </td>
-                    <td className={td}>{p.confidence}</td>
-                    <td className={td}>{p.confirmed ? "Yes" : "Not yet"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+              category,
+            }}
+            pinnedKind={pinnedKindNote(t)}
+            onDone={() => setEditing(false)}
+          />
+        ) : (
+          <>
+            <Facts
+              rows={[
+                [
+                  "Kind",
+                  t.kind ? (KIND_LABELS[t.kind] ?? t.kind) : "Not set yet",
+                ],
+                [
+                  "Category",
+                  t.category && (category.get(t.category) ?? t.category),
+                ],
+                [
+                  "Merchant",
+                  t.merchantId && (merchant.get(t.merchantId) ?? t.merchantId),
+                ],
+                [
+                  "Who it was for",
+                  t.beneficiaryPersonId &&
+                    (person.get(t.beneficiaryPersonId) ??
+                      t.beneficiaryPersonId),
+                ],
+                [
+                  "Event",
+                  t.eventId && (
+                    <>
+                      <Link
+                        to={`/app/household/explore?period=24m&event=${encodeURIComponent(t.eventId)}`}
+                        className={linkClass}
+                      >
+                        {event?.name ?? t.eventId}
+                      </Link>
+                      {event?.description && (
+                        <span className="block whitespace-pre-wrap text-ink-muted">
+                          {event.description}
+                        </span>
+                      )}
+                    </>
+                  ),
+                ],
+                [
+                  "Essential",
+                  t.essential == null ? null : t.essential ? "Yes" : "No",
+                ],
+                [
+                  "Business",
+                  t.business
+                    ? "Yes — the business’s, not the household’s"
+                    : null,
+                ],
+                [
+                  "Spread",
+                  t.spread && (
+                    <>
+                      {t.spread.from} to {t.spread.to}
+                      <span className="block text-ink-muted">
+                        {spreadLabel(t.spread, t.postedDate)}: counted over
+                        these {daysInclusive(t.spread.from, t.spread.to)} days,
+                        not on the day it was paid.
+                      </span>
+                    </>
+                  ),
+                ],
+                ["Tags", t.tags.map((tag) => `#${tag}`).join(" ")],
+              ]}
+            />
+            {t.provenance.length > 0 && (
+              <div className="overflow-x-auto rounded-lg border border-line">
+                <table className="w-full divide-y divide-line-faint">
+                  <thead className="bg-surface-sunken">
+                    <tr>
+                      {["Field", "Set by", "Confidence", "Confirmed"].map(
+                        (h) => (
+                          <th key={h} className={th}>
+                            {h}
+                          </th>
+                        ),
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line-faint">
+                    {t.provenance.map((p) => (
+                      <tr key={p.field}>
+                        <td className={td}>
+                          {FIELD_LABELS[p.field] ?? p.field}
+                        </td>
+                        <td className={td}>
+                          {sourceLabel(p.source)}
+                          {p.ruleId
+                            ? ` (${rule.get(p.ruleId) ?? p.ruleId})`
+                            : ""}
+                        </td>
+                        <td className={td}>{p.confidence}</td>
+                        <td className={td}>
+                          {p.confirmed ? "Yes" : "Not yet"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
         )}
       </Section>
 

@@ -1,4 +1,4 @@
-import { Suspense, use, type ReactNode } from "react";
+import { Suspense, use, useState, type ReactNode } from "react";
 import { graphql, useLazyLoadQuery, useRelayEnvironment } from "react-relay";
 import { ErrorBoundary } from "react-error-boundary";
 import { Link, useHref } from "react-router";
@@ -6,6 +6,8 @@ import type { HouseholdTxnDetailsByIdQuery } from "./__generated__/HouseholdTxnD
 import type { HouseholdTxnDetailsInvoiceQuery } from "./__generated__/HouseholdTxnDetailsInvoiceQuery.graphql";
 import type { HouseholdTxnDetailsReceiptsQuery } from "./__generated__/HouseholdTxnDetailsReceiptsQuery.graphql";
 import { HouseholdReceiptList } from "./HouseholdReceiptList";
+import { HouseholdTxnEditor } from "./HouseholdTxnEditor";
+import { pinnedKindNote } from "../../lib/householdEdit";
 import { openPendingTab, txnReceiptViewLink } from "./openReceipt";
 import { formatCents } from "../../lib/money";
 import {
@@ -241,14 +243,22 @@ export function ReceiptMark({
 
 function PanelSection({
   title,
+  action,
   children,
 }: {
   title: string;
+  /** Beside the title: a button for the section. */
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div className="flex flex-col gap-1.5">
-      <h4 className="text-xs font-medium text-ink-muted uppercase">{title}</h4>
+      <div className="flex items-center gap-3">
+        <h4 className="text-xs font-medium text-ink-muted uppercase">
+          {title}
+        </h4>
+        {action}
+      </div>
       {children}
     </div>
   );
@@ -260,7 +270,8 @@ function PanelSection({
  * bank said, what it is linked to, and its receipts.
  */
 export function TxnPanel({ t, names }: { t: Txn; names: Names }) {
-  const { receipts } = use(LinkedContext);
+  const { receipts, instanceId } = use(LinkedContext);
+  const [editing, setEditing] = useState(false);
   const values = fieldValues(t, names);
   const bank: [string, string | null | undefined][] = [
     ["Type", t.bankTxnType],
@@ -283,8 +294,30 @@ export function TxnPanel({ t, names }: { t: Txn; names: Names }) {
   const cell = "px-2 py-1 align-top text-xs";
   return (
     <div className="flex flex-col gap-4 rounded-md bg-surface-raised p-3">
-      <PanelSection title="What it is said to be">
-        {values.length === 0 ? (
+      <PanelSection
+        title="What it is said to be"
+        action={
+          editing ? null : (
+            <button
+              type="button"
+              onClick={() => setEditing(true)}
+              className={`${txnLink} text-xs`}
+              aria-label={`Edit ${t.description}`}
+            >
+              Edit
+            </button>
+          )
+        }
+      >
+        {editing ? (
+          <HouseholdTxnEditor
+            instanceId={instanceId}
+            t={t}
+            names={names}
+            pinnedKind={pinnedKindNote(t)}
+            onDone={() => setEditing(false)}
+          />
+        ) : values.length === 0 ? (
           <span className={detail}>Nothing has been proposed yet.</span>
         ) : (
           <table className="w-full max-w-3xl">

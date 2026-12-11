@@ -665,8 +665,8 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
   `db::require_instance_kind` (a plain validation error for another kind), every support-only
   path already filters on `kind == Support`, and every finance-only path on `Finance`.
   - **MCP first.** The household feature is driven by AI clients through `mcp/household.rs`;
-    the web app has a **read-only** view (`/app/household`) for seeing what's in the
-    database, and **one page that writes**: `/app/household/review`, where a person confirms
+    the web app is mostly for seeing what's in the database, and writes in exactly **two
+    ways**. One is `/app/household/review`, where a person confirms
     what was proposed (`confirmHouseholdEnrichment` with no values — "what's there is right",
     a whole group of identical proposals at a time) or flags it for follow-up (below).
     **A group says what a yes accepts**: proposals are grouped by their values _and_ by
@@ -683,9 +683,16 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     instance's live receipts read through `household_receipt`'s `instance_id-index`
     (`list_household_receipt_txn_ids`). That
     page exists because confirming is the one step that must be the person's own, and
-    1,400 proposals are not confirmed one sentence at a time. It has no edit forms and must
-    not grow any: changing a value is still a conversation with an AI client. Don't add
-    other forms to the web app — add a tool.
+    1,400 proposals are not confirmed one sentence at a time. **The other is the
+    transaction editor** (`HouseholdTxnEditor.tsx`, the user's request of 2026-12-12): an
+    "Edit" button in the shared details panel (so on the transactions, review and explore
+    pages) and on the transaction page, for kind, category, merchant, who it was for,
+    event, tags, essential, business and spread. It saves through
+    `confirmHouseholdEnrichment` (`lib/householdEdit.ts`'s `buildConfirmation`: a changed
+    value is set, an emptied one cleared, the rest not sent), so **saving also confirms
+    every value left as it was**, and the form says so. Links, splits, receipts, exact AUD
+    amounts, events, merchants and rules are still made through an AI client: don't add
+    forms for them without the user asking — add a tool.
   - **The read-only pages are four.** `/app/household` lists what is in the database
     (events with what each has cost over the last two years) — but not transactions:
     each account, person, event, statement import and spending category links into

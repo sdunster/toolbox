@@ -107,6 +107,7 @@ function usePage(
               id: "ev-1",
               name: "Big trip",
               description: "Everything in March",
+              archived: false,
             },
           ],
           householdCategories: [
