@@ -30,6 +30,7 @@ export const FILTER_PARAMS = [
   "unconfirmed",
   "flagged",
   "provisional",
+  "issue",
 ] as const;
 
 export type FilterParam = (typeof FILTER_PARAMS)[number];
@@ -50,7 +51,69 @@ export interface TxnListFilter {
   unconfirmed?: boolean;
   flagged?: boolean;
   provisional?: boolean;
+  issue?: string;
 }
+
+/**
+ * Each "needs attention" check (`HouseholdTxnIssue`): a short label, and
+ * what it means and how to settle or dismiss it.
+ */
+export const ISSUES: readonly {
+  id: string;
+  label: string;
+  help: string;
+}[] = [
+  {
+    id: "NO_KIND",
+    label: "No kind yet",
+    help: "Not counted anywhere until it has a kind.",
+  },
+  {
+    id: "NO_CATEGORY",
+    label: "No category",
+    help: "Spending or a refund (or one part of a split) with no category.",
+  },
+  {
+    id: "UNLINKED_TRANSFER",
+    label: "Unlinked transfers",
+    help: "A transfer not linked to its other side. One to an account nobody imports belongs in Transfers: External; otherwise tag it no-link.",
+  },
+  {
+    id: "UNLINKED_REFUND",
+    label: "Unlinked refunds",
+    help: "Money back not linked to the purchase it refunds. Tag it no-link if there is nothing to link.",
+  },
+  {
+    id: "MISSING_RECEIPT",
+    label: "Missing receipts",
+    help: "Spending of $100 or more on electronics, furniture, tools, home improvements and maintenance, health, education, car servicing, accounting, donations, flights or accommodation — or anything for the business — with no receipt. Tag it no-receipt if there won't be one.",
+  },
+  {
+    id: "NOT_SPREAD",
+    label: "Should be spread",
+    help: "Spending of $200 or more on insurance, registration, council rates, water or accounting that isn't spread over the period it covers. Tag it no-spread if it shouldn't be.",
+  },
+  {
+    id: "PROVISIONAL",
+    label: "Provisional",
+    help: "Entered by hand and not yet matched to its bank transaction.",
+  },
+  {
+    id: "UNCONVERTED",
+    label: "Can't convert to AUD",
+    help: "Another currency with no exact AUD amount and no exchange rate for its date: left out of the totals.",
+  },
+  {
+    id: "FLAGGED",
+    label: "Flagged",
+    help: "Flagged for follow-up.",
+  },
+  {
+    id: "BUSINESS_UNLINKED",
+    label: "Business, not in finance",
+    help: "Business spending not linked to an expense in a finance instance. Tag it no-link if it doesn't need one.",
+  },
+];
 
 export interface TxnListQuery {
   from: string;
@@ -129,6 +192,7 @@ export function parseTxnListParams(
     unconfirmed: yesNo(get("unconfirmed")),
     flagged: yesNo(get("flagged")),
     provisional: yesNo(get("provisional")),
+    issue: get("issue") ?? undefined,
   };
   // Leave out what isn't asked, so the variables stay small and stable.
   for (const k of Object.keys(filter) as (keyof TxnListFilter)[]) {

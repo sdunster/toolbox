@@ -2902,6 +2902,11 @@ input HouseholdTransactionFilter {
 	bank's.
 	"""
 	provisional: Boolean
+	"""
+	Only those that need this attention (`householdTransactionIssueCounts`
+	says how many each issue has).
+	"""
+	issue: HouseholdTxnIssue
 }
 
 """
@@ -2937,6 +2942,67 @@ type HouseholdTransferSuggestions {
 	"""
 	total: Int!
 	suggestions: [HouseholdTransferSuggestion!]!
+}
+
+"""
+Something about a transaction that still needs attention. A check is
+dismissed for one transaction with a tag: `no-link` (an unlinked
+transfer, refund or business expense that is right as it is),
+`no-receipt` or `no-spread`.
+"""
+enum HouseholdTxnIssue {
+	"""
+	No kind yet, so counted nowhere.
+	"""
+	NO_KIND
+	"""
+	Spending or a refund with no category (or a split part without one).
+	"""
+	NO_CATEGORY
+	"""
+	A transfer not linked to its other side (a transfer to an account
+	nobody imports belongs in `transfer.external`).
+	"""
+	UNLINKED_TRANSFER
+	"""
+	Money in, as spending or a refund, not linked to its purchase.
+	"""
+	UNLINKED_REFUND
+	"""
+	Spending of $100 or more in a category that calls for a receipt
+	(or business spending) with none attached.
+	"""
+	MISSING_RECEIPT
+	"""
+	Spending of $200 or more in a category usually paid for a period
+	(insurance, registration, rates, water, accounting) that isn't
+	spread.
+	"""
+	NOT_SPREAD
+	"""
+	Entered by hand and not yet matched to its bank transaction.
+	"""
+	PROVISIONAL
+	"""
+	Another currency with neither an exact AUD amount nor a rate.
+	"""
+	UNCONVERTED
+	"""
+	Flagged for follow-up.
+	"""
+	FLAGGED
+	"""
+	Business spending not linked to an expense in a finance instance.
+	"""
+	BUSINESS_UNLINKED
+}
+
+"""
+How many transactions in a range have one issue.
+"""
+type HouseholdTxnIssueCount {
+	issue: HouseholdTxnIssue!
+	count: Int!
 }
 
 """
@@ -5181,6 +5247,14 @@ type QueryRoot {
 	Member; refuses another kind.
 	"""
 	householdTransactions(instanceId: ID!, accountId: ID, from: String!, to: String!, filter: HouseholdTransactionFilter): [HouseholdTransaction!]!
+	"""
+	How many of a household instance's transactions dated `from..=to`
+	(at most two years; every account's, or one's) need each kind of
+	attention — every issue listed, zeros included. List them with
+	`householdTransactions(filter: { issue })`. Member; refuses another
+	kind.
+	"""
+	householdTransactionIssueCounts(instanceId: ID!, accountId: ID, from: String!, to: String!): [HouseholdTxnIssueCount!]!
 	"""
 	Every client of a finance instance, sorted by name
 	case-insensitively. Unpaginated, like `projects`, with the same

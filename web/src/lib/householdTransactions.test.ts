@@ -22,7 +22,7 @@ describe("parseTxnListParams", () => {
       "from=2026-01-01&to=2026-06-30&account=a1&q=bunnings%20123&kind=SPEND" +
         "&category=food&merchant=m1&event=e1&person=p1&batch=b1&dir=out" +
         "&min=10&max=%24120.50&receipt=no&unconfirmed=yes&flagged=yes" +
-        "&provisional=no&order=oldest",
+        "&provisional=no&issue=NOT_SPREAD&order=oldest",
     );
     expect(q.problem).toBeNull();
     expect(q.from).toBe("2026-01-01");
@@ -44,6 +44,7 @@ describe("parseTxnListParams", () => {
       unconfirmed: true,
       flagged: true,
       provisional: false,
+      issue: "NOT_SPREAD",
     });
   });
 

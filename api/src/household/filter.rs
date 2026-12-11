@@ -6,6 +6,7 @@
 //! receipt (the caller reads that once, instance-wide).
 
 use crate::db::{HouseholdTxn, TxnKind};
+use crate::household::issues::{self, Issue};
 
 /// The most words a description filter may have.
 pub const MAX_FILTER_WORDS: usize = 8;
@@ -43,6 +44,12 @@ pub struct TxnFilter {
     pub flagged: Option<bool>,
     /// `true`: only provisional ones; `false`: only the bank's.
     pub provisional: Option<bool>,
+    /// Only those with this issue (`household::issues`).
+    pub issue: Option<Issue>,
+    /// For [`Issue::Unconverted`]: the earliest date with an AUD/USD rate
+    /// on or before it; `None` when the instance has none. Set by the
+    /// caller, which reads the rates.
+    pub usd_rates_from: Option<String>,
 }
 
 impl TxnFilter {
@@ -106,11 +113,12 @@ impl TxnFilter {
             && self.unconfirmed.is_none()
             && self.flagged.is_none()
             && self.provisional.is_none()
+            && self.issue.is_none()
     }
 
     /// Whether any condition needs to know about receipts.
     pub fn needs_receipts(&self) -> bool {
-        self.has_receipt.is_some()
+        self.has_receipt.is_some() || self.issue == Some(Issue::MissingReceipt)
     }
 
     pub fn matches(&self, txn: &HouseholdTxn, has_receipt: bool) -> bool {
@@ -190,6 +198,18 @@ impl TxnFilter {
         }
         if let Some(want) = self.provisional
             && want != txn.is_provisional()
+        {
+            return false;
+        }
+        if let Some(issue) = self.issue
+            && !issues::has_issue(
+                txn,
+                issue,
+                issues::Context {
+                    has_receipt,
+                    usd_rates_from: self.usd_rates_from.as_deref(),
+                },
+            )
         {
             return false;
         }

@@ -908,7 +908,12 @@ pub fn catalogue() -> Vec<Value> {
                 the transaction a receipt belongs to, narrow the list in one call instead \
                 of paging it: `descriptionContains`, `minAmountCents`/`maxAmountCents` (the \
                 amount's MAGNITUDE - give both the receipt's total to look for one amount; \
-                a purchase's -4210 is 4210), `merchantId` and `hasReceipt`. Each \
+                a purchase's -4210 is 4210), `merchantId` and `hasReceipt`. It also narrows \
+                by `kind`, `category` (an id, or a group such as `food` for all of it), \
+                `eventId`, `beneficiaryPersonId`, `batchId` (one statement import), \
+                `moneyIn`, `unconfirmed`, `flagged` and `provisional`; a split transaction \
+                matches a category, event or person when any part does. `issue` lists what \
+                needs attention (count them first with get_household_issue_counts). Each \
                 transaction carries `receiptCount`, so you can see which already have a \
                 receipt without asking about each. Any member can read.",
             "inputSchema": {
@@ -931,6 +936,25 @@ pub fn catalogue() -> Vec<Value> {
                         given this merchant (list_household_merchants)." },
                     "hasReceipt": { "type": "boolean", "description": "true: only those \
                         with a receipt; false: only those without." },
+                    "kind": { "type": "string", "enum": ["SPEND", "INCOME", "TRANSFER",
+                        "REFUND", "FEE", "INTEREST", "INVESTMENT", "TAX", "NOTICE"] },
+                    "category": { "type": "string", "description": "A category id, or a \
+                        group (`food`) for every category in it." },
+                    "eventId": { "type": "string" },
+                    "beneficiaryPersonId": { "type": "string" },
+                    "batchId": { "type": "string", "description": "Only the rows one \
+                        statement import added (list_household_imports)." },
+                    "moneyIn": { "type": "boolean", "description": "true: money in only; \
+                        false: money out only." },
+                    "unconfirmed": { "type": "boolean", "description": "true: only those \
+                        with a value still waiting for the user's yes." },
+                    "flagged": { "type": "boolean", "description": "true: only those \
+                        flagged for follow-up." },
+                    "provisional": { "type": "boolean", "description": "true: only open \
+                        provisional (hand-entered) transactions; false: only the bank's." },
+                    "issue": { "type": "string", "enum": ["NO_KIND", "NO_CATEGORY", "UNLINKED_TRANSFER", "UNLINKED_REFUND", "MISSING_RECEIPT", "NOT_SPREAD", "PROVISIONAL", "UNCONVERTED", "FLAGGED", "BUSINESS_UNLINKED"],
+                        "description": "Only those needing this attention; see \
+                        get_household_issue_counts for what each means." },
                 },
                 "required": ["instanceId", "from", "to"],
             },
@@ -1847,6 +1871,43 @@ pub fn catalogue() -> Vec<Value> {
             "annotations": { "title": "Get a spending summary", "readOnlyHint": true, "idempotentHint": true },
         }),
         json!({
+            "name": "get_household_issue_counts",
+            "title": "Count transactions needing attention",
+            "description": "How many transactions of a HOUSEHOLD instance dated `from` to `to` \
+                (at most two years; every account's or one's) need each kind of attention, \
+                every issue listed: NO_KIND (counted nowhere), NO_CATEGORY (spending or a \
+                refund, or a split part, with no category), UNLINKED_TRANSFER (not linked to \
+                its other side; a transfer to an account nobody imports belongs in category \
+                transfer.external), UNLINKED_REFUND (money in as spending/refund, not linked \
+                to its purchase), MISSING_RECEIPT (spending of $100+ in a category that calls \
+                for a receipt, or business spending, with none), NOT_SPREAD (spending of $200+ \
+                on insurance, registration, rates, water or accounting that isn't spread), \
+                PROVISIONAL (hand-entered, not yet matched), UNCONVERTED (foreign, no exact \
+                AUD amount and no rate), FLAGGED (for follow-up), BUSINESS_UNLINKED (business \
+                spending not linked to a finance expense). A check is dismissed for one \
+                transaction, with the user's agreement, by the tag `no-link`, `no-receipt` or \
+                `no-spread`. List them with list_household_transactions' `issue`. Any member \
+                can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "accountId": { "type": "string" },
+                    "from": { "type": "string", "description": "YYYY-MM-DD." },
+                    "to": { "type": "string", "description": "YYYY-MM-DD." },
+                },
+                "required": ["instanceId", "from", "to"],
+            },
+            "outputSchema": wrap("counts", json!({ "type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "issue": { "type": "string" },
+                    "count": { "type": "integer" },
+                },
+            } })),
+            "annotations": { "title": "Count transactions needing attention", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
             "name": "get_household_coverage",
             "title": "Get import coverage",
             "description": "For each account of a HOUSEHOLD instance: the date ranges its \
@@ -2101,6 +2162,16 @@ where
                 "maxAmountCents": arguments.get("maxAmountCents").and_then(Value::as_i64),
                 "merchantId": string_arg(arguments, "merchantId"),
                 "hasReceipt": arguments.get("hasReceipt").and_then(Value::as_bool),
+                "kind": string_arg(arguments, "kind"),
+                "category": string_arg(arguments, "category"),
+                "eventId": string_arg(arguments, "eventId"),
+                "beneficiaryPersonId": string_arg(arguments, "beneficiaryPersonId"),
+                "batchId": string_arg(arguments, "batchId"),
+                "moneyIn": arguments.get("moneyIn").and_then(Value::as_bool),
+                "unconfirmed": arguments.get("unconfirmed").and_then(Value::as_bool),
+                "flagged": arguments.get("flagged").and_then(Value::as_bool),
+                "provisional": arguments.get("provisional").and_then(Value::as_bool),
+                "issue": string_arg(arguments, "issue"),
             });
             let vars = json!({
                 "instanceId": instance_id,
@@ -2775,6 +2846,32 @@ where
                 ctx.run(doc, vars).await,
                 "householdSpendingSummary",
                 "summary",
+            )
+        }
+        "get_household_issue_counts" => {
+            let (Some(instance_id), Some(from), Some(to)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "from"),
+                string_arg(arguments, "to"),
+            ) else {
+                return Some(missing_argument("instanceId/from/to"));
+            };
+            let doc = "query McpIssueCounts($instanceId: ID!, $accountId: ID, $from: String!, \
+                $to: String!) { householdTransactionIssueCounts(instanceId: $instanceId, \
+                accountId: $accountId, from: $from, to: $to) { issue count } }";
+            rename(
+                ctx.run(
+                    doc,
+                    json!({
+                        "instanceId": instance_id,
+                        "accountId": string_arg(arguments, "accountId"),
+                        "from": from,
+                        "to": to,
+                    }),
+                )
+                .await,
+                "householdTransactionIssueCounts",
+                "counts",
             )
         }
         "get_household_coverage" => {

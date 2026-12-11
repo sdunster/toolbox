@@ -41,6 +41,7 @@ import {
 import {
   FILTER_PARAMS,
   hasFilters,
+  ISSUES,
   parseTxnListParams,
   type TxnListQuery,
 } from "../../lib/householdTransactions";
@@ -107,6 +108,15 @@ const transactionsQuery = graphql`
     }
     householdReceiptCounts(instanceId: $instanceId) {
       txnId
+      count
+    }
+    householdTransactionIssueCounts(
+      instanceId: $instanceId
+      accountId: $accountId
+      from: $from
+      to: $to
+    ) {
+      issue
       count
     }
   }
@@ -527,14 +537,61 @@ function WhatItIs({ t, names }: { t: Txn; names: Names }) {
   );
 }
 
+/**
+ * How many transactions in the range need each kind of attention, each a
+ * button that lists them (and again to let go), with what the chosen one
+ * means and how to dismiss it.
+ */
+function NeedsAttention({
+  counts,
+  issue,
+  setIssue,
+}: {
+  counts: readonly { readonly issue: string; readonly count: number }[];
+  issue: string | undefined;
+  setIssue: (issue: string | undefined) => void;
+}) {
+  const count = new Map(counts.map((c) => [c.issue, c.count]));
+  const chosen = ISSUES.find((i) => i.id === issue);
+  const shown = ISSUES.filter(
+    (i) => (count.get(i.id) ?? 0) > 0 || i.id === issue,
+  );
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-line bg-surface-sunken p-3">
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
+        <span className="font-medium text-ink-strong">Needs attention</span>
+        {shown.length === 0 ? (
+          <span className="text-ink-muted">Nothing in this range.</span>
+        ) : (
+          shown.map((i) => (
+            <button
+              key={i.id}
+              type="button"
+              aria-pressed={i.id === issue}
+              title={i.help}
+              onClick={() => setIssue(i.id === issue ? undefined : i.id)}
+              className={`${linkButton} ${i.id === issue ? "font-semibold" : ""}`}
+            >
+              {i.label} ({count.get(i.id) ?? 0})
+            </button>
+          ))
+        )}
+      </div>
+      {chosen && <p className="text-xs text-ink-muted">{chosen.help}</p>}
+    </div>
+  );
+}
+
 function Results({
   instanceId,
   query,
   names,
+  setIssue,
 }: {
   instanceId: string;
   query: TxnListQuery;
   names: Names;
+  setIssue: (issue: string | undefined) => void;
 }) {
   const rateFrom = new Date(
     Date.parse(`${query.from}T00:00:00Z`) - 14 * 86_400_000,
@@ -594,6 +651,11 @@ function Results({
   return (
     <LinkedContext value={linked}>
       <section className="flex flex-col gap-3">
+        <NeedsAttention
+          counts={data.householdTransactionIssueCounts}
+          issue={query.filter.issue}
+          setIssue={setIssue}
+        />
         <p className="text-sm text-ink-muted">
           {txns.length} {txns.length === 1 ? "transaction" : "transactions"}{" "}
           from {query.from} to {query.to}
@@ -716,9 +778,11 @@ function Results({
 function Content({
   instanceId,
   query,
+  setIssue,
 }: {
   instanceId: string;
   query: TxnListQuery;
+  setIssue: (issue: string | undefined) => void;
 }) {
   const data = useRetryableLazyLoadQuery<HouseholdTransactionsPageNamesQuery>(
     namesQuery,
@@ -746,6 +810,7 @@ function Content({
       instanceId={instanceId}
       query={query}
       names={names}
+      setIssue={setIssue}
     />
   );
 }
@@ -809,6 +874,7 @@ export function HouseholdTransactionsPage() {
                   key={instance.id}
                   instanceId={instance.id}
                   query={deferred}
+                  setIssue={(issue) => set({ issue })}
                 />
               </div>
             </Suspense>

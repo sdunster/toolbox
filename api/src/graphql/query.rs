@@ -4265,6 +4265,31 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         .await
     }
 
+    /// How many of a household instance's transactions dated `from..=to`
+    /// (at most two years; every account's, or one's) need each kind of
+    /// attention — every issue listed, zeros included. List them with
+    /// `householdTransactions(filter: { issue })`. Member; refuses another
+    /// kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_transaction_issue_counts(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        account_id: Option<ID>,
+        from: String,
+        to: String,
+    ) -> Result<Vec<hh::HouseholdTxnIssueCount>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::issue_counts(
+            &**app,
+            instance_id.as_str(),
+            account_id.as_ref().map(|a| a.as_str()),
+            &from,
+            &to,
+        )
+        .await
+    }
+
     /// Every client of a finance instance, sorted by name
     /// case-insensitively. Unpaginated, like `projects`, with the same
     /// guard and kind check.

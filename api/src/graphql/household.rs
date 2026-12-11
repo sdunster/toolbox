@@ -967,6 +967,168 @@ pub struct HouseholdTransactionFilter {
     /// `true`: only open provisional transactions; `false`: only the
     /// bank's.
     pub provisional: Option<bool>,
+    /// Only those that need this attention (`householdTransactionIssueCounts`
+    /// says how many each issue has).
+    pub issue: Option<HouseholdTxnIssue>,
+}
+
+/// Something about a transaction that still needs attention. A check is
+/// dismissed for one transaction with a tag: `no-link` (an unlinked
+/// transfer, refund or business expense that is right as it is),
+/// `no-receipt` or `no-spread`.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdTxnIssue {
+    /// No kind yet, so counted nowhere.
+    NoKind,
+    /// Spending or a refund with no category (or a split part without one).
+    NoCategory,
+    /// A transfer not linked to its other side (a transfer to an account
+    /// nobody imports belongs in `transfer.external`).
+    UnlinkedTransfer,
+    /// Money in, as spending or a refund, not linked to its purchase.
+    UnlinkedRefund,
+    /// Spending of $100 or more in a category that calls for a receipt
+    /// (or business spending) with none attached.
+    MissingReceipt,
+    /// Spending of $200 or more in a category usually paid for a period
+    /// (insurance, registration, rates, water, accounting) that isn't
+    /// spread.
+    NotSpread,
+    /// Entered by hand and not yet matched to its bank transaction.
+    Provisional,
+    /// Another currency with neither an exact AUD amount nor a rate.
+    Unconverted,
+    /// Flagged for follow-up.
+    Flagged,
+    /// Business spending not linked to an expense in a finance instance.
+    BusinessUnlinked,
+}
+
+impl From<HouseholdTxnIssue> for household::issues::Issue {
+    fn from(i: HouseholdTxnIssue) -> Self {
+        use household::issues::Issue as I;
+        match i {
+            HouseholdTxnIssue::NoKind => I::NoKind,
+            HouseholdTxnIssue::NoCategory => I::NoCategory,
+            HouseholdTxnIssue::UnlinkedTransfer => I::UnlinkedTransfer,
+            HouseholdTxnIssue::UnlinkedRefund => I::UnlinkedRefund,
+            HouseholdTxnIssue::MissingReceipt => I::MissingReceipt,
+            HouseholdTxnIssue::NotSpread => I::NotSpread,
+            HouseholdTxnIssue::Provisional => I::Provisional,
+            HouseholdTxnIssue::Unconverted => I::Unconverted,
+            HouseholdTxnIssue::Flagged => I::Flagged,
+            HouseholdTxnIssue::BusinessUnlinked => I::BusinessUnlinked,
+        }
+    }
+}
+
+impl From<household::issues::Issue> for HouseholdTxnIssue {
+    fn from(i: household::issues::Issue) -> Self {
+        use household::issues::Issue as I;
+        match i {
+            I::NoKind => Self::NoKind,
+            I::NoCategory => Self::NoCategory,
+            I::UnlinkedTransfer => Self::UnlinkedTransfer,
+            I::UnlinkedRefund => Self::UnlinkedRefund,
+            I::MissingReceipt => Self::MissingReceipt,
+            I::NotSpread => Self::NotSpread,
+            I::Provisional => Self::Provisional,
+            I::Unconverted => Self::Unconverted,
+            I::Flagged => Self::Flagged,
+            I::BusinessUnlinked => Self::BusinessUnlinked,
+        }
+    }
+}
+
+/// How many transactions in a range have one issue.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdTxnIssueCount {
+    pub issue: HouseholdTxnIssue,
+    pub count: i32,
+}
+
+/// The ids of the instance's transactions with a live receipt.
+async fn receipt_txn_ids<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<std::collections::HashSet<String>> {
+    Ok(app
+        .db()
+        .list_household_receipt_txn_ids(instance_id)
+        .await?
+        .into_iter()
+        .collect())
+}
+
+/// The earliest date with an AUD/USD rate on or before it, as far as
+/// `txns` need to know: their earliest unconverted USD date when a rate
+/// covers it, else the first rate after it; `None` when there is none.
+async fn usd_rates_from<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    txns: &[db::HouseholdTxn],
+) -> Result<Option<String>> {
+    let Some(first) = txns
+        .iter()
+        .filter(|t| t.currency == "USD" && t.enrichment.aud_cents.is_none())
+        .map(|t| t.posted_date.as_str())
+        .min()
+    else {
+        return Ok(None);
+    };
+    let last = txns
+        .iter()
+        .map(|t| t.posted_date.as_str())
+        .max()
+        .unwrap_or(first);
+    let db = app.db();
+    if db
+        .get_household_fx_rate_on_or_before(instance_id, fx::PAIR_AUDUSD, first)
+        .await?
+        .is_some()
+    {
+        return Ok(Some(first.to_string()));
+    }
+    Ok(db
+        .list_household_fx_rates(instance_id, fx::PAIR_AUDUSD, first, last)
+        .await?
+        .into_iter()
+        .next()
+        .map(|r| r.date))
+}
+
+/// `householdTransactionIssueCounts`: how many of the transactions dated
+/// `from..=to` (every account's or one's) have each issue, every issue
+/// listed, in a fixed order.
+pub async fn issue_counts<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: Option<&str>,
+    from: &str,
+    to: &str,
+) -> Result<Vec<HouseholdTxnIssueCount>> {
+    use household::issues::{self as iss, Issue};
+    let instance = household_instance(app, instance_id).await?;
+    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
+    let receipts = receipt_txn_ids(app, &instance.id).await?;
+    let rates_from = usd_rates_from(app, &instance.id, &txns).await?;
+    let mut counts = std::collections::HashMap::<Issue, i32>::new();
+    for t in &txns {
+        let ctx = iss::Context {
+            has_receipt: receipts.contains(&t.id),
+            usd_rates_from: rates_from.as_deref(),
+        };
+        for i in iss::issues(t, ctx) {
+            *counts.entry(i).or_default() += 1;
+        }
+    }
+    Ok(Issue::ALL
+        .into_iter()
+        .map(|i| HouseholdTxnIssueCount {
+            issue: i.into(),
+            count: counts.get(&i).copied().unwrap_or(0),
+        })
+        .collect())
 }
 
 /// `householdTransactions`: dated `from..=to` (at most two years), oldest
@@ -999,21 +1161,23 @@ pub async fn list_transactions<A: App + HasDb>(
             base.unconfirmed = f.unconfirmed;
             base.flagged = f.flagged;
             base.provisional = f.provisional;
+            base.issue = f.issue.map(Into::into);
             base
         })
         .map_err(|e| anyhow!(e))?,
     };
+    let mut filter = filter;
     let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
-    // The receipts are read once, and only when the filter asks about them.
-    let with_receipt: std::collections::HashSet<String> = if filter.needs_receipts() {
-        app.db()
-            .list_household_receipt_txn_ids(&instance.id)
-            .await?
-            .into_iter()
-            .collect()
+    // The receipts and rates are read once, and only when the filter asks
+    // about them.
+    let with_receipt = if filter.needs_receipts() {
+        receipt_txn_ids(app, &instance.id).await?
     } else {
         Default::default()
     };
+    if filter.issue == Some(household::issues::Issue::Unconverted) {
+        filter.usd_rates_from = usd_rates_from(app, &instance.id, &txns).await?;
+    }
     Ok(txns
         .into_iter()
         .filter(|t| filter.matches(t, with_receipt.contains(&t.id)))

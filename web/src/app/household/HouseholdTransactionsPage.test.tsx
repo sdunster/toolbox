@@ -117,6 +117,10 @@ function usePage(calls: Record<string, unknown>[]) {
             : all,
           householdFxRates: [],
           householdReceiptCounts: [],
+          householdTransactionIssueCounts: [
+            { issue: "NO_KIND", count: 0 },
+            { issue: "MISSING_RECEIPT", count: 2 },
+          ],
         },
       });
     }),
@@ -202,6 +206,26 @@ describe("HouseholdTransactionsPage", () => {
     expect(calls.at(-1)).toMatchObject({
       filter: { descriptionContains: "t2" },
     });
+  });
+
+  it("lists what needs attention and narrows to it", async () => {
+    const calls: Record<string, unknown>[] = [];
+    usePage(calls);
+    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    const button = await screen.findByRole("button", {
+      name: "Missing receipts (2)",
+    });
+    // An issue nothing has isn't offered.
+    expect(
+      screen.queryByRole("button", { name: /No kind yet/ }),
+    ).not.toBeInTheDocument();
+    await userEvent.click(button);
+    await waitFor(() =>
+      expect(calls.at(-1)).toMatchObject({
+        filter: { issue: "MISSING_RECEIPT" },
+      }),
+    );
+    expect(await screen.findByText(/Tag it no-receipt/)).toBeInTheDocument();
   });
 
   it("says what is wrong with the range instead of asking", async () => {

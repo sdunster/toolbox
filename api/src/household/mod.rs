@@ -14,6 +14,7 @@ pub mod event;
 pub mod filter;
 pub mod fx;
 pub mod import;
+pub mod issues;
 pub mod links;
 pub mod nab;
 pub mod ofx;

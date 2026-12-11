@@ -255,7 +255,11 @@ function Content({ instanceId }: { instanceId: string }) {
         <Link to={transactionsPath()} className={link}>
           transactions
         </Link>
-        .
+        , or see{" "}
+        <Link to={transactionsPath({ from: isoDaysAgo(365) })} className={link}>
+          what needs attention
+        </Link>{" "}
+        over the last year.
       </p>
 
       <section className="flex flex-col gap-3">

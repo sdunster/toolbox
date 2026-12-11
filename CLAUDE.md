@@ -696,7 +696,16 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     `provisional`, `from`/`to`, `order`), and **the API does the filtering**
     (`householdTransactions(filter:)`, `household::filter::TxnFilter`; a split
     transaction matches a category, event or person when any part does). A row opens
-    to the shared details panel. `/app/household/explore`
+    to the shared details panel. **"Needs attention" (`household/issues.rs`)** is its
+    `issue` filter plus `householdTransactionIssueCounts` (MCP
+    `get_household_issue_counts`, and `issue` on `list_household_transactions`): no kind,
+    no category, an unlinked transfer (not `transfer.external`) or refund, a missing
+    receipt (spending ≥ $100 in `RECEIPT_CATEGORIES`, or business), not spread (spending
+    ≥ $200 in `SPREAD_CATEGORIES`), provisional, unconvertible to AUD, flagged, and
+    business spending with no finance link. The category lists and thresholds live in
+    that module only (the web's `ISSUES` help text describes them in words). **A check
+    is dismissed by a tag** — `no-link`, `no-receipt`, `no-spread` — so nothing new is
+    stored. `/app/household/explore`
     is for looking around in the spending: by month (baseline and one-off events
     stacked), category, event, merchant, beneficiary and account, each a list of buttons
     that narrows all the others, a person-by-category table, and the lines behind the

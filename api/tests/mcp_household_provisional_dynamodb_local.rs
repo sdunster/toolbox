@@ -639,3 +639,90 @@ async fn a_wrong_figure_is_corrected_in_place_not_voided() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn what_needs_attention_is_counted_and_listed() {
+    let Some(w) = world("prov-issues").await else {
+        return;
+    };
+    let range = json!({"from": "2026-01-01", "to": "2026-01-31"});
+    let counts = |v: &Value| -> std::collections::HashMap<String, i64> {
+        v["counts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["issue"].as_str().unwrap().to_string(),
+                    c["count"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    w.import().await;
+    let c = counts(
+        &w.call("get_household_issue_counts", range.clone())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(c.len(), 10, "every issue is listed");
+    assert_eq!(c["NO_KIND"], 3);
+    assert_eq!(c["MISSING_RECEIPT"], 0);
+
+    // $100 of electronics with no receipt, and a year's insurance unspread
+    // entered by hand.
+    let listed = w
+        .call("list_household_transactions", range.clone())
+        .await
+        .unwrap();
+    let woolworths = listed["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["description"].as_str().unwrap().contains("WOOLWORTHS"))
+        .unwrap()["id"]
+        .clone();
+    w.call(
+        "propose_household_enrichment",
+        json!({"proposals": [{"txnId": woolworths, "confidence": 90, "kind": "SPEND",
+                              "category": "shopping.electronics"}]}),
+    )
+    .await
+    .unwrap();
+    w.call(
+        "create_household_provisional_transaction",
+        json!({"accountId": w.account, "date": "2026-01-20", "amountCents": -25000,
+               "description": "Home insurance", "sourceRef": "<ins@example.test>",
+               "enrichment": {"kind": "SPEND", "category": "insurance.home"},
+               "confidence": 90}),
+    )
+    .await
+    .unwrap();
+    let c = counts(
+        &w.call("get_household_issue_counts", range.clone())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(c["NO_KIND"], 2);
+    assert_eq!(c["MISSING_RECEIPT"], 1);
+    assert_eq!(c["NOT_SPREAD"], 1);
+    assert_eq!(c["PROVISIONAL"], 1);
+
+    let mut args = range.clone();
+    args["issue"] = json!("MISSING_RECEIPT");
+    let missing = w.call("list_household_transactions", args).await.unwrap();
+    let missing = missing["transactions"].as_array().unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0]["id"], woolworths);
+
+    // A tag dismisses it.
+    w.call(
+        "propose_household_enrichment",
+        json!({"proposals": [{"txnId": woolworths, "confidence": 90,
+                              "tags": ["no-receipt"]}]}),
+    )
+    .await
+    .unwrap();
+    let c = counts(&w.call("get_household_issue_counts", range).await.unwrap());
+    assert_eq!(c["MISSING_RECEIPT"], 0);
+}
