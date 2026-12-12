@@ -665,8 +665,8 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
   `db::require_instance_kind` (a plain validation error for another kind), every support-only
   path already filters on `kind == Support`, and every finance-only path on `Finance`.
   - **MCP first.** The household feature is driven by AI clients through `mcp/household.rs`;
-    the web app is mostly for seeing what's in the database, and writes in exactly **two
-    ways**. One is `/app/household/review`, where a person confirms
+    the web app is mostly for seeing what's in the database, and writes in exactly **three
+    places**. One is `/app/household/review`, where a person confirms
     what was proposed (`confirmHouseholdEnrichment` with no values — "what's there is right",
     a whole group of identical proposals at a time) or flags it for follow-up (below).
     **A group says what a yes accepts**: proposals are grouped by their values _and_ by
@@ -683,14 +683,15 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     instance's live receipts read through `household_receipt`'s `instance_id-index`
     (`list_household_receipt_txn_ids`). That
     page exists because confirming is the one step that must be the person's own, and
-    1,400 proposals are not confirmed one sentence at a time. **The other is the
+    1,400 proposals are not confirmed one sentence at a time. **Another is the
     transaction editor** (`HouseholdTxnEditor.tsx`, the user's request of 2026-12-12): an
     "Edit" button in the shared details panel (so on the transactions, review and explore
     pages) and on the transaction page, for kind, category, merchant, who it was for,
     event, tags, essential, business and spread. It saves through
     `confirmHouseholdEnrichment` (`lib/householdEdit.ts`'s `buildConfirmation`: a changed
     value is set, an emptied one cleared, the rest not sent), so **saving also confirms
-    every value left as it was**, and the form says so. Links, splits, receipts, exact AUD
+    every value left as it was**, and the form says so. **The third is
+    `/app/household/investments`** (see "Investments" below). Links, splits, receipts, exact AUD
     amounts, events, merchants and rules are still made through an AI client: don't add
     forms for them without the user asking — add a tool.
   - **The read-only pages are four.** `/app/household` lists what is in the database
@@ -1185,9 +1186,8 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
   - **Balance checks (`household/balance.rs`, `{prefix}_household_balance_check`): a balance read
     off a statement, compared on every read.** `recordHouseholdBalance` (any member) stores one
     account's closing balance for one day — id `{account_id}#{date}`, so recording the day again
-    replaces it, and `removeHouseholdBalanceCheck` deletes a mistyped one (the only household row
-    that can be deleted: it is someone's assertion, not a fact from an export, and nothing
-    references it). **The verdict is never stored** (`balance::evaluate`, like coverage): `OK`/
+    replaces it, and `removeHouseholdBalanceCheck` deletes a mistyped one (it is someone's assertion, not a fact from an export, and nothing
+    references it; the only other household row that can be deleted is a holding with no history). **The verdict is never stored** (`balance::evaluate`, like coverage): `OK`/
     `MISMATCH`/`UNCHECKED` plus the expected balance are derived from the transactions as they
     are now, so a mismatch clears by itself once the missing file is imported, and no conflict
     row is raised. The expected balance is the export's own running balance at the end of that
@@ -1195,6 +1195,47 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     since — the first check of such an account anchors the rest. Either way imports must cover
     every day in between: a balance is `UNCHECKED`, never wrong, because of transactions nobody
     has imported. Balances are signed like amounts (money owed is negative).
+
+  - **Investments (`household/portfolio.rs`, `graphql/household_portfolio.rs`,
+    `mcp/household_portfolio.rs`, `{prefix}_household_holding`): shares and funds, per person or
+    joint.** A holding is one security with one set of owners (one person, or several in equal
+    shares); the same security owned differently is another holding. **What is stored is what
+    happened** — a list of entries (buy, sell, split, became/ceased resident, return of capital,
+    cost base adjustment, dividend) — and **everything else is replayed from it on every read**
+    (`portfolio::replay`): parcels, cost base, gains, returns. So any entry can be corrected or
+    removed, and every write replays first and is refused whole if the history no longer works out
+    (more sold than was held). Don't store a derived figure. Entries aren't bank transactions: they
+    reference none, count in no spending total and change no account.
+    - **Cost base is per owner**, because a residency change happens to a person: one owner of a
+      joint holding can be reset while the other isn't. `invested` (what was really paid) is kept
+      beside `cost base` (for tax) and is what returns are measured against — a reset is not a
+      profit. Owners and currency are fixed once there is a history.
+    - **Residency is read off the entries of every holding** (`Timeline::of`): `BECAME_RESIDENT`
+      resets an owner's cost base and acquisition date to market value that day; `CEASED_RESIDENT`
+      is a deemed sale at market value, taxed, then the same reset (the choice to disregard that
+      gain isn't modelled — the UI and tools say so). A holding owned that day with no market value
+      given is a reported problem. Gains and dividends while a foreign resident are listed and not
+      counted.
+    - **All tax figures are AUD**, each trade at the RBA rate on or before its day, or the rate
+      given on the entry (`fxRate`, needed for currencies other than USD and before the first rate
+      loaded). A rate too old for its trade, or for today's valuation, is a reported problem. Money,
+      units and prices are integers throughout; the only float is the annualised return.
+    - **The tax rules are in code, per Australian financial year** (`portfolio::tax_year`): the
+      12-month test counts neither end day, losses come off undiscounted gains before discounted
+      ones, then the 50% discount; losses carry forward from year to year _as recorded here_.
+      **From 1 July 2027 the discount is replaced by indexation**, which isn't implemented
+      (`LAST_DISCOUNT_YEAR`): later years report gross gains, net figures are `null`, and
+      `REFORM_NOTE` says why. Never show a discounted figure for those years.
+    - **The workbook (`downloadHouseholdInvestmentWorkbook`, `household/portfolio_workbook.rs`)**
+      shares `finance::workbook`'s table writer. Its Summary repeats `person_year`'s arithmetic as
+      live formulas with the values cached: change both together.
+    - **Prices are entered, never fetched** (`setHouseholdPrices`, by symbol, for everybody's
+      holding of it). **Web**: `/app/household/investments` (by owner; add a holding, update prices,
+      record one person's residency change on all their holdings at once, export a year) and
+      `/investments/:id` (parcels, history, gains; record, correct and remove entries). The user
+      asked for these forms.
+    - An identical entry (same holding, day and values) is refused unless `allowDuplicates`, so a
+      repeated call can't double a trade.
 
 - **OAuth tokens (`mtoa_`/`mtor_`) are for the MCP interface only and never reach GraphQL.**
   `api/src/oauth.rs` holds one `oauth_grant` row per client a user authorizes (access + refresh

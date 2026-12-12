@@ -24,31 +24,33 @@ pub fn filename(report: &TaxYearReport) -> String {
     format!("Tax-Workbook-FY{y}-{:02}.xlsx", (y + 1) % 100)
 }
 
-enum Cell {
+pub(crate) enum Cell {
     Text(String),
     Money(i64),
     Int(i64),
     Km(i64),
+    /// Hundred-millionths of a share (`household::portfolio::UNIT_SCALE`).
+    Units(i64),
 }
 
-fn text(s: impl Into<String>) -> Cell {
+pub(crate) fn text(s: impl Into<String>) -> Cell {
     Cell::Text(s.into())
 }
 
-struct Formats {
-    title: Format,
-    heading: Format,
-    header: Format,
-    money: Format,
-    money_bold: Format,
-    total_label: Format,
-    km: Format,
-    wrap: Format,
-    muted: Format,
+pub(crate) struct Formats {
+    pub(crate) title: Format,
+    pub(crate) heading: Format,
+    pub(crate) header: Format,
+    pub(crate) money: Format,
+    pub(crate) money_bold: Format,
+    pub(crate) total_label: Format,
+    pub(crate) km: Format,
+    pub(crate) wrap: Format,
+    pub(crate) muted: Format,
 }
 
 impl Formats {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let money = "#,##0.00;-#,##0.00";
         Self {
             title: Format::new().set_bold().set_font_size(14),
@@ -89,28 +91,28 @@ fn dollars(cents: i64) -> f64 {
 }
 
 /// A formula with its value cached as `cents`.
-fn money_formula(formula: String, cents: i64) -> Formula {
+pub(crate) fn money_formula(formula: String, cents: i64) -> Formula {
     Formula::new(formula).set_result(format!("{:.2}", dollars(cents)))
 }
 
 /// An itemised sheet: a header row, one row per item, and a total row under
 /// each money column named in `totals`.
-struct Table {
-    sheet: &'static str,
-    columns: Vec<(&'static str, f64)>,
-    rows: Vec<Vec<Cell>>,
-    totals: Vec<usize>,
+pub(crate) struct Table {
+    pub(crate) sheet: &'static str,
+    pub(crate) columns: Vec<(&'static str, f64)>,
+    pub(crate) rows: Vec<Vec<Cell>>,
+    pub(crate) totals: Vec<usize>,
 }
 
 /// Where a written table's data lives, for formulas on other sheets.
-struct Written {
+pub(crate) struct Written {
     sheet: &'static str,
     rows: usize,
 }
 
 impl Written {
     /// `'Sheet'!$C$2:$C$9`, or `None` for a table with no rows.
-    fn range(&self, col: usize) -> Option<String> {
+    pub(crate) fn range(&self, col: usize) -> Option<String> {
         (self.rows > 0).then(|| {
             let c = col_name(col as u16);
             format!("'{}'!${c}$2:${c}${}", self.sheet, self.rows + 1)
@@ -124,7 +126,11 @@ impl Written {
     }
 }
 
-fn write_table(wb: &mut Workbook, f: &Formats, table: Table) -> Result<Written, XlsxError> {
+pub(crate) fn write_table(
+    wb: &mut Workbook,
+    f: &Formats,
+    table: Table,
+) -> Result<Written, XlsxError> {
     let ws = wb.add_worksheet();
     ws.set_name(table.sheet)?;
     for (c, (name, width)) in table.columns.iter().enumerate() {
@@ -150,6 +156,9 @@ fn write_table(wb: &mut Workbook, f: &Formats, table: Table) -> Result<Written, 
                 }
                 Cell::Km(tenths) => {
                     ws.write_number_with_format(r, c, *tenths as f64 / 10.0, &f.km)?;
+                }
+                Cell::Units(n) => {
+                    ws.write_number(r, c, *n as f64 / 1e8)?;
                 }
             }
         }

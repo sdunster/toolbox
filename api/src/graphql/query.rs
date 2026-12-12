@@ -33,6 +33,9 @@ use super::household::{
     HouseholdSpendingLines, HouseholdSpendingSummary, HouseholdTransaction,
     HouseholdTransferSuggestions,
 };
+use super::household_portfolio::{
+    self as hpf, HouseholdHoldingInfo, HouseholdInvestmentTaxYear, HouseholdPortfolio,
+};
 use super::household_receipts::{
     self as hr, HouseholdReceipt, HouseholdReceiptFile, HouseholdReceiptItemMatches,
 };
@@ -3910,6 +3913,60 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdEvent>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::list_events(&**app, instance_id.as_str(), include_archived).await
+    }
+
+    /// A household's investments as they stand: each holding's units, cost
+    /// base, parcels, history and return, worked out from what was recorded,
+    /// with totals per set of owners. `personId` keeps only holdings that
+    /// person owns or part-owns. Figures are AUD. Member; refuses another
+    /// kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_portfolio(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        person_id: Option<ID>,
+    ) -> Result<HouseholdPortfolio> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hpf::portfolio(
+            &**app,
+            instance_id.as_str(),
+            person_id.as_ref().map(|p| p.as_str()),
+        )
+        .await
+    }
+
+    /// One holding. `null` when it's missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn household_holding(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+    ) -> Result<Option<HouseholdHoldingInfo>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hpf::holding(ctx, &**app, id.as_str()).await
+    }
+
+    /// Capital gains and dividends for one Australian financial year
+    /// (`financialYear` is the year it starts in), per person; a joint
+    /// holding's are shared equally. A guide for an accountant, not advice.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_investment_tax_year(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        financial_year: i32,
+        person_id: Option<ID>,
+    ) -> Result<HouseholdInvestmentTaxYear> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hpf::tax_year(
+            &**app,
+            instance_id.as_str(),
+            financial_year,
+            person_id.as_ref().map(|p| p.as_str()),
+        )
+        .await
     }
 
     /// A household instance's rules, in the order they run. Member; refuses

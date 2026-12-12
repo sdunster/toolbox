@@ -29,6 +29,7 @@
 
 pub mod finance;
 pub mod household;
+pub mod household_portfolio;
 pub mod household_provisional;
 pub mod household_purchase;
 pub mod household_receipts;
@@ -150,8 +151,8 @@ const INSTRUCTIONS: &str = "Toolbox is a multi-tenant support-ticket and finance
     cannot be unsent; no other finance tool sends email. `finalize_invoice` and \
     `issue_credit_note` are irreversible: only call them when the user has explicitly asked \
     for that specific invoice or credit note. Household tools apply to HOUSEHOLD instances \
-    only (a family's personal finances: people, accounts, bank transactions) and never \
-    send email.";
+    only (a family's personal finances: people, accounts, bank transactions, investments) \
+    and never send email.";
 
 // ── Tool registry ───────────────────────────────────────────────────────────
 
@@ -166,6 +167,7 @@ fn tool_catalogue() -> Vec<Value> {
     tools.extend(household_receipts::catalogue());
     tools.extend(household_provisional::catalogue());
     tools.extend(household_purchase::catalogue());
+    tools.extend(household_portfolio::catalogue());
     tools
 }
 
@@ -201,6 +203,9 @@ where
         return outcome;
     }
     if let Some(outcome) = household_purchase::dispatch(ctx, name, arguments).await {
+        return outcome;
+    }
+    if let Some(outcome) = household_portfolio::dispatch(ctx, name, arguments).await {
         return outcome;
     }
     if let Some(outcome) = household_receipts::dispatch(ctx, name, arguments).await {

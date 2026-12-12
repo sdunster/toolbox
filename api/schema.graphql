@@ -1163,6 +1163,21 @@ type HouseholdDateRange {
 	end: String!
 }
 
+type HouseholdDividend {
+	holdingId: ID!
+	eventId: ID!
+	personId: ID!
+	date: String!
+	amountCents: Int!
+	frankedCents: Int!
+	frankingCreditCents: Int!
+	taxWithheldCents: Int!
+	"""
+	`false`: paid while a foreign resident, so not counted.
+	"""
+	counted: Boolean!
+}
+
 """
 How an enrichment change was made.
 """
@@ -1573,6 +1588,43 @@ type HouseholdFxRate {
 }
 
 """
+One owner's gain or loss on one parcel. AUD.
+"""
+type HouseholdGain {
+	holdingId: ID!
+	eventId: ID!
+	kind: HouseholdHoldingEventKind!
+	personId: ID!
+	date: String!
+	acquired: String!
+	"""
+	The whole holding's, of which this owner has one `ownerCount`th.
+	"""
+	units: String!
+	ownerCount: Int!
+	"""
+	After brokerage.
+	"""
+	proceedsCents: Int!
+	costBaseCents: Int!
+	gainCents: Int!
+	treatment: HouseholdGainTreatment!
+}
+
+enum HouseholdGainTreatment {
+	"""
+	Held at least 12 months: the 50% discount applies.
+	"""
+	DISCOUNT
+	NO_DISCOUNT
+	LOSS
+	"""
+	Made while a foreign resident: listed, not counted.
+	"""
+	FOREIGN_RESIDENT
+}
+
+"""
 A row of an export a conflict held back.
 """
 type HouseholdHeldRow {
@@ -1581,6 +1633,175 @@ type HouseholdHeldRow {
 	amountCents: Int!
 	description: String!
 	balanceAfterCents: Int
+}
+
+"""
+One entry in a holding's history, as recorded. See
+`HouseholdHoldingEventInput` for what each field means.
+"""
+type HouseholdHoldingEvent {
+	id: ID!
+	kind: HouseholdHoldingEventKind!
+	date: String!
+	units: String
+	unitPrice: String
+	amountCents: Int
+	feesCents: Int
+	parcels: [HouseholdParcelPick!]!
+	newUnits: Int
+	oldUnits: Int
+	personIds: [ID!]!
+	frankedCents: Int
+	frankingCreditCents: Int
+	taxWithheldCents: Int
+	fxRate: String
+	note: String
+	createdAt: Int!
+}
+
+"""
+One entry. Which fields apply depends on `kind`; one that doesn't is
+refused. Amounts are in the holding's currency.
+"""
+input HouseholdHoldingEventInput {
+	kind: HouseholdHoldingEventKind!
+	"""
+	`YYYY-MM-DD`: for a trade, the contract date (not settlement).
+	"""
+	date: String!
+	"""
+	`BUY`/`SELL`: how many, up to 8 decimals. `SPLIT`: optionally the
+	whole holding afterwards, when rounding changed it.
+	"""
+	units: String
+	"""
+	`BUY`/`SELL`: give this or `amountCents`. A residency change: the
+	market value of one unit that day. Up to 6 decimals.
+	"""
+	unitPrice: String
+	"""
+	`BUY`/`SELL`: the total before fees. `RETURN_OF_CAPITAL`: the cash
+	paid. `COST_BASE_ADJUSTMENT`: signed. `DIVIDEND`: before any tax
+	withheld, franking credits not included.
+	"""
+	amountCents: Int
+	"""
+	`BUY`/`SELL`: brokerage.
+	"""
+	feesCents: Int
+	"""
+	`SELL`: the parcels sold; first in, first out when left out.
+	"""
+	parcels: [HouseholdParcelInput!]
+	"""
+	`SPLIT`: 4 and 1 for a 4-for-1; 1 and 10 for a 1-for-10
+	consolidation.
+	"""
+	newUnits: Int
+	oldUnits: Int
+	"""
+	A residency change: which owners' it was; all when left out.
+	"""
+	personIds: [ID!]
+	frankedCents: Int
+	frankingCreditCents: Int
+	taxWithheldCents: Int
+	"""
+	Units of the holding's currency per 1 AUD that day. Left out, the
+	household's loaded rate is used (USD only).
+	"""
+	fxRate: String
+	note: String
+}
+
+"""
+What an entry in a holding's history records.
+"""
+enum HouseholdHoldingEventKind {
+	BUY
+	SELL
+	"""
+	Or a consolidation.
+	"""
+	SPLIT
+	"""
+	Resets the cost base to market value on that day, and the date
+	acquired to it.
+	"""
+	BECAME_RESIDENT
+	"""
+	A deemed sale at market value (CGT event I1), then the same reset.
+	"""
+	CEASED_RESIDENT
+	"""
+	Cash out of capital: lowers the cost base.
+	"""
+	RETURN_OF_CAPITAL
+	"""
+	A change to the cost base with no cash, such as an AMIT statement's.
+	"""
+	COST_BASE_ADJUSTMENT
+	DIVIDEND
+}
+
+"""
+One security held by one person, or jointly, as it stands today.
+"""
+type HouseholdHoldingInfo {
+	id: ID!
+	symbol: String!
+	name: String!
+	currency: String!
+	ownerPersonIds: [ID!]!
+	accountId: ID
+	notes: String
+	units: String!
+	"""
+	In the holding's currency and today's units.
+	"""
+	unitPrice: String
+	priceDate: String
+	figures: HouseholdReturnFigures!
+	"""
+	Money-weighted yearly return in basis points; `null` in the first
+	year or without a price.
+	"""
+	annualisedReturnBps: Int
+	parcels: [HouseholdParcel!]!
+	gains: [HouseholdGain!]!
+	"""
+	In the order they apply.
+	"""
+	events: [HouseholdHoldingEvent!]!
+	"""
+	What makes its figures doubtful.
+	"""
+	problems: [String!]!
+}
+
+"""
+`createHouseholdHolding`/`updateHouseholdHolding`'s argument (update is a
+full replace). Owners and currency can't change once there is a history.
+"""
+input HouseholdHoldingInput {
+	"""
+	`VAS.AX`, `AAPL`; stored uppercase.
+	"""
+	symbol: String!
+	name: String!
+	"""
+	The currency it trades in; `null`/blank means `AUD`.
+	"""
+	currency: String
+	"""
+	One person, or several who own it jointly in equal shares.
+	"""
+	ownerPersonIds: [ID!]!
+	"""
+	The brokerage account it is held in.
+	"""
+	accountId: ID
+	notes: String
 }
 
 """
@@ -1648,6 +1869,17 @@ type HouseholdImportResult {
 	is matched by an import.
 	"""
 	provisionalSuggestions: [HouseholdProvisionalSuggestion!]!
+}
+
+type HouseholdInvestmentTaxYear {
+	"""
+	The year it starts in.
+	"""
+	financialYear: Int!
+	people: [HouseholdPersonTaxYear!]!
+	gains: [HouseholdGain!]!
+	dividends: [HouseholdDividend!]!
+	problems: [String!]!
 }
 
 """
@@ -1788,6 +2020,61 @@ type HouseholdMerchant {
 	updatedAt: Int!
 }
 
+input HouseholdNewHoldingEventInput {
+	holdingId: ID!
+	event: HouseholdHoldingEventInput!
+}
+
+"""
+What is left of one purchase.
+"""
+type HouseholdParcel {
+	buyEventId: ID!
+	bought: String!
+	"""
+	In today's units.
+	"""
+	units: String!
+	"""
+	AUD.
+	"""
+	costBaseCents: Int!
+	investedCents: Int!
+	owners: [HouseholdParcelOwner!]!
+}
+
+input HouseholdParcelInput {
+	"""
+	The `BUY` entry that made the parcel.
+	"""
+	buyEventId: ID!
+	"""
+	In units as they were on the day of the sale.
+	"""
+	units: String!
+}
+
+type HouseholdParcelOwner {
+	personId: ID!
+	"""
+	The day it counts as acquired for CGT.
+	"""
+	acquired: String!
+	"""
+	AUD.
+	"""
+	costBaseCents: Int!
+	"""
+	Whether a sale today would get the 12-month discount.
+	"""
+	heldTwelveMonths: Boolean!
+}
+
+type HouseholdParcelPick {
+	buyEventId: ID!
+	units: String!
+}
+
 type HouseholdPerson {
 	id: ID!
 	name: String!
@@ -1812,6 +2099,71 @@ input HouseholdPersonInput {
 enum HouseholdPersonKindType {
 	ADULT
 	CHILD
+}
+
+"""
+One person's year. The five nullable figures are `null` from 2027–28,
+when the 50% discount no longer applies — see the year's `problems`.
+"""
+type HouseholdPersonTaxYear {
+	personId: ID!
+	discountGainsCents: Int!
+	otherGainsCents: Int!
+	"""
+	Both of the above, before losses and the discount.
+	"""
+	totalGainsCents: Int!
+	"""
+	Positive.
+	"""
+	lossesCents: Int!
+	foreignResidentGainsCents: Int!
+	"""
+	Only losses recorded here.
+	"""
+	lossesBroughtForwardCents: Int
+	lossesAppliedCents: Int
+	discountCents: Int
+	netCapitalGainCents: Int
+	lossesCarriedForwardCents: Int
+	dividendsCents: Int!
+	frankedCents: Int!
+	unfrankedCents: Int!
+	frankingCreditsCents: Int!
+	taxWithheldCents: Int!
+}
+
+type HouseholdPortfolio {
+	"""
+	By symbol.
+	"""
+	holdings: [HouseholdHoldingInfo!]!
+	groups: [HouseholdPortfolioGroup!]!
+	totals: HouseholdReturnFigures!
+	"""
+	Residency dates that contradict each other.
+	"""
+	problems: [String!]!
+}
+
+"""
+Holdings with the same owners, added together.
+"""
+type HouseholdPortfolioGroup {
+	ownerPersonIds: [ID!]!
+	figures: HouseholdReturnFigures!
+}
+
+input HouseholdPriceInput {
+	symbol: String!
+	"""
+	The day the price was read (`YYYY-MM-DD`).
+	"""
+	date: String!
+	"""
+	In the holding's currency.
+	"""
+	unitPrice: String!
 }
 
 """
@@ -2217,6 +2569,46 @@ Where to upload a receipt's file: PUT it to `uploadUrl` with the same
 type HouseholdReceiptUpload {
 	key: String!
 	uploadUrl: String!
+}
+
+"""
+An AUD summary of one holding or several. A market figure is `null` when
+a holding has no price recorded.
+"""
+type HouseholdReturnFigures {
+	"""
+	For tax, of what is held now.
+	"""
+	costBaseCents: Int!
+	"""
+	What was actually paid for what is held now. Differs from the cost
+	base after a residency reset or an adjustment.
+	"""
+	investedCents: Int!
+	"""
+	Everything ever paid, including for units since sold.
+	"""
+	boughtCents: Int!
+	marketValueCents: Int
+	"""
+	Market value less what was paid.
+	"""
+	unrealisedCents: Int
+	"""
+	Market value less the cost base: what selling would add to taxable
+	gains, before any discount.
+	"""
+	unrealisedTaxableCents: Int
+	realisedCents: Int!
+	"""
+	Dividends after tax withheld, and capital returned.
+	"""
+	incomeCents: Int!
+	totalReturnCents: Int
+	"""
+	`totalReturnCents` as a percentage of `boughtCents`, in basis points.
+	"""
+	totalReturnBps: Int
 }
 
 type HouseholdReviewItem {
@@ -4465,6 +4857,54 @@ type MutationRoot {
 	"""
 	removeHouseholdBalanceCheck(id: ID!): ID!
 	"""
+	Add a holding: one security owned by one person, or jointly in equal
+	shares. It starts empty; `addHouseholdHoldingEvents` records its
+	history. Member; refuses another kind.
+	"""
+	createHouseholdHolding(instanceId: ID!, input: HouseholdHoldingInput!): HouseholdHoldingInfo!
+	"""
+	Change a holding's details (a full replace). Its owners and currency
+	are fixed once it has a history. Any member; `NOT_FOUND` for one
+	that's missing or not yours.
+	"""
+	updateHouseholdHolding(id: ID!, input: HouseholdHoldingInput!): HouseholdHoldingInfo!
+	"""
+	Delete a holding with no history; `CONFLICT` for one that has any.
+	"""
+	deleteHouseholdHolding(id: ID!): ID!
+	"""
+	Record buys, sales, splits, residency changes, returns of capital and
+	dividends — up to 50, on any of the household's holdings, all or
+	nothing. Refused when a history wouldn't work out (more sold than
+	held on that day), or when the same entry is already there unless
+	`allowDuplicates`. Returns the holdings changed. Member; refuses
+	another kind.
+	"""
+	addHouseholdHoldingEvents(instanceId: ID!, events: [HouseholdNewHoldingEventInput!]!, allowDuplicates: Boolean! = false): [HouseholdHoldingInfo!]!
+	"""
+	Correct an entry (a full replace). Everything after it is worked out
+	again; refused when that no longer adds up.
+	"""
+	updateHouseholdHoldingEvent(holdingId: ID!, eventId: ID!, event: HouseholdHoldingEventInput!): HouseholdHoldingInfo!
+	"""
+	Remove an entry made by mistake; refused when what follows needs it.
+	"""
+	removeHouseholdHoldingEvent(holdingId: ID!, eventId: ID!): HouseholdHoldingInfo!
+	"""
+	Record current prices by symbol, each for every holding of it.
+	Toolbox fetches none itself. A price older than the one recorded is
+	ignored. Returns the holdings changed. Member; refuses another kind.
+	"""
+	setHouseholdPrices(instanceId: ID!, prices: [HouseholdPriceInput!]!): [HouseholdHoldingInfo!]!
+	"""
+	One financial year of `householdInvestmentTaxYear` as an `.xlsx` for
+	an accountant: a summary per person over every gain, dividend, parcel
+	held at 30 June and entry of the year. Returns a presigned link. A
+	mutation, like `downloadTaxWorkbook`, because it stores the file
+	(under `exports/`, expired after a day). Member; refuses another kind.
+	"""
+	downloadHouseholdInvestmentWorkbook(instanceId: ID!, financialYear: Int!, personId: ID): String!
+	"""
 	Create a client in a finance instance. Member, like `createProject`;
 	rejects a support instance. See `ClientInput`.
 	"""
@@ -5107,6 +5547,25 @@ type QueryRoot {
 	Member; refuses another kind.
 	"""
 	householdEvents(instanceId: ID!, includeArchived: Boolean! = false): [HouseholdEvent!]!
+	"""
+	A household's investments as they stand: each holding's units, cost
+	base, parcels, history and return, worked out from what was recorded,
+	with totals per set of owners. `personId` keeps only holdings that
+	person owns or part-owns. Figures are AUD. Member; refuses another
+	kind.
+	"""
+	householdPortfolio(instanceId: ID!, personId: ID): HouseholdPortfolio!
+	"""
+	One holding. `null` when it's missing or not yours.
+	"""
+	householdHolding(id: ID!): HouseholdHoldingInfo
+	"""
+	Capital gains and dividends for one Australian financial year
+	(`financialYear` is the year it starts in), per person; a joint
+	holding's are shared equally. A guide for an accountant, not advice.
+	Member; refuses another kind.
+	"""
+	householdInvestmentTaxYear(instanceId: ID!, financialYear: Int!, personId: ID): HouseholdInvestmentTaxYear!
 	"""
 	A household instance's rules, in the order they run. Member; refuses
 	another kind.

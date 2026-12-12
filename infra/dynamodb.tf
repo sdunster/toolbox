@@ -1458,6 +1458,41 @@ resource "aws_dynamodb_table" "household_balance_check" {
   }
 }
 
+# ── household_holding ────────────────────────────────────────────────────────
+# One security held by one person or jointly, with its whole history (buys,
+# sales, splits, residency changes, dividends) as one JSON attribute. Units,
+# cost base and gains are derived on read, never stored.
+
+resource "aws_dynamodb_table" "household_holding" {
+  name                        = "${var.db_prefix}_household_holding"
+  billing_mode                = "PAY_PER_REQUEST"
+  hash_key                    = "id"
+  deletion_protection_enabled = true
+
+  point_in_time_recovery {
+    enabled                 = true
+    recovery_period_in_days = 35
+  }
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  attribute {
+    name = "instance_id"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name = "instance_id-index"
+    key_schema {
+      attribute_name = "instance_id"
+      key_type       = "HASH"
+    }
+    projection_type = "ALL"
+  }
+}
+
 # ── household_receipt / household_receipt_item ───────────────────────────────
 # The evidence for a household transaction: a file in the mail bucket under
 # `household-receipts/`, what it says, and the lines on it. A receipt moves

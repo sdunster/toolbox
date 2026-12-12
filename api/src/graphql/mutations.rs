@@ -42,6 +42,10 @@ use super::household::{
     HouseholdMerchant, HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
     HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction,
 };
+use super::household_portfolio::{
+    self as hpf, HouseholdHoldingEventInput, HouseholdHoldingInfo, HouseholdHoldingInput,
+    HouseholdNewHoldingEventInput, HouseholdPriceInput,
+};
 use super::household_provisional as hp;
 use super::household_receipts::{
     self as hr, HouseholdItemGroupInput, HouseholdItemSplitResult, HouseholdReceipt,
@@ -5437,6 +5441,127 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         Ok(ID(
             hh::remove_balance_check(ctx, &*self.app, id.as_str()).await?
         ))
+    }
+
+    // ── Household investments ─────────────────────────────────────────────────
+
+    /// Add a holding: one security owned by one person, or jointly in equal
+    /// shares. It starts empty; `addHouseholdHoldingEvents` records its
+    /// history. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_holding(
+        &self,
+        instance_id: ID,
+        input: HouseholdHoldingInput,
+    ) -> Result<HouseholdHoldingInfo> {
+        hpf::create_holding(&*self.app, instance_id.as_str(), &input).await
+    }
+
+    /// Change a holding's details (a full replace). Its owners and currency
+    /// are fixed once it has a history. Any member; `NOT_FOUND` for one
+    /// that's missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_holding(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        input: HouseholdHoldingInput,
+    ) -> Result<HouseholdHoldingInfo> {
+        hpf::update_holding(ctx, &*self.app, id.as_str(), &input).await
+    }
+
+    /// Delete a holding with no history; `CONFLICT` for one that has any.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn delete_household_holding(&self, ctx: &Context<'_>, id: ID) -> Result<ID> {
+        Ok(ID(hpf::delete_holding(ctx, &*self.app, id.as_str()).await?))
+    }
+
+    /// Record buys, sales, splits, residency changes, returns of capital and
+    /// dividends — up to 50, on any of the household's holdings, all or
+    /// nothing. Refused when a history wouldn't work out (more sold than
+    /// held on that day), or when the same entry is already there unless
+    /// `allowDuplicates`. Returns the holdings changed. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn add_household_holding_events(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        events: Vec<HouseholdNewHoldingEventInput>,
+        #[graphql(default = false)] allow_duplicates: bool,
+    ) -> Result<Vec<HouseholdHoldingInfo>> {
+        hpf::add_events(
+            ctx,
+            &*self.app,
+            instance_id.as_str(),
+            &events,
+            allow_duplicates,
+        )
+        .await
+    }
+
+    /// Correct an entry (a full replace). Everything after it is worked out
+    /// again; refused when that no longer adds up.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_holding_event(
+        &self,
+        ctx: &Context<'_>,
+        holding_id: ID,
+        event_id: ID,
+        event: HouseholdHoldingEventInput,
+    ) -> Result<HouseholdHoldingInfo> {
+        hpf::update_event(
+            ctx,
+            &*self.app,
+            holding_id.as_str(),
+            event_id.as_str(),
+            &event,
+        )
+        .await
+    }
+
+    /// Remove an entry made by mistake; refused when what follows needs it.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn remove_household_holding_event(
+        &self,
+        ctx: &Context<'_>,
+        holding_id: ID,
+        event_id: ID,
+    ) -> Result<HouseholdHoldingInfo> {
+        hpf::remove_event(ctx, &*self.app, holding_id.as_str(), event_id.as_str()).await
+    }
+
+    /// Record current prices by symbol, each for every holding of it.
+    /// Toolbox fetches none itself. A price older than the one recorded is
+    /// ignored. Returns the holdings changed. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn set_household_prices(
+        &self,
+        instance_id: ID,
+        prices: Vec<HouseholdPriceInput>,
+    ) -> Result<Vec<HouseholdHoldingInfo>> {
+        hpf::set_prices(&*self.app, instance_id.as_str(), &prices).await
+    }
+
+    /// One financial year of `householdInvestmentTaxYear` as an `.xlsx` for
+    /// an accountant: a summary per person over every gain, dividend, parcel
+    /// held at 30 June and entry of the year. Returns a presigned link. A
+    /// mutation, like `downloadTaxWorkbook`, because it stores the file
+    /// (under `exports/`, expired after a day). Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn download_household_investment_workbook(
+        &self,
+        instance_id: ID,
+        financial_year: i32,
+        person_id: Option<ID>,
+    ) -> Result<String> {
+        hpf::download_workbook(
+            &*self.app,
+            instance_id.as_str(),
+            financial_year,
+            person_id.as_ref().map(|p| p.as_str()),
+        )
+        .await
     }
 
     // ── Clients ───────────────────────────────────────────────────────────────

@@ -18,6 +18,8 @@ pub mod issues;
 pub mod links;
 pub mod nab;
 pub mod ofx;
+pub mod portfolio;
+pub mod portfolio_workbook;
 pub mod provisional;
 pub mod receipt;
 pub mod rules;

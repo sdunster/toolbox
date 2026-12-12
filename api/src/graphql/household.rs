@@ -327,7 +327,9 @@ pub(super) async fn household_instance<A: App + HasDb>(
     Ok(instance)
 }
 
-fn caller_memberships<'a>(ctx: &'a Context<'_>) -> Result<&'a [crate::auth::Membership]> {
+pub(super) fn caller_memberships<'a>(
+    ctx: &'a Context<'_>,
+) -> Result<&'a [crate::auth::Membership]> {
     match ctx.data_opt::<AuthInfo>() {
         Some(AuthInfo::User { memberships, .. }) => Ok(memberships.as_slice()),
         _ => Err(ApiError::forbidden("Must be authenticated as a user").into()),

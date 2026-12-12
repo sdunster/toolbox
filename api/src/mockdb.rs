@@ -691,6 +691,28 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn save_household_holdings(&self, _h: &[db::HouseholdHolding]) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn get_household_holdings<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdHolding>>> {
+        Self::unsupported()
+    }
+
+    async fn list_household_holdings_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdHolding>> {
+        Self::unsupported()
+    }
+
+    async fn delete_household_holding(&self, _id: &str, _version: u64) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
     async fn put_household_fx_rates(
         &self,
         _instance_id: &str,

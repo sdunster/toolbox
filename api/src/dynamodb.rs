@@ -869,6 +869,86 @@ impl TryInto<db::HouseholdBalanceCheck> for Item {
     }
 }
 
+impl TryInto<db::HouseholdHolding> for Item {
+    type Error = HydrationError;
+    fn try_into(self) -> Result<db::HouseholdHolding, Self::Error> {
+        let need = |f: &str| anyhow!("HouseholdHolding missing {f}");
+        let text = |f: &str| self.string_field(f)?.ok_or_else(|| need(f));
+        let price = match (
+            self.string_field("price_date")?,
+            self.i64_field("price_micros")?,
+        ) {
+            (Some(date), Some(unit_price_micros)) => Some(db::HoldingPrice {
+                date,
+                unit_price_micros,
+            }),
+            _ => None,
+        };
+        Ok(db::HouseholdHolding {
+            id: self.id()?,
+            instance_id: text("instance_id")?,
+            fields: db::HouseholdHoldingFields {
+                symbol: text("symbol")?,
+                name: text("name")?,
+                currency: text("currency")?,
+                owner_person_ids: serde_json::from_str(&text("owner_person_ids")?)
+                    .map_err(|e| anyhow!("HouseholdHolding has corrupt owner_person_ids: {e}"))?,
+                account_id: self.string_field("account_id")?,
+                notes: self.string_field("notes")?,
+            },
+            events: match self.string_field("events")? {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| anyhow!("HouseholdHolding has corrupt events: {e}"))?,
+                None => Vec::new(),
+            },
+            price,
+            version: self.i64_field("version")?.ok_or_else(|| need("version"))? as u64,
+            created_at: self
+                .i64_field("created_at")?
+                .ok_or_else(|| need("created_at"))? as u64,
+            updated_at: self
+                .i64_field("updated_at")?
+                .ok_or_else(|| need("updated_at"))? as u64,
+        })
+    }
+}
+
+/// A holding's whole row; optional attributes are left out when unset.
+fn household_holding_item(h: &db::HouseholdHolding) -> db::Result<HashMap<String, AttributeValue>> {
+    let s = |v: &str| AttributeValue::S(v.to_string());
+    let n = |v: i64| AttributeValue::N(v.to_string());
+    let json_err = |e: serde_json::Error| {
+        db::Error::Infrastructure(format!("serializing household holding: {e}"))
+    };
+    let owners = serde_json::to_string(&h.fields.owner_person_ids).map_err(json_err)?;
+    let mut item = HashMap::from([
+        ("id".to_string(), s(&h.id)),
+        ("instance_id".to_string(), s(&h.instance_id)),
+        ("symbol".to_string(), s(&h.fields.symbol)),
+        ("name".to_string(), s(&h.fields.name)),
+        ("currency".to_string(), s(&h.fields.currency)),
+        ("owner_person_ids".to_string(), s(&owners)),
+        ("version".to_string(), n(h.version as i64)),
+        ("created_at".to_string(), n(h.created_at as i64)),
+        ("updated_at".to_string(), n(h.updated_at as i64)),
+    ]);
+    if let Some(a) = &h.fields.account_id {
+        item.insert("account_id".to_string(), s(a));
+    }
+    if let Some(notes) = &h.fields.notes {
+        item.insert("notes".to_string(), s(notes));
+    }
+    if !h.events.is_empty() {
+        let events = serde_json::to_string(&h.events).map_err(json_err)?;
+        item.insert("events".to_string(), s(&events));
+    }
+    if let Some(p) = &h.price {
+        item.insert("price_date".to_string(), s(&p.date));
+        item.insert("price_micros".to_string(), n(p.unit_price_micros));
+    }
+    Ok(item)
+}
+
 impl TryInto<db::HouseholdPerson> for Item {
     type Error = HydrationError;
     fn try_into(self) -> Result<db::HouseholdPerson, Self::Error> {
@@ -5785,6 +5865,74 @@ impl db::Handler for Handler {
             .await
             .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
         Ok(())
+    }
+
+    // ── household_holding ─────────────────────────────────────────────────
+
+    async fn save_household_holdings(&self, holdings: &[db::HouseholdHolding]) -> db::Result<bool> {
+        let mut items = Vec::with_capacity(holdings.len());
+        for h in holdings {
+            let put = Put::builder()
+                .table_name(self.table_name("household_holding"))
+                .set_item(Some(household_holding_item(h)?));
+            let put = if h.version <= 1 {
+                put.condition_expression("attribute_not_exists(id)")
+            } else {
+                put.condition_expression("#v = :previous")
+                    .expression_attribute_names("#v", "version")
+                    .expression_attribute_values(
+                        ":previous",
+                        AttributeValue::N((h.version - 1).to_string()),
+                    )
+            };
+            let put = put
+                .build()
+                .map_err(|e| db::Error::Infrastructure(e.to_string()))?;
+            items.push(TransactWriteItem::builder().put(put).build());
+        }
+        self.transact_write("save_household_holdings", items).await
+    }
+
+    async fn get_household_holdings<T: AsRef<str> + Sync>(
+        &self,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<db::HouseholdHolding>>> {
+        self.get_records_consistent("household_holding", ids).await
+    }
+
+    async fn list_household_holdings_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdHolding>> {
+        self.list_by_instance(
+            "household_holding",
+            "list_household_holdings_by_instance",
+            instance_id,
+        )
+        .await
+    }
+
+    async fn delete_household_holding(&self, id: &str, version: u64) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let resp = self
+            .client
+            .delete_item()
+            .table_name(self.table_name("household_holding"))
+            .key("id", AttributeValue::S(id.to_string()))
+            .condition_expression("#v = :version")
+            .expression_attribute_names("#v", "version")
+            .expression_attribute_values(":version", AttributeValue::N(version.to_string()))
+            .send()
+            .await;
+        match resp {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(ref se))
+                if se.err().is_conditional_check_failed_exception() =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        }
     }
 
     // ── household receipts ────────────────────────────────────────────────

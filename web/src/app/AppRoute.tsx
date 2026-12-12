@@ -19,6 +19,8 @@ import { InvoiceListPage } from "./finance/InvoiceListPage";
 import { InvoiceDetailPage } from "./finance/InvoiceDetailPage";
 import { FinanceSettingsPage } from "./finance/FinanceSettingsPage";
 import { ReportsPage } from "./finance/ReportsPage";
+import { HouseholdHoldingPage } from "./household/HouseholdHoldingPage";
+import { HouseholdInvestmentsPage } from "./household/HouseholdInvestmentsPage";
 import { HouseholdPage } from "./household/HouseholdPage";
 import { HouseholdReviewPage } from "./household/HouseholdReviewPage";
 import { HouseholdExplorePage } from "./household/HouseholdExplorePage";
@@ -147,6 +149,14 @@ export default function AppRoute() {
           <Route
             path="household/txn/:txnId"
             element={<HouseholdTransactionPage />}
+          />
+          <Route
+            path="household/investments"
+            element={<HouseholdInvestmentsPage />}
+          />
+          <Route
+            path="household/investments/:holdingId"
+            element={<HouseholdHoldingPage />}
           />
           <Route path="settings" element={<Settings />} />
           <Route

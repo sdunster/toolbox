@@ -740,14 +740,14 @@ key is deterministic, so a resumed import rewrites the same rows.
 One canonical, deduplicated transaction: what the bank's export says. Never edited (enrichment
 will live beside these fields).
 
-| Attribute     | Type | Role                                    |
-| ------------- | ---- | --------------------------------------- |
-| `id`          | S    | Hash key (PK)                           |
-| `account_id`  | S    | GSI hash key                            |
-| `instance_id` | S    | GSI hash key                            |
-| `posted_key`  | S    | GSI sort key — `{posted_date}#{seq:04}` |
-| `spread_end`  | S    | Sparse GSI sort key — see below         |
-| `provisional_key` | S | Sparse GSI sort key — see below        |
+| Attribute         | Type | Role                                    |
+| ----------------- | ---- | --------------------------------------- |
+| `id`              | S    | Hash key (PK)                           |
+| `account_id`      | S    | GSI hash key                            |
+| `instance_id`     | S    | GSI hash key                            |
+| `posted_key`      | S    | GSI sort key — `{posted_date}#{seq:04}` |
+| `spread_end`      | S    | Sparse GSI sort key — see below         |
+| `provisional_key` | S    | Sparse GSI sort key — see below         |
 
 **GSIs:** `account_id-posted_key-index` and `instance_id-posted_key-index` (both ALL) — listings by
 date, and an account's nearest transaction before/after a date (reconciliation).
@@ -795,7 +795,7 @@ were posted, and checks where each starts from the row itself.
   reconciliation neighbour.
 - `provisional_match` (S, JSON, absent unless matched) — on an imported row: the provisional
   transaction matched to it (`{provisional_txn_id, confidence, matched_at, matched_by_user_id?,
-  before}`), `before` being the row's enrichment as it was, which an unmatch puts back.
+before}`), `before` being the row's enrichment as it was, which an unmatch puts back.
 
 **A manual ("provisional") row** — a purchase entered from its receipt before any export has it
 (`household::provisional`) — is a row of this table with a different shape:
@@ -960,11 +960,11 @@ says, or both. Attached to an imported transaction and a provisional one alike. 
 One line of a receipt's item list. The list is replaced whole and adds up to the receipt's
 `total_cents`. Evidence only: no report reads it (a transaction's split is what counts).
 
-| Attribute     | Type | Role                                      |
-| ------------- | ---- | ----------------------------------------- |
-| `id`          | S    | Hash key (PK) — `{receipt_id}#{line:03}`  |
-| `instance_id` | S    | GSI hash key                              |
-| `date_key`    | S    | GSI sort key — `{date}#{id}`              |
+| Attribute     | Type | Role                                     |
+| ------------- | ---- | ---------------------------------------- |
+| `id`          | S    | Hash key (PK) — `{receipt_id}#{line:03}` |
+| `instance_id` | S    | GSI hash key                             |
+| `date_key`    | S    | GSI sort key — `{date}#{id}`             |
 
 **GSIs:** `instance_id-date_key-index` (ALL) — an instance's lines by date; a search by name
 queries a date range with a `contains(name_norm, …)` filter per word, so it reads the whole range.
@@ -988,7 +988,7 @@ queries a date range with a `contains(name_norm, …)` filter per word, so it re
 
 A closing balance someone read off a statement for one household account on one day (see
 CLAUDE.md's "Household" entry). Whether it agrees with the transactions is derived on read, never
-stored. The one household table with a delete.
+stored. One of the two household tables with a delete (the other is `household_holding`).
 
 | Attribute     | Type | Role                                          |
 | ------------- | ---- | --------------------------------------------- |
@@ -1004,6 +1004,38 @@ stored. The one household table with a delete.
   negative).
 - `note` (S, optional, ≤ 200 chars), `recorded_by_user_id` (S), `created_at` (N). Recording the
   same account and day again replaces the whole row.
+
+---
+
+### `{prefix}_household_holding`
+
+One security owned by one person of a household, or jointly by several, with its whole history (see
+CLAUDE.md's "Investments" entry). Units, parcels, cost base, gains and returns are derived from the
+history on every read, never stored. Deletable only while it has no history.
+
+| Attribute     | Type | Role                   |
+| ------------- | ---- | ---------------------- |
+| `id`          | S    | Hash key (PK) — nanoid |
+| `instance_id` | S    | GSI hash key           |
+
+**GSIs:** `instance_id-index` (ALL) — an instance's holdings. It only says which ids there are: the
+rows a write is checked against are then read consistently by id.
+
+**Non-obvious attributes:**
+
+- `owner_person_ids` (S, JSON array) — `household_person` ids: one is an individual holding, two or more a
+  joint one in equal shares. Fixed, like `currency` (S), once there is a history.
+- `symbol` (S) — uppercase; unique per set of owners in the instance. `account_id`, `notes` (S,
+  optional).
+- `events` (S, JSON `Vec<db::HoldingEvent>`, omitted when empty, at most 600) — each with an `id`,
+  a `date`, a `kind` and that kind's values: money in integer cents of the holding's currency,
+  units in hundred-millionths, unit prices and exchange rates in millionths. Kept in the order
+  recorded; replayed in date order.
+- `price_date` (S) and `price_micros` (N) — the newest price recorded and its day, present
+  together or not at all.
+- `version` (N) — bumped by every write; each write replaces the whole row, conditioned on the
+  version it was read at. Several holdings (a residency change) are written in one
+  `TransactWriteItems`.
 
 ---
 

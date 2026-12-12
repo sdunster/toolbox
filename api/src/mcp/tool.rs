@@ -42,6 +42,7 @@ pub const READ_ONLY_MUTATIONS: &[&str] = &[
     "downloadInvoicePdf",
     "downloadCreditNotePdf",
     "downloadTaxWorkbook",
+    "downloadHouseholdInvestmentWorkbook",
 ];
 
 pub const READ_ONLY_REFUSAL: &str = "This connection to Toolbox is read-only, so it can't \

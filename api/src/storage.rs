@@ -32,7 +32,9 @@
 //!   expires it after a day.
 //! - `exports/{instance_id}/{nanoid}/Tax-Workbook-FY{yyyy}-{yy}.xlsx` — a
 //!   tax-year workbook (`downloadTaxWorkbook`), rendered afresh on every
-//!   call and never cached; `infra/s3_mail.tf` expires it after a day.
+//!   call and never cached; `infra/s3_mail.tf` expires it after a day. A
+//!   household's `Investments-FY{yyyy}-{yy}.xlsx`
+//!   (`downloadHouseholdInvestmentWorkbook`) is the same.
 //! - `credit-notes/{instance_id}/{credit_note_id}/Credit-Note-{displayNumber}.pdf` —
 //!   a credit note's PDF, cached the same way (`db::CreditNote.pdf_s3_key`).
 //! - `receipts/{instance_id}/{expense_id}/{nanoid}/{filename}` — an

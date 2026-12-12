@@ -42,12 +42,14 @@ const FINANCE_NAV_ITEMS = [
 // Household instances: a view of the data the MCP tools write — for
 // checking what's in the database, with a per-transaction editor — the
 // transactions list (every transaction, filtered), the explore page (spending by month, category, event…, also read-only), and
-// the review page, where a person confirms or flags what was proposed.
+// the review page, where a person confirms or flags what was proposed, and
+// investments, where holdings and their history are entered.
 const HOUSEHOLD_NAV_ITEMS = [
   { to: "/app/household", label: "Accounts" },
   { to: "/app/household/transactions", label: "Transactions" },
   { to: "/app/household/explore", label: "Explore" },
   { to: "/app/household/review", label: "Review" },
+  { to: "/app/household/investments", label: "Investments" },
 ];
 // `updateFinanceSettings` is owner-or-superuser in the API — hidden from an
 // agent as a convenience only, like `DELETED_NAV_ITEM`; the page itself also
