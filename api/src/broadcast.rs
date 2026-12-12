@@ -453,6 +453,7 @@ pub fn send_tags(broadcast_id: &str, index: usize) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbound::pipeline::raw_header;
     use crate::inbound::routing;
 
     fn addr(address: &str, kind: db::AddressKind, created_at: u64) -> db::InboundAddress {
@@ -773,7 +774,7 @@ mod tests {
         let to: Vec<_> = msg
             .to()
             .unwrap()
-            .iter()
+            .mailboxes()
             .filter_map(|a| a.address())
             .collect();
         assert_eq!(
@@ -791,18 +792,15 @@ mod tests {
         );
         assert_eq!(msg.subject(), Some("New in seslogin: location check-in"));
         assert_eq!(outbound::parse_subject_tag(msg.subject().unwrap()), None);
+        assert_eq!(raw_header(&msg, "Auto-Submitted"), Some("auto-generated"));
         assert_eq!(
-            msg.header_raw("Auto-Submitted").map(str::trim),
-            Some("auto-generated")
-        );
-        assert_eq!(
-            msg.header_raw("X-Auto-Response-Suppress").map(str::trim),
+            raw_header(&msg, "X-Auto-Response-Suppress"),
             Some("OOF, AutoReply")
         );
-        assert_eq!(msg.header_raw("Precedence").map(str::trim), Some("bulk"));
+        assert_eq!(raw_header(&msg, "Precedence"), Some("bulk"));
         assert!(msg.message_id().unwrap().ends_with("@seslogin.test"));
-        assert!(msg.header_raw("In-Reply-To").is_none());
-        assert!(msg.header_raw("References").is_none());
+        assert!(raw_header(&msg, "In-Reply-To").is_none());
+        assert!(raw_header(&msg, "References").is_none());
 
         let raw = String::from_utf8_lossy(&built.raw);
         assert!(!raw.contains("+t"), "no reply tag anywhere: {raw}");
@@ -992,6 +990,6 @@ mod tests {
             msg.subject(),
             Some("[TEST] New in seslogin: location check-in")
         );
-        assert_eq!(msg.header_raw("Precedence").map(str::trim), Some("bulk"));
+        assert_eq!(raw_header(&msg, "Precedence"), Some("bulk"));
     }
 }

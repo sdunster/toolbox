@@ -377,6 +377,7 @@ pub fn build_outbound(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbound::pipeline::raw_header;
 
     fn addr(address: &str, kind: db::AddressKind, created_at: u64) -> db::InboundAddress {
         db::InboundAddress {
@@ -820,21 +821,21 @@ mod tests {
              not a hostname-derived default"
         );
 
-        assert_eq!(msg.header_raw("X-Toolbox-Loop").map(str::trim), Some("1"));
+        assert_eq!(raw_header(&msg, "X-Toolbox-Loop"), Some("1"));
 
-        let in_reply_to = msg.header_raw("In-Reply-To").expect("In-Reply-To present");
+        let in_reply_to = raw_header(&msg, "In-Reply-To").expect("In-Reply-To present");
         assert!(
             in_reply_to.contains("<prev@ap-southeast-2.amazonses.com>"),
             "{in_reply_to:?}"
         );
-        let references = msg.header_raw("References").expect("References present");
+        let references = raw_header(&msg, "References").expect("References present");
         assert!(
             references.contains("<prev@ap-southeast-2.amazonses.com>"),
             "{references:?}"
         );
 
-        assert_eq!(msg.text_body_count(), 1);
-        assert_eq!(msg.html_body_count(), 1);
+        assert_eq!(msg.text_body().len(), 1);
+        assert_eq!(msg.html_body().len(), 1);
         let text = msg.body_text(0).expect("text body");
         assert!(text.contains("We're looking into it."));
         let html = msg.body_html(0).expect("html body");

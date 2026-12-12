@@ -98,16 +98,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// nearest ancestor after `In-Reply-To` itself), deduplicated in order.
 pub fn candidate_message_ids(in_reply_to: Option<&str>, references: Option<&str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if let Some(irt) = in_reply_to {
-        let irt = irt.trim();
-        if !irt.is_empty() {
-            out.push(irt.to_string());
-        }
-    }
-    if let Some(refs) = references {
-        for id in refs.split_whitespace().rev() {
-            let id = id.trim();
-            if !id.is_empty() && !out.iter().any(|x| x == id) {
+    // Either header can name several ids.
+    for header in [in_reply_to, references].into_iter().flatten() {
+        for id in header.split_whitespace().rev() {
+            if !out.iter().any(|x| x == id) {
                 out.push(id.to_string());
             }
         }
@@ -294,6 +288,12 @@ mod tests {
             ],
             "In-Reply-To already covers <c@x>, so it must not repeat from References"
         );
+    }
+
+    #[test]
+    fn candidate_ids_split_an_in_reply_to_naming_several() {
+        let ids = candidate_message_ids(Some("<a@x> <b@x>"), Some("<a@x>"));
+        assert_eq!(ids, vec!["<b@x>".to_string(), "<a@x>".to_string()]);
     }
 
     #[test]

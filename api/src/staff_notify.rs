@@ -630,6 +630,7 @@ pub async fn notify_staff<A: App + HasDb + HasMail + Send + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbound::pipeline::raw_header;
 
     fn user(id: &str, email: &str, enabled: bool) -> db::User {
         db::User {
@@ -1270,11 +1271,8 @@ mod tests {
         )
         .unwrap();
         let msg = parse(&built.raw);
-        assert_eq!(msg.header_raw("X-Toolbox-Loop").map(str::trim), Some("1"));
-        assert_eq!(
-            msg.header_raw("Auto-Submitted").map(str::trim),
-            Some("auto-generated")
-        );
+        assert_eq!(raw_header(&msg, "X-Toolbox-Loop"), Some("1"));
+        assert_eq!(raw_header(&msg, "Auto-Submitted"), Some("auto-generated"));
     }
 
     #[test]

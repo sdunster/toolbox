@@ -666,7 +666,7 @@ async fn send_invoice_mails_the_client_with_the_pdf() {
     let parsed = mail_parser::MessageParser::default()
         .parse(&sent[0].raw)
         .expect("parses");
-    assert_eq!(parsed.attachment_count(), 1);
+    assert_eq!(parsed.attachments().len(), 1);
     assert!(
         parsed
             .subject()

@@ -35,7 +35,7 @@
 //! `instance_id`, so a hit is structurally confined to that instance.
 
 use anyhow::{Context, Result};
-use mail_parser::{Message, MimeHeaders};
+use mail_parser::{Message, MessagePart, PartKind};
 
 use crate::app::{App, HasDb, HasMail, HasStorage};
 use crate::db;
@@ -123,14 +123,14 @@ where
     let recipients: Vec<String> = to.iter().chain(cc.iter()).cloned().collect();
     let subject = msg.subject().unwrap_or_default().to_string();
     let arriving_message_id = msg.message_id().map(|s| format!("<{s}>"));
-    let in_reply_to = header_value_string(msg.in_reply_to());
-    let references = header_value_string(msg.references());
+    let in_reply_to = message_id_list(msg.in_reply_to());
+    let references = message_id_list(msg.references());
 
     // 3. Loop prevention (structural).
     let loop_headers = mailloop::LoopCheckHeaders {
-        auto_submitted: msg.header_raw("Auto-Submitted").map(str::trim),
-        precedence: msg.header_raw("Precedence").map(str::trim),
-        loop_header_present: msg.header("X-Toolbox-Loop").is_some(),
+        auto_submitted: raw_header(&msg, "Auto-Submitted"),
+        precedence: raw_header(&msg, "Precedence"),
+        loop_header_present: msg.headers().contains("X-Toolbox-Loop"),
     };
     if let Some(reason) = mailloop::check_structural(&loop_headers) {
         tracing::info!(ses_message_id, %reason, "dropping (loop guard)");
@@ -519,7 +519,25 @@ async fn resolve_ticket<A: App + HasDb + Send + Sync>(
     Ok(TicketLookup::NotFound)
 }
 
-/// Store every attachment on `msg` under
+/// Every part of `msg` worth keeping as a file, in document order: its
+/// attachments, plus images, audio and video shown in the body.
+/// `Message::attachments` leaves those out (RFC 8621), but the ticket only
+/// ever shows the body's text, so a photo sent inline from a phone — or a
+/// message that is nothing but a scan — would otherwise be lost.
+fn attached_parts<'m>(msg: &'m Message<'_>) -> Vec<MessagePart<'m>> {
+    let mut parts: Vec<MessagePart<'m>> = msg.attachments().collect();
+    for part in msg.text_body().chain(msg.html_body()) {
+        if !matches!(part.kind(), PartKind::Text | PartKind::Html)
+            && !parts.iter().any(|p| p.id() == part.id())
+        {
+            parts.push(part);
+        }
+    }
+    parts.sort_by_key(|p| p.id());
+    parts
+}
+
+/// Store every attachment on `msg` ([`attached_parts`]) under
 /// `attachments/{ticket_id}/{message_id}/{n}/{filename}`, skipping (and
 /// logging) any that exceed [`attachments::MAX_ATTACHMENT_BYTES`] — one
 /// oversized attachment must not fail the whole message.
@@ -530,8 +548,8 @@ async fn store_attachments(
     message_id: &str,
 ) -> Result<Vec<db::Attachment>> {
     let mut stored = Vec::new();
-    for (index, part) in msg.attachments().enumerate() {
-        let bytes = part.contents();
+    for (index, part) in attached_parts(msg).into_iter().enumerate() {
+        let bytes = part.decoded();
         if bytes.len() > attachments::MAX_ATTACHMENT_BYTES {
             tracing::warn!(
                 ticket_id,
@@ -552,7 +570,7 @@ async fn store_attachments(
             .unwrap_or_else(|| "application/octet-stream".to_string());
         let key = attachments::attachment_key(ticket_id, message_id, index, &filename);
         storage
-            .put_bytes(&key, bytes, &content_type)
+            .put_bytes(&key, &bytes, &content_type)
             .await
             .with_context(|| format!("storing attachment {key}"))?;
         stored.push(db::Attachment {
@@ -735,45 +753,106 @@ fn strip_own_addresses(
     out
 }
 
-fn first_address(addr: Option<&mail_parser::Address<'_>>) -> Option<String> {
+/// A header's value as written, trimmed. `None` if it is absent or not UTF-8.
+pub(crate) fn raw_header<'m>(msg: &'m Message<'_>, name: &str) -> Option<&'m str> {
+    let header = msg.headers().get(name)?;
+    std::str::from_utf8(header.raw_value()).ok().map(str::trim)
+}
+
+fn first_address(addr: Option<mail_parser::AddressList<'_>>) -> Option<String> {
     addr.and_then(|a| a.first())
         .and_then(|a| a.address())
         .map(str::to_string)
 }
 
-fn all_addresses(addr: Option<&mail_parser::Address<'_>>) -> Vec<String> {
+fn all_addresses(addr: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
     let Some(addr) = addr else {
         return Vec::new();
     };
-    addr.iter()
+    addr.mailboxes()
         .filter_map(|a| a.address())
         .map(str::to_string)
         .collect()
 }
 
 /// Extract `In-Reply-To`/`References` as a space-separated string of
-/// `<id>`-bracketed message ids. `mail-parser`'s id parser
-/// ([`mail_parser::parsers::fields::id`]) strips the RFC 5322 `<...>`
-/// delimiters when it builds `HeaderValue::Text`/`TextList` — but every
-/// `rfc_message_id` this project stores (SES's own rewritten form, and the
-/// `<{id}>` this pipeline stamps on an arriving message — see
-/// `arriving_message_id` above) keeps them. Re-wrapping here is what makes
-/// `resolution::candidate_message_ids`' output line up with what
+/// `<id>`-bracketed message ids. `mail-parser` strips the RFC 5322 `<...>`
+/// delimiters — but every `rfc_message_id` this project stores (SES's own
+/// rewritten form, and the `<{id}>` this pipeline stamps on an arriving
+/// message — see `arriving_message_id` above) keeps them. Re-wrapping here is
+/// what makes `resolution::candidate_message_ids`' output line up with what
 /// `db::Handler::get_ticket_id_by_rfc_message_id` actually has stored;
 /// without it, every `In-Reply-To`/`References` lookup would silently miss.
-fn header_value_string(hv: &mail_parser::HeaderValue<'_>) -> Option<String> {
-    if let Some(t) = hv.as_text() {
-        return Some(format!("<{t}>"));
+fn message_id_list(ids: Option<mail_parser::TextList<'_>>) -> Option<String> {
+    let ids: Vec<String> = ids?.iter().map(|id| format!("<{id}>")).collect();
+    (!ids.is_empty()).then(|| ids.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(raw: &str) -> Message<'_> {
+        mail_parser::MessageParser::new()
+            .parse(raw.as_bytes())
+            .expect("parses")
     }
-    if let Some(list) = hv.as_text_list()
-        && !list.is_empty()
-    {
-        return Some(
-            list.iter()
-                .map(|s| format!("<{s}>"))
-                .collect::<Vec<_>>()
-                .join(" "),
+
+    fn names(msg: &Message<'_>) -> Vec<String> {
+        attached_parts(msg)
+            .iter()
+            .map(|p| p.attachment_name().unwrap_or("-").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn an_inline_photo_is_kept_as_an_attachment() {
+        // How Apple Mail sends a photo between two paragraphs.
+        let msg = parse(concat!(
+            "From: a@example.com\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=B\r\n\r\n",
+            "--B\r\nContent-Type: text/plain\r\n\r\nSee photo\r\n",
+            "--B\r\nContent-Type: image/jpeg\r\n",
+            "Content-Disposition: inline; filename=photo.jpg\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n",
+            "--B\r\nContent-Type: text/plain\r\n\r\nSent from my phone\r\n",
+            "--B\r\nContent-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=doc.pdf\r\n\r\npdf\r\n--B--\r\n",
+        ));
+        assert_eq!(names(&msg), ["photo.jpg", "doc.pdf"]);
+        assert_eq!(&*attached_parts(&msg)[0].decoded(), b"hello");
+    }
+
+    #[test]
+    fn a_message_that_is_only_an_image_is_kept() {
+        let msg = parse(concat!(
+            "From: a@example.com\r\nMIME-Version: 1.0\r\n",
+            "Content-Type: image/png; name=scan.png\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n",
+        ));
+        assert_eq!(names(&msg), ["scan.png"]);
+    }
+
+    #[test]
+    fn body_text_is_not_an_attachment() {
+        let msg = parse("From: a@example.com\r\nSubject: Hi\r\n\r\nHello\r\n");
+        assert!(names(&msg).is_empty());
+    }
+
+    #[test]
+    fn message_ids_are_all_kept_and_bracketed() {
+        let msg = parse("From: a@example.com\r\nReferences: <a@x>\r\n <b@x>\r\n\r\nHi\r\n");
+        assert_eq!(
+            message_id_list(msg.references()).as_deref(),
+            Some("<a@x> <b@x>")
         );
+        assert_eq!(message_id_list(msg.in_reply_to()), None);
     }
-    None
+
+    #[test]
+    fn raw_headers_are_trimmed_and_found_in_any_case() {
+        let msg = parse("From: a@example.com\r\nprecedence:\r\n  bulk\r\n\r\nHi\r\n");
+        assert_eq!(raw_header(&msg, "Precedence"), Some("bulk"));
+        assert_eq!(raw_header(&msg, "Auto-Submitted"), None);
+    }
 }

@@ -203,7 +203,6 @@ pub fn build(
 mod tests {
     use super::*;
     use crate::finance::snapshot::{InvoiceSnapshotBillTo, InvoiceSnapshotSeller};
-    use mail_parser::MimeHeaders as _;
 
     fn snapshot() -> InvoiceSnapshot {
         InvoiceSnapshot {
@@ -287,9 +286,12 @@ mod tests {
                 .and_then(|a| a.address()),
             Some("accounts@fictional.example")
         );
-        assert_eq!(parsed.attachment_count(), 1);
+        assert_eq!(parsed.attachments().len(), 1);
         assert_eq!(
-            parsed.attachment(0).and_then(|a| a.attachment_name()),
+            parsed
+                .attachments()
+                .next()
+                .and_then(|a| a.attachment_name()),
             Some("Invoice-008.pdf")
         );
         assert!(outbound_tag_free(parsed.subject().unwrap_or("")));
