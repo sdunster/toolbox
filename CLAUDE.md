@@ -476,9 +476,8 @@ unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift f
     same content, same layout, same page count, every time — so two callers racing the first render
     just overwrite each other with an equally correct rendering of the same invoice: not a race the
     code needs to guard against. The two renders' _bytes_ aren't quite identical, though: printpdf
-    0.7 has no public way to make the PDF trailer's `/ID` deterministic (a fresh random id on every
-    save, unconditionally — see `api/src/finance/pdf.rs`'s doc comment), so that's the one thing
-    that differs. The download URL forces
+    has no way to set the PDF trailer's `/ID` (two fresh random strings on every save), so that's
+    the one thing that differs — see `api/src/finance/pdf.rs`'s doc comment. The download URL forces
     `Content-Disposition: attachment; filename="Invoice-{displayNumber}.pdf"`
     (`storage::Handler::presign_get_download`, `storage::sanitize_download_filename` keeping only
     `[A-Za-z0-9._-]`, since the filename lands unescaped in an HTTP header). Fonts are Liberation

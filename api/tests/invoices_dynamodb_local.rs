@@ -1768,11 +1768,13 @@ async fn download_invoice_pdf_renders_a_watermarked_draft_without_caching() {
         );
         let bytes = std::fs::read(path).expect("stored draft PDF");
         assert!(bytes.starts_with(b"%PDF"));
+        let pdf = printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new())
+            .expect("the draft PDF parses");
         assert!(
-            bytes
-                .windows(b"(Watermark)".len())
-                .any(|w| w == b"(Watermark)"),
-            "expected the draft's watermark layer"
+            pdf.extract_text()
+                .iter()
+                .all(|page| page.iter().any(|text| text.contains("DRAFT"))),
+            "expected the draft's watermark on every page"
         );
         paths.push(path.to_string());
     }

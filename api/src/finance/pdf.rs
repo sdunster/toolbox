@@ -8,21 +8,11 @@
 //! text, table rows, totals and payment details, at exactly the same
 //! positions, on exactly the same number of pages — and this module fixes
 //! the PDF's `CreationDate`/`ModDate` to the invoice's issue date (midnight
-//! UTC) rather than leaving them at printpdf's default of "now", which
-//! would otherwise make every render differ. But printpdf 0.7 has no public
-//! way to make the file's trailer `/ID` deterministic: `PdfDocument::new`
-//! picks a random 32-character `document_id`, and `save`/`save_to_bytes`
-//! generates a second random 32-character `instance_id`, unconditionally,
-//! every time — see `pdf_document.rs` in the printpdf source; there is no
-//! setter for either. `with_document_id` exists but sets the *XMP*
-//! metadata's document id, not the trailer's, and this document's
-//! conformance profile (the crate default) doesn't even emit an XMP stream,
-//! so that call would change nothing. So two renders of the same snapshot
-//! are byte-identical everywhere *except* those two trailer strings — this
-//! is exercised by
-//! `tests::rendering_the_same_snapshot_twice_is_content_identical`, which
-//! asserts the two outputs are the same length and differ only in a small
-//! window at the end of the file.
+//! UTC) and names its fonts itself rather than taking printpdf's random
+//! ids. But printpdf has no way to set the file's trailer `/ID`: it is two
+//! random 32-character strings on every save. So two renders of the same
+//! snapshot are byte-identical everywhere *except* there — pinned by
+//! `tests::rendering_the_same_snapshot_twice_is_content_identical`.
 //!
 //! That residual nondeterminism is harmless for what this module is used
 //! for (`graphql::mutations::download_invoice_pdf`'s first-render-wins
@@ -50,18 +40,13 @@
 //! `api/assets/fonts/OFL.txt`), embedded via `include_bytes!` so the
 //! renderer has no filesystem dependency and builds standalone for
 //! `cargo lambda`. Glyph widths for word-wrapping and right-alignment are
-//! measured with `owned_ttf_parser` — the same crate `printpdf` itself uses
-//! internally to embed the font, reused here rather than duplicated with a
-//! second TTF-parsing crate.
-
-use std::io::{BufWriter, Cursor};
+//! measured with the font `printpdf` parsed to embed.
 
 use anyhow::{Result, anyhow};
-use owned_ttf_parser::{AsFaceRef as _, Face, OwnedFace};
-use printpdf::path::PaintMode;
 use printpdf::{
-    BlendMode, Color, IndirectFontRef, Mm, OffsetDateTime, PdfDocument, PdfDocumentReference,
-    PdfLayerReference, PdfPageIndex, Pt, Rect, Rgb, SeperableBlendMode, TextMatrix,
+    BlendMode, Color, ExtendedGraphicsState, FontId, Mm, OffsetDateTime, Op, PaintMode, ParsedFont,
+    PdfDocument, PdfFont, PdfFontHandle, PdfPage, PdfSaveOptions, Point, Pt, Rect, Rgb, TextItem,
+    TextMatrix,
 };
 
 use crate::finance::money;
@@ -149,6 +134,8 @@ const PAYMENT_LINE_HEIGHT: f32 = 14.0;
 /// A draft's diagonal watermark (see [`draw_watermark`]).
 const WATERMARK_TEXT: &str = "DRAFT";
 const WATERMARK_FONT_SIZE: f32 = 160.0;
+/// Height of a capital letter in Liberation Sans Bold, in em.
+const BOLD_CAP_HEIGHT_EM: f32 = 1409.0 / 2048.0;
 /// Counter-clockwise from horizontal: bottom-left to top-right.
 const WATERMARK_ANGLE_DEG: f32 = 45.0;
 const WATERMARK_FILL: (f32, f32, f32) = (0.97, 0.72, 0.72);
@@ -159,10 +146,6 @@ const GRID_COLOR: (f32, f32, f32) = (0.45, 0.45, 0.45);
 /// Grid line thickness, in pt.
 const GRID_THICKNESS: f32 = 0.75;
 
-fn mm(pt: f32) -> Mm {
-    Mm::from(Pt(pt))
-}
-
 fn grey(c: (f32, f32, f32)) -> Color {
     Color::Rgb(Rgb::new(c.0, c.1, c.2, None))
 }
@@ -171,40 +154,28 @@ fn black() -> Color {
     Color::Rgb(Rgb::new(0.0, 0.0, 0.0, None))
 }
 
-/// Parsed copies of the embedded Regular/Bold faces, used only to measure
-/// glyph advances (word-wrap, right-alignment) — never to embed, which
-/// `printpdf::PdfDocumentReference::add_external_font` does separately from
-/// its own copy of the raw bytes.
+/// The embedded Regular/Bold faces: measured for word-wrap and
+/// right-alignment, then embedded in the document.
 struct Metrics {
-    regular: OwnedFace,
-    bold: OwnedFace,
+    regular: ParsedFont,
+    bold: ParsedFont,
 }
 
 impl Metrics {
     fn new() -> Result<Self> {
+        let parse = |bytes: &[u8], name: &str| {
+            let mut warnings = Vec::new();
+            ParsedFont::from_bytes(bytes, 0, &mut warnings)
+                .ok_or_else(|| anyhow!("parsing embedded {name}: {warnings:?}"))
+        };
         Ok(Self {
-            regular: OwnedFace::from_vec(REGULAR_TTF.to_vec(), 0)
-                .map_err(|e| anyhow!("parsing embedded Liberation Sans Regular: {e:?}"))?,
-            bold: OwnedFace::from_vec(BOLD_TTF.to_vec(), 0)
-                .map_err(|e| anyhow!("parsing embedded Liberation Sans Bold: {e:?}"))?,
+            regular: parse(REGULAR_TTF, "Liberation Sans Regular")?,
+            bold: parse(BOLD_TTF, "Liberation Sans Bold")?,
         })
     }
 
-    fn face(&self, bold: bool) -> &Face<'_> {
-        if bold {
-            self.bold.as_face_ref()
-        } else {
-            self.regular.as_face_ref()
-        }
-    }
-
-    /// The height, in pt, of a capital letter at `size`pt (the font's own
-    /// figure, else a typical 0.7 em).
-    fn cap_height(&self, size: f32, bold: bool) -> f32 {
-        let face = self.face(bold);
-        face.capital_height()
-            .map(|h| f32::from(h) / f32::from(face.units_per_em()) * size)
-            .unwrap_or(size * 0.7)
+    fn face(&self, bold: bool) -> &ParsedFont {
+        if bold { &self.bold } else { &self.regular }
     }
 
     /// The width, in pt, `text` would occupy at `size`pt. A character
@@ -214,11 +185,11 @@ impl Metrics {
     /// wrap/right-align math stays sane.
     fn width(&self, text: &str, size: f32, bold: bool) -> f32 {
         let face = self.face(bold);
-        let units_per_em = f32::from(face.units_per_em());
+        let units_per_em = f32::from(face.units_per_em);
         text.chars()
             .map(|c| {
-                face.glyph_index(c)
-                    .and_then(|gid| face.glyph_hor_advance(gid))
+                face.lookup_glyph_index(u32::from(c))
+                    .and_then(|gid| face.get_glyph_width(gid))
                     .map(|advance| f32::from(advance) / units_per_em * size)
                     .unwrap_or(size * 0.5)
             })
@@ -360,132 +331,196 @@ fn format_ddmmyyyy(iso: &str) -> String {
     }
 }
 
-/// Draw `text` left-aligned at `(x, y)`.
-fn draw_left(
-    layer: &PdfLayerReference,
-    font: &IndirectFontRef,
-    text: &str,
-    size: f32,
-    x: f32,
-    y: f32,
-) {
-    if text.is_empty() {
-        return;
+/// The document being drawn: each page's operations, in order. Every drawing
+/// helper below draws on the last page.
+struct Canvas {
+    metrics: Metrics,
+    pages: Vec<Vec<Op>>,
+}
+
+impl Canvas {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            metrics: Metrics::new()?,
+            pages: vec![Vec::new()],
+        })
     }
-    layer.use_text(text, size, mm(x), mm(y), font);
-}
 
-/// Draw `text` right-aligned so its right edge lands at `right_x`.
-#[allow(clippy::too_many_arguments)]
-fn draw_right(
-    layer: &PdfLayerReference,
-    metrics: &Metrics,
-    font: &IndirectFontRef,
-    bold: bool,
-    text: &str,
-    size: f32,
-    right_x: f32,
-    y: f32,
-) {
-    if text.is_empty() {
-        return;
+    /// Start a new page, returning the y (pt) to begin drawing at.
+    fn add_page(&mut self) -> f32 {
+        self.pages.push(Vec::new());
+        CONTINUATION_TOP
     }
-    let width = metrics.width(text, size, bold);
-    layer.use_text(text, size, mm(right_x - width), mm(y), font);
-}
 
-fn fill_rect(layer: &PdfLayerReference, x0: f32, y0: f32, x1: f32, y1: f32, color: Color) {
-    layer.set_fill_color(color);
-    let rect = Rect::new(mm(x0), mm(y0), mm(x1), mm(y1)).with_mode(PaintMode::Fill);
-    layer.add_rect(rect);
-}
+    fn push(&mut self, ops: impl IntoIterator<Item = Op>) {
+        self.pages
+            .last_mut()
+            .expect("a canvas always has a page")
+            .extend(ops);
+    }
 
-/// Outline every cell of a table row spanning `y0` (bottom) to `y1` (top).
-fn stroke_cells(layer: &PdfLayerReference, y0: f32, y1: f32) {
-    layer.set_outline_color(grey(GRID_COLOR));
-    layer.set_outline_thickness(GRID_THICKNESS);
-    for edges in COLUMN_EDGES.windows(2) {
-        let rect =
-            Rect::new(mm(edges[0]), mm(y0), mm(edges[1]), mm(y1)).with_mode(PaintMode::Stroke);
-        layer.add_rect(rect);
+    fn set_fill_color(&mut self, col: Color) {
+        self.push([Op::SetFillColor { col }]);
+    }
+
+    /// Draw `text` left-aligned at `(x, y)`.
+    fn draw_left(&mut self, bold: bool, text: &str, size: f32, x: f32, y: f32) {
+        if text.is_empty() {
+            return;
+        }
+        self.push([
+            Op::StartTextSection,
+            Op::SetFont {
+                font: font_handle(bold),
+                size: Pt(size),
+            },
+            Op::SetTextCursor {
+                pos: Point { x: Pt(x), y: Pt(y) },
+            },
+            Op::ShowText {
+                items: vec![TextItem::Text(text.to_string())],
+            },
+            Op::EndTextSection,
+        ]);
+    }
+
+    /// Draw `text` right-aligned so its right edge lands at `right_x`.
+    fn draw_right(&mut self, bold: bool, text: &str, size: f32, right_x: f32, y: f32) {
+        let width = self.metrics.width(text, size, bold);
+        self.draw_left(bold, text, size, right_x - width, y);
+    }
+
+    fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color) {
+        self.set_fill_color(color);
+        self.push([rectangle(x0, y0, x1, y1, PaintMode::Fill)]);
+    }
+
+    /// Outline every cell of a table row spanning `y0` (bottom) to `y1` (top).
+    fn stroke_cells(&mut self, y0: f32, y1: f32) {
+        self.push([
+            Op::SetOutlineColor {
+                col: grey(GRID_COLOR),
+            },
+            Op::SetOutlineThickness {
+                pt: Pt(GRID_THICKNESS),
+            },
+        ]);
+        for edges in COLUMN_EDGES.windows(2) {
+            self.push([rectangle(edges[0], y0, edges[1], y1, PaintMode::Stroke)]);
+        }
+    }
+
+    /// Turn the drawn pages into a PDF. A draft gets [`watermark`] on top of
+    /// every page: drawn underneath, table shading would hide it.
+    fn save(self, title: String, date: OffsetDateTime, draft: bool) -> Result<Vec<u8>> {
+        let mut doc = PdfDocument::new(&title);
+        // Fix the timestamps to the invoice's own issue date at midnight UTC,
+        // so this function's output is a pure function of its input.
+        doc.metadata.info.creation_date = date;
+        doc.metadata.info.modification_date = date;
+        doc.metadata.info.metadata_date = date;
+        let watermark = draft.then(|| watermark(&mut doc, &self.metrics));
+        for (bold, face) in [(false, self.metrics.regular), (true, self.metrics.bold)] {
+            doc.resources
+                .fonts
+                .map
+                .insert(font_id(bold), PdfFont::new(face));
+        }
+        doc.pages = self
+            .pages
+            .into_iter()
+            .map(|mut ops| {
+                ops.extend(watermark.iter().flatten().cloned());
+                PdfPage::new(Mm::from(Pt(PAGE_W_PT)), Mm::from(Pt(PAGE_H_PT)), ops)
+            })
+            .collect();
+        let mut warnings = Vec::new();
+        let bytes = doc.save(&PdfSaveOptions::default(), &mut warnings);
+        for warning in &warnings {
+            tracing::debug!("rendering {title}: {warning:?}");
+        }
+        Ok(bytes)
     }
 }
 
-struct Fonts {
-    regular: IndirectFontRef,
-    bold: IndirectFontRef,
+/// Fixed rather than `add_font`'s random id, which would make every render
+/// differ.
+fn font_id(bold: bool) -> FontId {
+    FontId(if bold { "FBold" } else { "FRegular" }.to_string())
 }
 
-/// Everything needed to draw on the current page/layer, threaded through the
-/// drawing helpers below instead of recreated per call.
-struct Ctx<'a> {
-    metrics: &'a Metrics,
-    fonts: &'a Fonts,
-    /// Whether every page carries the "DRAFT" watermark.
-    draft: bool,
+fn font_handle(bold: bool) -> PdfFontHandle {
+    PdfFontHandle::External(font_id(bold))
 }
 
-/// Start a new page, returning its layer and the y (pt) to begin drawing at.
-/// A draft's page gets its watermark at once — see [`draw_watermark`].
-fn add_page(doc: &PdfDocumentReference, ctx: &Ctx<'_>) -> (PdfLayerReference, f32) {
-    let (page, layer) = doc.add_page(mm(PAGE_W_PT), mm(PAGE_H_PT), "Layer 1");
-    if ctx.draft {
-        draw_watermark(doc, page, ctx);
+fn rectangle(x0: f32, y0: f32, x1: f32, y1: f32, mode: PaintMode) -> Op {
+    Op::DrawRectangle {
+        rectangle: Rect {
+            x: Pt(x0),
+            y: Pt(y0),
+            width: Pt(x1 - x0),
+            height: Pt(y1 - y0),
+            mode: Some(mode),
+            winding_order: None,
+        },
     }
-    (doc.get_page(page).get_layer(layer), CONTINUATION_TOP)
 }
 
-/// Stamp [`WATERMARK_TEXT`] diagonally across the middle of `page`, on a
-/// layer of its own. It's drawn when the page is created, but printpdf
-/// paints a page's layers in the order they were added, so this layer still
-/// lands *on top of* everything later drawn on "Layer 1" — table shading
-/// included, which would hide a watermark drawn underneath. The Multiply
-/// blend keeps whatever it covers legible (black stays black; only the
-/// white and grey around it turn pink): printpdf 0.7 has no public fill
-/// alpha, and an opaque stamp would blank out the lines it crosses.
-fn draw_watermark(doc: &PdfDocumentReference, page: PdfPageIndex, ctx: &Ctx<'_>) {
-    let layer = doc.get_page(page).add_layer("Watermark");
-    let width = ctx.metrics.width(WATERMARK_TEXT, WATERMARK_FONT_SIZE, true);
+/// [`WATERMARK_TEXT`] diagonally across the middle of a page. The Multiply
+/// blend keeps whatever it covers legible: black stays black; only the white
+/// and grey around it turn pink.
+fn watermark(doc: &mut PdfDocument, metrics: &Metrics) -> Vec<Op> {
+    let gs = printpdf::ExtendedGraphicsStateId("GSMultiply".to_string());
+    doc.resources.extgstates.map.insert(
+        gs.clone(),
+        ExtendedGraphicsState::default().with_blend_mode(BlendMode::multiply()),
+    );
+    let width = metrics.width(WATERMARK_TEXT, WATERMARK_FONT_SIZE, true);
     // The text's baseline start, chosen so the middle of its cap height sits
     // on the page's centre once rotated by `WATERMARK_ANGLE_DEG`.
     let (sin, cos) = WATERMARK_ANGLE_DEG.to_radians().sin_cos();
     let half_w = width / 2.0;
-    let half_cap = ctx.metrics.cap_height(WATERMARK_FONT_SIZE, true) / 2.0;
+    let half_cap = BOLD_CAP_HEIGHT_EM * WATERMARK_FONT_SIZE / 2.0;
     let x = PAGE_W_PT / 2.0 - half_w * cos + half_cap * sin;
     let y = PAGE_H_PT / 2.0 - half_w * sin - half_cap * cos;
-    layer.save_graphics_state();
-    layer.set_blend_mode(BlendMode::Seperable(SeperableBlendMode::Multiply));
-    layer.set_fill_color(grey(WATERMARK_FILL));
-    layer.begin_text_section();
-    layer.set_font(&ctx.fonts.bold, WATERMARK_FONT_SIZE);
-    layer.set_text_matrix(TextMatrix::TranslateRotate(
-        Pt(x),
-        Pt(y),
-        WATERMARK_ANGLE_DEG,
-    ));
-    layer.write_text(WATERMARK_TEXT, &ctx.fonts.bold);
-    layer.end_text_section();
-    layer.restore_graphics_state();
+    vec![
+        Op::SaveGraphicsState,
+        Op::LoadGraphicsState { gs },
+        Op::SetFillColor {
+            col: grey(WATERMARK_FILL),
+        },
+        Op::StartTextSection,
+        Op::SetFont {
+            font: font_handle(true),
+            size: Pt(WATERMARK_FONT_SIZE),
+        },
+        Op::SetTextMatrix {
+            matrix: TextMatrix::TranslateRotate(Pt(x), Pt(y), WATERMARK_ANGLE_DEG),
+        },
+        Op::ShowText {
+            items: vec![TextItem::Text(WATERMARK_TEXT.to_string())],
+        },
+        Op::EndTextSection,
+        Op::RestoreGraphicsState,
+    ]
 }
 
 /// Draw the table's header row (column labels on a grey background, in the
 /// same grid as the body rows) and
 /// return the y to draw the first body row at.
-fn draw_table_header(layer: &PdfLayerReference, ctx: &Ctx<'_>, currency: &str, y: f32) -> f32 {
-    fill_rect(
-        layer,
+fn draw_table_header(canvas: &mut Canvas, currency: &str, y: f32) -> f32 {
+    canvas.fill_rect(
         MARGIN_LEFT,
         y - HEADER_ROW_HEIGHT,
         MARGIN_RIGHT,
         y,
         grey(HEADER_FILL),
     );
-    stroke_cells(layer, y - HEADER_ROW_HEIGHT, y);
+    canvas.stroke_cells(y - HEADER_ROW_HEIGHT, y);
     let text_y = centred_baseline(y, HEADER_ROW_HEIGHT, HEADER_FONT_SIZE);
-    layer.set_fill_color(black());
-    draw_left(
-        layer,
-        &ctx.fonts.bold,
+    canvas.set_fill_color(black());
+    canvas.draw_left(
+        true,
         "Description",
         HEADER_FONT_SIZE,
         COL_DESC_X0 + CELL_PAD,
@@ -496,16 +531,7 @@ fn draw_table_header(layer: &PdfLayerReference, ctx: &Ctx<'_>, currency: &str, y
         ("Unit Price", COL_PRICE_X1),
         (currency, COL_TOTAL_X1),
     ] {
-        draw_right(
-            layer,
-            ctx.metrics,
-            &ctx.fonts.bold,
-            true,
-            label,
-            HEADER_FONT_SIZE,
-            right_x - CELL_PAD,
-            text_y,
-        );
+        canvas.draw_right(true, label, HEADER_FONT_SIZE, right_x - CELL_PAD, text_y);
     }
     y - HEADER_ROW_HEIGHT
 }
@@ -514,49 +540,32 @@ fn draw_table_header(layer: &PdfLayerReference, ctx: &Ctx<'_>, currency: &str, y
 /// row: the bold description lines in a shaded cell, and the three
 /// right-aligned numeric cells on the description's *last* line, so a
 /// bulleted breakdown reads down to its amount.
-#[allow(clippy::too_many_arguments)]
 fn draw_table_row(
-    layer: &PdfLayerReference,
-    ctx: &Ctx<'_>,
+    canvas: &mut Canvas,
     line: &crate::finance::snapshot::InvoiceSnapshotLine,
     desc_lines: &[DescLine],
     y: f32,
 ) -> f32 {
     let height = row_height(desc_lines.len());
     let row_bottom = y - height;
-    fill_rect(
-        layer,
-        COL_DESC_X0,
-        row_bottom,
-        COL_DESC_X1,
-        y,
-        grey(BODY_FILL),
-    );
-    stroke_cells(layer, row_bottom, y);
-    layer.set_fill_color(black());
+    canvas.fill_rect(COL_DESC_X0, row_bottom, COL_DESC_X1, y, grey(BODY_FILL));
+    canvas.stroke_cells(row_bottom, y);
+    canvas.set_fill_color(black());
 
     let mut line_y = centred_baseline(y - ROW_V_PAD, BODY_LINE_HEIGHT, BODY_FONT_SIZE);
     let mut last_line_y = line_y;
     for desc_line in desc_lines {
         let base_x = COL_DESC_X0 + CELL_PAD + desc_line.indent;
         if desc_line.bullet_start {
-            draw_left(
-                layer,
-                &ctx.fonts.bold,
+            canvas.draw_left(
+                true,
                 "•",
                 BODY_FONT_SIZE,
                 base_x - BULLET_INDENT * 0.6,
                 line_y,
             );
         }
-        draw_left(
-            layer,
-            &ctx.fonts.bold,
-            &desc_line.text,
-            BODY_FONT_SIZE,
-            base_x,
-            line_y,
-        );
+        canvas.draw_left(true, &desc_line.text, BODY_FONT_SIZE, base_x, line_y);
         last_line_y = line_y;
         line_y -= BODY_LINE_HEIGHT;
     }
@@ -568,20 +577,14 @@ fn draw_table_row(
             Some(unit) => format!("{} {unit}", line.quantity),
             None => line.quantity.clone(),
         };
-        draw_right(
-            layer,
-            ctx.metrics,
-            &ctx.fonts.regular,
+        canvas.draw_right(
             false,
             &quantity,
             BODY_FONT_SIZE,
             COL_QTY_X1 - CELL_PAD,
             last_line_y,
         );
-        draw_right(
-            layer,
-            ctx.metrics,
-            &ctx.fonts.regular,
+        canvas.draw_right(
             false,
             &money::format_cents(line.unit_price_cents),
             BODY_FONT_SIZE,
@@ -589,10 +592,7 @@ fn draw_table_row(
             last_line_y,
         );
     }
-    draw_right(
-        layer,
-        ctx.metrics,
-        &ctx.fonts.regular,
+    canvas.draw_right(
         false,
         &money::format_cents(line.amount_cents),
         BODY_FONT_SIZE,
@@ -748,66 +748,27 @@ fn trading_as_line(snap: &InvoiceSnapshot) -> Option<String> {
 /// the left, seller details on the right), row by row in lockstep so a page
 /// break (when the next row would cross [`BOTTOM_MARGIN`]) always starts a
 /// fresh page for *both* columns together — never mid-column, never
-/// dropping a line. `layer`/`doc` are threaded through (and `*layer`
-/// reassigned) exactly like the table-row loop in [`render_invoice_pdf`].
+/// dropping a line.
 /// Returns the y to start the line table at, plus [`TABLE_TOP_GAP`].
-fn draw_header_block(
-    doc: &PdfDocumentReference,
-    layer: &mut PdfLayerReference,
-    ctx: &Ctx<'_>,
-    snap: &InvoiceSnapshot,
-) -> f32 {
-    layer.set_fill_color(black());
-    draw_left(
-        layer,
-        &ctx.fonts.bold,
-        &snap.title,
-        TITLE_SIZE,
-        MARGIN_LEFT,
-        TITLE_Y,
-    );
+fn draw_header_block(canvas: &mut Canvas, snap: &InvoiceSnapshot) -> f32 {
+    canvas.set_fill_color(black());
+    canvas.draw_left(true, &snap.title, TITLE_SIZE, MARGIN_LEFT, TITLE_Y);
 
-    let left_rows = build_left_column_rows(ctx.metrics, snap, LEFT_COLUMN_MAX_WIDTH);
-    let right_rows = build_right_column_rows(ctx.metrics, snap, RIGHT_COLUMN_MAX_WIDTH);
+    let left_rows = build_left_column_rows(&canvas.metrics, snap, LEFT_COLUMN_MAX_WIDTH);
+    let right_rows = build_right_column_rows(&canvas.metrics, snap, RIGHT_COLUMN_MAX_WIDTH);
     let row_count = left_rows.len().max(right_rows.len());
 
     let mut y = COLUMNS_TOP;
     for i in 0..row_count {
         if y - COLUMN_LINE_HEIGHT < BOTTOM_MARGIN {
-            let (new_layer, new_y) = add_page(doc, ctx);
-            *layer = new_layer;
-            y = new_y;
+            y = canvas.add_page();
         }
-        layer.set_fill_color(black());
+        canvas.set_fill_color(black());
         if let Some(Some((text, bold))) = left_rows.get(i) {
-            draw_left(
-                layer,
-                if *bold {
-                    &ctx.fonts.bold
-                } else {
-                    &ctx.fonts.regular
-                },
-                text,
-                COLUMN_FONT_SIZE,
-                MARGIN_LEFT,
-                y,
-            );
+            canvas.draw_left(*bold, text, COLUMN_FONT_SIZE, MARGIN_LEFT, y);
         }
         if let Some(Some((text, bold))) = right_rows.get(i) {
-            draw_right(
-                layer,
-                ctx.metrics,
-                if *bold {
-                    &ctx.fonts.bold
-                } else {
-                    &ctx.fonts.regular
-                },
-                *bold,
-                text,
-                COLUMN_FONT_SIZE,
-                MARGIN_RIGHT,
-                y,
-            );
+            canvas.draw_right(*bold, text, COLUMN_FONT_SIZE, MARGIN_RIGHT, y);
         }
         y -= COLUMN_LINE_HEIGHT;
     }
@@ -821,40 +782,18 @@ fn draw_header_block(
 /// the y of the table's bottom edge. A row that would cross
 /// [`BOTTOM_MARGIN`] starts a new page with the header row repeated, the
 /// same as a body row.
-fn draw_totals(
-    doc: &PdfDocumentReference,
-    layer: &mut PdfLayerReference,
-    ctx: &Ctx<'_>,
-    snap: &InvoiceSnapshot,
-    y: f32,
-) -> f32 {
+fn draw_totals(canvas: &mut Canvas, snap: &InvoiceSnapshot, y: f32) -> f32 {
     let mut y = y;
-    let mut draw_row = |layer: &mut PdfLayerReference, bold: bool, label: &str, cents: i64| {
+    let mut draw_row = |canvas: &mut Canvas, bold: bool, label: &str, cents: i64| {
         if y - TOTALS_ROW_HEIGHT < BOTTOM_MARGIN {
-            let (new_layer, new_y) = add_page(doc, ctx);
-            *layer = new_layer;
-            y = draw_table_header(layer, ctx, &snap.currency, new_y);
+            let top = canvas.add_page();
+            y = draw_table_header(canvas, &snap.currency, top);
         }
-        stroke_cells(layer, y - TOTALS_ROW_HEIGHT, y);
-        layer.set_fill_color(black());
-        let font = if bold {
-            &ctx.fonts.bold
-        } else {
-            &ctx.fonts.regular
-        };
+        canvas.stroke_cells(y - TOTALS_ROW_HEIGHT, y);
+        canvas.set_fill_color(black());
         let text_y = centred_baseline(y, TOTALS_ROW_HEIGHT, BODY_FONT_SIZE);
-        draw_left(
-            layer,
-            font,
-            label,
-            BODY_FONT_SIZE,
-            COL_DESC_X0 + CELL_PAD,
-            text_y,
-        );
-        draw_right(
-            layer,
-            ctx.metrics,
-            font,
+        canvas.draw_left(bold, label, BODY_FONT_SIZE, COL_DESC_X0 + CELL_PAD, text_y);
+        canvas.draw_right(
             bold,
             &money::format_cents(cents),
             BODY_FONT_SIZE,
@@ -865,12 +804,12 @@ fn draw_totals(
     };
     if snap.gst_registered {
         draw_row(
-            layer,
+            canvas,
             false,
             &format!("Subtotal {}", snap.currency),
             snap.subtotal_cents,
         );
-        draw_row(layer, false, "GST (10%)", snap.gst_cents);
+        draw_row(canvas, false, "GST (10%)", snap.gst_cents);
     }
     let total_label = if snap.credit_note.is_some() {
         "Total credit"
@@ -878,7 +817,7 @@ fn draw_totals(
         "Total"
     };
     draw_row(
-        layer,
+        canvas,
         true,
         &format!("{total_label} {}", snap.currency),
         snap.total_cents,
@@ -893,26 +832,17 @@ fn draw_totals(
 /// same bottom-margin-aware cursor as everything else, so a
 /// multi-thousand-character block spans as many extra pages as it needs
 /// rather than running off the bottom of one.
-fn draw_notes_and_payment(
-    doc: &PdfDocumentReference,
-    layer: &mut PdfLayerReference,
-    ctx: &Ctx<'_>,
-    snap: &InvoiceSnapshot,
-    y: f32,
-) -> f32 {
+fn draw_notes_and_payment(canvas: &mut Canvas, snap: &InvoiceSnapshot, y: f32) -> f32 {
     let mut y = y;
-    layer.set_fill_color(black());
+    canvas.set_fill_color(black());
     if !snap.gst_registered {
         y -= 8.0;
         if y - COLUMN_LINE_HEIGHT < BOTTOM_MARGIN {
-            let (new_layer, new_y) = add_page(doc, ctx);
-            *layer = new_layer;
-            y = new_y;
+            y = canvas.add_page();
         }
-        layer.set_fill_color(black());
-        draw_left(
-            layer,
-            &ctx.fonts.regular,
+        canvas.set_fill_color(black());
+        canvas.draw_left(
+            false,
             "No GST has been charged.",
             NOTE_FONT_SIZE,
             MARGIN_LEFT,
@@ -923,21 +853,17 @@ fn draw_notes_and_payment(
     let blocks = [snap.notes.as_deref(), snap.payment_details.as_deref()];
     for block in blocks.into_iter().flatten().filter(|s| !s.is_empty()) {
         y -= 12.0;
-        for line in wrap_text_lines(ctx.metrics, block, PAYMENT_CONTENT_WIDTH, PAYMENT_FONT_SIZE) {
+        for line in wrap_text_lines(
+            &canvas.metrics,
+            block,
+            PAYMENT_CONTENT_WIDTH,
+            PAYMENT_FONT_SIZE,
+        ) {
             if y - PAYMENT_LINE_HEIGHT < BOTTOM_MARGIN {
-                let (new_layer, new_y) = add_page(doc, ctx);
-                *layer = new_layer;
-                y = new_y;
+                y = canvas.add_page();
             }
-            layer.set_fill_color(black());
-            draw_left(
-                layer,
-                &ctx.fonts.regular,
-                &line,
-                PAYMENT_FONT_SIZE,
-                MARGIN_LEFT,
-                y,
-            );
+            canvas.set_fill_color(black());
+            canvas.draw_left(false, &line, PAYMENT_FONT_SIZE, MARGIN_LEFT, y);
             y -= PAYMENT_LINE_HEIGHT;
         }
     }
@@ -958,51 +884,12 @@ pub fn render_draft_invoice_pdf(snapshot: &InvoiceSnapshot) -> Result<Vec<u8>> {
 }
 
 fn render(snapshot: &InvoiceSnapshot, draft: bool) -> Result<Vec<u8>> {
-    let metrics = Metrics::new()?;
-    let doc_title = if draft {
-        format!("DRAFT {}", snapshot.title)
-    } else {
-        snapshot.title.clone()
-    };
-    let (doc, page1, layer1) =
-        PdfDocument::new(&doc_title, mm(PAGE_W_PT), mm(PAGE_H_PT), "Layer 1");
-    // Fix the timestamps printpdf would otherwise default to `now()` (the
-    // one part of this module's "current time" nondeterminism it *can*
-    // eliminate — see this module's doc comment for what it can't) to the
-    // invoice's own issue date at midnight UTC, so two renders of the same
-    // snapshot never differ just because they happened to run a second
-    // apart. A draft preview (no `issue_date`) falls back to the Unix
-    // epoch rather than `now()`, for the same reason: this function's
-    // output is a pure function of its input, including for that input.
-    let doc = {
-        let creation = document_datetime(snapshot);
-        doc.with_creation_date(creation).with_mod_date(creation)
-    };
-    let fonts = Fonts {
-        regular: doc
-            .add_external_font(Cursor::new(REGULAR_TTF))
-            .map_err(|e| anyhow!("embedding Liberation Sans Regular: {e}"))?,
-        bold: doc
-            .add_external_font(Cursor::new(BOLD_TTF))
-            .map_err(|e| anyhow!("embedding Liberation Sans Bold: {e}"))?,
-    };
-    let ctx = Ctx {
-        metrics: &metrics,
-        fonts: &fonts,
-        draft,
-    };
-    if draft {
-        draw_watermark(&doc, page1, &ctx);
-    }
-
-    let mut layer = doc.get_page(page1).get_layer(layer1);
-    let mut y = draw_header_block(&doc, &mut layer, &ctx, snapshot);
+    let mut canvas = Canvas::new()?;
+    let mut y = draw_header_block(&mut canvas, snapshot);
     if y - HEADER_ROW_HEIGHT < BOTTOM_MARGIN {
-        let (new_layer, new_y) = add_page(&doc, &ctx);
-        layer = new_layer;
-        y = new_y;
+        y = canvas.add_page();
     }
-    y = draw_table_header(&layer, &ctx, &snapshot.currency, y);
+    y = draw_table_header(&mut canvas, &snapshot.currency, y);
 
     for line in &snapshot.lines {
         // A GST-free line on a tax invoice says so under its description.
@@ -1012,30 +899,28 @@ fn render(snapshot: &InvoiceSnapshot, draft: bool) -> Result<Vec<u8>> {
             line.description.clone()
         };
         let desc_lines = layout_description(
-            &metrics,
+            &canvas.metrics,
             &description,
             COL_DESC_X1 - COL_DESC_X0 - 2.0 * CELL_PAD,
         );
         let needed = row_height(desc_lines.len());
         if y - needed < BOTTOM_MARGIN {
-            let (new_layer, new_y) = add_page(&doc, &ctx);
-            layer = new_layer;
-            y = draw_table_header(&layer, &ctx, &snapshot.currency, new_y);
+            let top = canvas.add_page();
+            y = draw_table_header(&mut canvas, &snapshot.currency, top);
         }
-        y = draw_table_row(&layer, &ctx, line, &desc_lines, y);
+        y = draw_table_row(&mut canvas, line, &desc_lines, y);
     }
 
-    y = draw_totals(&doc, &mut layer, &ctx, snapshot, y);
+    y = draw_totals(&mut canvas, snapshot, y);
     y -= TABLE_BOTTOM_GAP;
-    draw_notes_and_payment(&doc, &mut layer, &ctx, snapshot, y);
+    draw_notes_and_payment(&mut canvas, snapshot, y);
 
-    let mut bytes = Vec::new();
-    {
-        let mut writer = BufWriter::new(&mut bytes);
-        doc.save(&mut writer)
-            .map_err(|e| anyhow!("saving rendered invoice PDF: {e}"))?;
-    }
-    Ok(bytes)
+    let title = if draft {
+        format!("DRAFT {}", snapshot.title)
+    } else {
+        snapshot.title.clone()
+    };
+    canvas.save(title, document_datetime(snapshot), draft)
 }
 
 /// The `OffsetDateTime` (midnight UTC) to stamp the PDF's `CreationDate`/
@@ -1052,14 +937,13 @@ fn document_datetime(snap: &InvoiceSnapshot) -> OffsetDateTime {
         .as_deref()
         .and_then(midnight_utc_unix_timestamp)
         .unwrap_or(0);
-    OffsetDateTime::from_unix_timestamp(timestamp).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+    OffsetDateTime::from_unix_timestamp(timestamp).unwrap_or(OffsetDateTime::epoch())
 }
 
 /// `"YYYY-MM-DD"` → seconds since the Unix epoch for midnight UTC on that
-/// date, or `None` if it isn't that shape. Implemented with a plain
-/// calendar calculation (Howard Hinnant's `days_from_civil`) rather than
-/// pulling in the `time` crate's own date-construction API, which isn't a
-/// direct dependency of this crate (only a transitive one, via printpdf).
+/// date, or `None` if it isn't that shape. A plain calendar calculation
+/// (Howard Hinnant's `days_from_civil`), since printpdf's date type is only
+/// built from a timestamp here and `time` isn't a direct dependency.
 fn midnight_utc_unix_timestamp(iso: &str) -> Option<i64> {
     let [y, m, d] = iso.split('-').collect::<Vec<_>>()[..] else {
         return None;
@@ -1502,7 +1386,13 @@ mod tests {
     fn document_datetime_falls_back_to_the_epoch_for_a_draft_preview() {
         let mut snap = base_snapshot(false, vec![line("Consulting", 100, 1_000)]);
         snap.issue_date = None;
-        assert_eq!(document_datetime(&snap), OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(document_datetime(&snap), OffsetDateTime::epoch());
+    }
+
+    /// Each page's text, read back out of the rendered file.
+    fn page_texts(pdf: &[u8]) -> Vec<String> {
+        let doc = PdfDocument::parse(pdf, &Default::default(), &mut Vec::new()).expect("parses");
+        doc.extract_text().iter().map(|t| t.join("\n")).collect()
     }
 
     fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
@@ -1552,12 +1442,13 @@ mod tests {
         snap.issue_date = None;
         let draft = render_draft_invoice_pdf(&snap).expect("draft renders");
         assert!(draft.starts_with(b"%PDF"));
-        // See `a_long_invoice_spans_multiple_pages` for the page marker.
-        let pages = count_occurrences(&draft, b"/Type/Page/");
-        assert!(pages >= 2, "expected >=2 pages, counted {pages}");
-        assert_eq!(count_occurrences(&draft, b"(Watermark)"), pages);
+        let pages = page_texts(&draft);
+        assert!(pages.len() >= 2, "expected >=2 pages, got {}", pages.len());
+        assert!(pages.iter().all(|t| t.contains(WATERMARK_TEXT)));
 
         let final_render = render_invoice_pdf(&snap).expect("renders");
-        assert_eq!(count_occurrences(&final_render, b"(Watermark)"), 0);
+        let pages = page_texts(&final_render);
+        assert!(pages.iter().any(|t| t.contains("Line 59")));
+        assert!(!pages.iter().any(|t| t.contains(WATERMARK_TEXT)));
     }
 }
