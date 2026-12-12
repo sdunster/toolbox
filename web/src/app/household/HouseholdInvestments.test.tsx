@@ -10,7 +10,8 @@ import {
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { setupServer } from "msw/node";
-import { graphql as mswGraphql, HttpResponse } from "msw";
+import { HttpResponse } from "msw";
+import { graphql as mswGraphql } from "msw/graphql";
 import { RelayEnvironmentProvider } from "react-relay";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { getGraphQLEndpoint } from "../../lib/api";
@@ -23,7 +24,7 @@ import { HouseholdInvestmentsPage } from "./HouseholdInvestmentsPage";
 const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   vi.unstubAllGlobals();

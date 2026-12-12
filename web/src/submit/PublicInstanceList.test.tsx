@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { setupServer } from "msw/node";
-import { graphql, HttpResponse } from "msw";
+import { HttpResponse } from "msw";
+import { graphql } from "msw/graphql";
 import { MemoryRouter } from "react-router";
 import { getGraphQLEndpoint } from "../lib/api";
 import { PublicInstanceList } from "./PublicInstanceList";
@@ -9,7 +10,7 @@ import { PublicInstanceList } from "./PublicInstanceList";
 const relayEndpoint = graphql.link(getGraphQLEndpoint());
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 

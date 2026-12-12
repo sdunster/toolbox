@@ -9,7 +9,8 @@ import {
 } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { setupServer } from "msw/node";
-import { graphql as mswGraphql, HttpResponse } from "msw";
+import { HttpResponse } from "msw";
+import { graphql as mswGraphql } from "msw/graphql";
 import { RelayEnvironmentProvider } from "react-relay";
 import { getGraphQLEndpoint } from "../../lib/api";
 import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
@@ -21,7 +22,7 @@ import {
 const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 

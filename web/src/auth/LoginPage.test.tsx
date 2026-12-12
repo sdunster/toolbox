@@ -11,7 +11,8 @@ import {
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import UserEvent from "@testing-library/user-event";
 import { setupServer } from "msw/node";
-import { graphql, HttpResponse } from "msw";
+import { HttpResponse } from "msw";
+import { graphql } from "msw/graphql";
 import { getGraphQLEndpoint } from "../lib/api";
 import LoginPage from "./LoginPage";
 
@@ -29,7 +30,7 @@ vi.mock("@simplewebauthn/browser", () => ({
 const relayEndpoint = graphql.link(getGraphQLEndpoint());
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 beforeEach(async () => {
   const webauthn = await import("@simplewebauthn/browser");
   vi.mocked(webauthn.browserSupportsWebAuthn).mockReturnValue(false);

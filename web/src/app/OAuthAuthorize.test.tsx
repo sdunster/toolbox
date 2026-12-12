@@ -11,7 +11,8 @@ import {
 import { render, screen } from "@testing-library/react";
 import UserEvent from "@testing-library/user-event";
 import { setupServer } from "msw/node";
-import { graphql as mswGraphql, HttpResponse } from "msw";
+import { HttpResponse } from "msw";
+import { graphql as mswGraphql } from "msw/graphql";
 import { RelayEnvironmentProvider } from "react-relay";
 import { MemoryRouter } from "react-router";
 import { getGraphQLEndpoint } from "../lib/api";
@@ -23,7 +24,7 @@ import OAuthAuthorize from "./OAuthAuthorize";
 const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 
@@ -168,7 +169,7 @@ describe("OAuthAuthorize", () => {
   });
 
   it("denies by redirecting with access_denied and never calls the mutation", async () => {
-    serveConsentQuery(); // no mutation handler: onUnhandledRequest would error
+    serveConsentQuery(); // no mutation handler: onUnhandledFrame would error
     renderPage(validQuery);
     await UserEvent.setup().click(
       await screen.findByRole("button", { name: "Deny" }),

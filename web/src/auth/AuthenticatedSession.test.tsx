@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import { setupServer } from "msw/node";
-import { graphql, HttpResponse } from "msw";
+import { HttpResponse } from "msw";
+import { graphql } from "msw/graphql";
 import { getGraphQLEndpoint } from "../lib/api";
 import { setSessionToken, getSessionToken } from "../lib/sessionToken";
 import AuthenticatedSession from "./AuthenticatedSession";
@@ -10,7 +11,7 @@ const relayEndpoint = graphql.link(getGraphQLEndpoint());
 
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   localStorage.clear();

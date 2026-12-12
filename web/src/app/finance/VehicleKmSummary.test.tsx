@@ -2,7 +2,8 @@ import { Suspense } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { setupServer } from "msw/node";
-import { graphql as mswGraphql, HttpResponse } from "msw";
+import { HttpResponse } from "msw";
+import { graphql as mswGraphql } from "msw/graphql";
 import { RelayEnvironmentProvider } from "react-relay";
 import { getGraphQLEndpoint } from "../../lib/api";
 import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
@@ -11,7 +12,7 @@ import { VehicleKmSummary } from "./VehicleKmSummary";
 const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 
