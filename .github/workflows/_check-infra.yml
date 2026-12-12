@@ -6,9 +6,9 @@ jobs:
   infra_check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@v4
       - name: Check Terraform formatting
         run: cd infra && terraform fmt -recursive -check -diff
       - name: Terraform init (no backend — CI never gets Terraform credentials)
