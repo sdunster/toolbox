@@ -4204,7 +4204,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             ));
         }
 
-        let cred_id = URL_SAFE_NO_PAD.encode(passkey.cred_id().as_ref());
+        let cred_id = URL_SAFE_NO_PAD.encode(passkey.cred_id().as_slice());
         let passkey_json = serde_json::to_string(&passkey)
             .map_err(|e| anyhow!("Failed to serialize passkey: {e}"))?;
 
@@ -4306,11 +4306,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             .map_err(|e| anyhow!("Failed to deserialize stored passkey: {e}"))?;
 
         let auth_result = webauthn
-            .finish_discoverable_authentication(
-                &auth_credential,
-                auth_state,
-                &[DiscoverableKey::from(&passkey)],
-            )
+            .finish_discoverable_authentication_v2(&auth_credential, auth_state, &passkey)
             .map_err(|e| anyhow!("Passkey authentication failed: {e}"))?;
 
         // Always record last_used_at on a successful login. The counter bump is
