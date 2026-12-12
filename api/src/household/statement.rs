@@ -194,6 +194,16 @@ pub fn fmt_cents(cents: i64) -> String {
 mod tests {
     use super::*;
 
+    /// Imported rows are told apart by this: a different value would insert
+    /// every transaction of an overlapping file again.
+    #[test]
+    fn fingerprint_matches_a_known_value() {
+        assert_eq!(
+            fingerprint("acct", "2026-01-01", -450, "COFFEE"),
+            "44eaabce2d7e3f9b44d1b3e79e7f7763"
+        );
+    }
+
     fn row(line_no: usize, amount: i64, bal: Option<i64>) -> ParsedRow {
         ParsedRow {
             line_no,

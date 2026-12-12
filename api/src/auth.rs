@@ -781,6 +781,11 @@ mod tests {
     fn hash_token_is_stable_hex_sha256() {
         let h = hash_token("mtu_abc");
         assert_eq!(h, hash_token("mtu_abc"));
+        // Stored on every token row: a different value signs everyone out.
+        assert_eq!(
+            h,
+            "342c8ed59524a6aabd96a78c5341a567177353ce9da6be791cb8eb65e1d49937"
+        );
         assert_eq!(h.len(), 64);
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(h, hash_token("mtu_xyz"));

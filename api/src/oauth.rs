@@ -19,7 +19,7 @@
 
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -57,8 +57,7 @@ pub const GRANT_ABSOLUTE_LIFETIME_S: u64 = 60 * 60 * 24 * 90; // 90d
 const LAST_USED_REFRESH_SECS: u64 = 5 * 60;
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts a key of any length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a key of any length");
     mac.update(msg);
     mac.finalize().into_bytes().into()
 }
@@ -439,6 +438,16 @@ mod tests {
 
     fn key() -> [u8; 32] {
         [7u8; 32]
+    }
+
+    /// Client ids already handed out are signed with this: a different value
+    /// disconnects every AI client.
+    #[test]
+    fn hmac_sha256_matches_a_known_value() {
+        assert_eq!(
+            hex::encode(hmac_sha256(&key(), b"toolbox")),
+            "d39c879144bd862a1f106284b0da88a66d325565d758cce125db523edfc03014"
+        );
     }
 
     // ── token mint/parse ──────────────────────────────────────────────────────
