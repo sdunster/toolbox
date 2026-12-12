@@ -3,7 +3,7 @@
 # newer stable — and newer/stricter clippy lints — that doesn't reproduce under
 # `make check` locally. Bump this deliberately in its own PR, fixing any new
 # lints at the same time. `make check-toolchain` verifies the active toolchain
-# matches. 1.97.0 matches the toolchain this project was scaffolded with.
+# matches.
 [toolchain]
-channel = "1.97.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
