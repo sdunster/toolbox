@@ -27,11 +27,11 @@ use super::finance::{
 use super::household::{
     self as hh, HouseholdAccount, HouseholdAccountCoverage, HouseholdBalanceCheck,
     HouseholdCategory, HouseholdConflict, HouseholdEnrichmentEvent, HouseholdEvent,
-    HouseholdFxRate, HouseholdImportBatch, HouseholdMerchant, HouseholdPerson,
-    HouseholdReviewQueue, HouseholdRule, HouseholdRuleMatchInput, HouseholdRuleMatches,
-    HouseholdSpendingBasis, HouseholdSpendingFilter, HouseholdSpendingGroupBy,
-    HouseholdSpendingLines, HouseholdSpendingSummary, HouseholdTransaction,
-    HouseholdTransferSuggestions,
+    HouseholdFxRate, HouseholdImportBatch, HouseholdImportChecklist, HouseholdMerchant,
+    HouseholdPerson, HouseholdReviewQueue, HouseholdRule, HouseholdRuleMatchInput,
+    HouseholdRuleMatches, HouseholdSpendingBasis, HouseholdSpendingFilter,
+    HouseholdSpendingGroupBy, HouseholdSpendingLines, HouseholdSpendingSummary,
+    HouseholdTransaction, HouseholdTransferSuggestions,
 };
 use super::household_portfolio::{
     self as hpf, HouseholdHoldingInfo, HouseholdInvestmentTaxYear, HouseholdPortfolio,
@@ -3880,6 +3880,22 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdAccountCoverage>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         hh::coverage(&**app, instance_id.as_str()).await
+    }
+
+    /// The monthly import checklist: for each account, whether a statement
+    /// export is due, which days to export and in what format, and whether a
+    /// statement balance should be recorded. `dueAfterDays` (default 7) is how
+    /// far behind today an account may be before it is due. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_import_checklist(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        due_after_days: Option<i32>,
+    ) -> Result<HouseholdImportChecklist> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::import_checklist(&**app, instance_id.as_str(), due_after_days).await
     }
 
     /// The household category list — fixed in code, the same for every

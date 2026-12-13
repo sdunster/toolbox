@@ -239,6 +239,40 @@ async fn import_repeat_and_overlap() {
     );
     assert_eq!(c["lastDate"], "2026-05-04");
     assert_eq!(c["openConflicts"], 1);
+
+    let checklist = call(
+        &w,
+        "get_household_import_checklist",
+        json!({"instanceId": w.instance}),
+    )
+    .await
+    .unwrap();
+    let k = &checklist["checklist"];
+    let today = toolbox::finance::today_utc();
+    assert_eq!(k["asOf"], today.as_str());
+    assert_eq!(k["dueAfterDays"], 7);
+    let i = &k["items"][0];
+    assert_eq!(i["accountName"], "Everyday");
+    assert_eq!(i["status"], "DUE");
+    assert_eq!(i["lastDate"], "2026-05-04");
+    assert_eq!(i["exportFrom"], "2026-04-27");
+    assert_eq!(i["exportTo"], today.as_str());
+    assert_eq!(i["fileFormat"], "CSV");
+    assert_eq!(i["runningBalance"], true);
+    assert_eq!(i["balanceCheckDue"], false);
+    assert_eq!(i["gaps"], c["gaps"]);
+    assert_eq!(i["openConflicts"], 1);
+    assert_eq!(k["openConflicts"], 1);
+    assert!(k["dueCount"].as_i64().unwrap() >= 1);
+
+    let err = call(
+        &w,
+        "get_household_import_checklist",
+        json!({"instanceId": w.instance, "dueAfterDays": 400}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("dueAfterDays"), "{err}");
 }
 
 async fn conflicts(w: &World, include_resolved: bool) -> Vec<Value> {

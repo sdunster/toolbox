@@ -1194,6 +1194,18 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     since — the first check of such an account anchors the rest. Either way imports must cover
     every day in between: a balance is `UNCHECKED`, never wrong, because of transactions nobody
     has imported. Balances are signed like amounts (money owed is negative).
+  - **The import checklist (`household/checklist.rs`, `householdImportChecklist`, MCP
+    `get_household_import_checklist`, "Next imports" on `/app/household`): what to export from
+    each bank now.** Derived on every read from coverage and balance checks, never stored: per
+    account a status (`NEVER_IMPORTED`, `DUE` when its imports end more than `dueAfterDays` —
+    default 7 — before today, `UP_TO_DATE`), the days to export (from `OVERLAP_DAYS` (7) before
+    the last day covered — overlap is free and catches rows still pending last time — to today,
+    or to `closed_on`; a closed account already covered to that day drops off), the file format
+    its importer takes (`checklist::export_format`, by institution — **add a line there with
+    each new parser**) and `balanceCheckDue` when the export carries no running balance and no
+    balance is recorded within `BALANCE_CHECK_EVERY_DAYS` of the last covered day. **The monthly
+    reminder is a scheduled agent calling the tool**, not a Toolbox job (see the worker-jobs
+    rule: no scheduled tick).
 
   - **Investments (`household/portfolio.rs`, `graphql/household_portfolio.rs`,
     `mcp/household_portfolio.rs`, `{prefix}_household_holding`): shares and funds, per person or

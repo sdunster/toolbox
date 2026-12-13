@@ -1853,6 +1853,84 @@ type HouseholdImportBatch {
 }
 
 """
+`householdImportChecklist`.
+"""
+type HouseholdImportChecklist {
+	"""
+	The day it was worked out for (UTC).
+	"""
+	asOf: String!
+	dueAfterDays: Int!
+	"""
+	Every open account by name, and every closed one whose imports don't
+	yet reach the day it closed.
+	"""
+	items: [HouseholdImportChecklistItem!]!
+	"""
+	How many items need an export (`DUE` or `NEVER_IMPORTED`).
+	"""
+	dueCount: Int!
+	"""
+	How many need a statement balance recorded.
+	"""
+	balanceChecksDue: Int!
+	"""
+	Open conflicts across every account.
+	"""
+	openConflicts: Int!
+}
+
+"""
+One account on the import checklist.
+"""
+type HouseholdImportChecklistItem {
+	accountId: ID!
+	accountName: String!
+	institution: String!
+	currency: String!
+	status: HouseholdImportStatus!
+	"""
+	The last day its imports cover.
+	"""
+	lastDate: String
+	"""
+	Days from `lastDate` to `exportTo`.
+	"""
+	daysBehind: Int
+	"""
+	First day the next export should include — a week before `lastDate`
+	(overlap is safe). None when never imported: export everything.
+	"""
+	exportFrom: String
+	"""
+	Last day it should include: today, or the day the account closed.
+	"""
+	exportTo: String!
+	"""
+	What to download. None when no importer exists for the institution.
+	"""
+	fileFormat: String
+	"""
+	Whether the export carries a running balance. If not, a recorded
+	statement balance is the only check that nothing is missing.
+	"""
+	runningBalance: Boolean!
+	"""
+	The latest day a balance is recorded for.
+	"""
+	lastBalanceCheckDate: String
+	"""
+	A statement balance should be recorded (`recordHouseholdBalance`).
+	"""
+	balanceCheckDue: Boolean!
+	"""
+	Days between imports that no import covers (a backfill, not this month's export).
+	"""
+	gaps: [HouseholdDateRange!]!
+	openConflicts: Int!
+}
+
+"""
 `importHouseholdStatement`'s result.
 """
 type HouseholdImportResult {
@@ -1869,6 +1947,24 @@ type HouseholdImportResult {
 	is matched by an import.
 	"""
 	provisionalSuggestions: [HouseholdProvisionalSuggestion!]!
+}
+
+"""
+Where an account stands for the next statement export.
+"""
+enum HouseholdImportStatus {
+	"""
+	Nothing imported yet: export everything the bank offers.
+	"""
+	NEVER_IMPORTED
+	"""
+	Its imports end more than `dueAfterDays` before today (or the day it closed).
+	"""
+	DUE
+	"""
+	Covered to within `dueAfterDays`.
+	"""
+	UP_TO_DATE
 }
 
 type HouseholdInvestmentTaxYear {
@@ -5531,6 +5627,14 @@ type QueryRoot {
 	open conflicts. Member; refuses another kind.
 	"""
 	householdCoverage(instanceId: ID!): [HouseholdAccountCoverage!]!
+	"""
+	The monthly import checklist: for each account, whether a statement
+	export is due, which days to export and in what format, and whether a
+	statement balance should be recorded. `dueAfterDays` (default 7) is how
+	far behind today an account may be before it is due. Member; refuses
+	another kind.
+	"""
+	householdImportChecklist(instanceId: ID!, dueAfterDays: Int): HouseholdImportChecklist!
 	"""
 	The household category list — fixed in code, the same for every
 	household. A transaction's `category` is one of these ids.

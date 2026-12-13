@@ -8,6 +8,7 @@ pub mod balance;
 pub mod capital_one;
 pub mod category;
 pub mod chase;
+pub mod checklist;
 pub mod coverage;
 pub mod enrich;
 pub mod event;

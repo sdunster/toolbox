@@ -1556,15 +1556,23 @@ pub async fn resolve_conflict<A: App + HasDb>(
     })
 }
 
-/// `householdCoverage`: every account (closed ones included), by name.
-pub async fn coverage<A: App + HasDb>(
+/// One account's merged import ranges, gaps and open conflicts.
+struct AccountCoverage {
+    account: db::HouseholdAccount,
+    ranges: Vec<(String, String)>,
+    gaps: Vec<(String, String)>,
+    open_conflicts: i32,
+}
+
+/// Every account of the (already checked) instance, by name, with what its
+/// completed imports cover.
+async fn account_coverage<A: App + HasDb>(
     app: &A,
     instance_id: &str,
-) -> Result<Vec<HouseholdAccountCoverage>> {
-    let instance = household_instance(app, instance_id).await?;
+) -> Result<Vec<AccountCoverage>> {
     let mut accounts = app
         .db()
-        .list_household_accounts_by_instance(&instance.id)
+        .list_household_accounts_by_instance(instance_id)
         .await?;
     accounts.sort_by(|a, b| {
         a.fields
@@ -1574,13 +1582,12 @@ pub async fn coverage<A: App + HasDb>(
     });
     let batches = app
         .db()
-        .list_household_import_batches_by_instance(&instance.id)
+        .list_household_import_batches_by_instance(instance_id)
         .await?;
     let conflicts = app
         .db()
-        .list_household_conflicts_by_instance(&instance.id)
+        .list_household_conflicts_by_instance(instance_id)
         .await?;
-    let range = |(start, end): (String, String)| HouseholdDateRange { start, end };
     Ok(accounts
         .into_iter()
         .map(|a| {
@@ -1589,21 +1596,186 @@ pub async fn coverage<A: App + HasDb>(
                 .filter(|b| b.account_id == a.id && b.status == db::ImportBatchStatus::Complete)
                 .map(|b| (b.range_start.clone(), b.range_end.clone()))
                 .collect();
-            let merged = household::coverage::merge_ranges(&spans);
-            let gaps = household::coverage::gaps(&merged);
-            HouseholdAccountCoverage {
-                account_id: ID(a.id.clone()),
-                account_name: a.fields.name.clone(),
-                last_date: merged.last().map(|r| r.1.clone()),
-                ranges: merged.into_iter().map(range).collect(),
-                gaps: gaps.into_iter().map(range).collect(),
-                open_conflicts: conflicts
-                    .iter()
-                    .filter(|c| c.account_id == a.id && c.resolution.is_none())
-                    .count() as i32,
+            let ranges = household::coverage::merge_ranges(&spans);
+            let gaps = household::coverage::gaps(&ranges);
+            let open_conflicts = conflicts
+                .iter()
+                .filter(|c| c.account_id == a.id && c.resolution.is_none())
+                .count() as i32;
+            AccountCoverage {
+                account: a,
+                ranges,
+                gaps,
+                open_conflicts,
             }
         })
         .collect())
+}
+
+fn date_range((start, end): (String, String)) -> HouseholdDateRange {
+    HouseholdDateRange { start, end }
+}
+
+/// `householdCoverage`: every account (closed ones included), by name.
+pub async fn coverage<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+) -> Result<Vec<HouseholdAccountCoverage>> {
+    let instance = household_instance(app, instance_id).await?;
+    Ok(account_coverage(app, &instance.id)
+        .await?
+        .into_iter()
+        .map(|c| HouseholdAccountCoverage {
+            account_id: ID(c.account.id.clone()),
+            account_name: c.account.fields.name.clone(),
+            last_date: c.ranges.last().map(|r| r.1.clone()),
+            ranges: c.ranges.into_iter().map(date_range).collect(),
+            gaps: c.gaps.into_iter().map(date_range).collect(),
+            open_conflicts: c.open_conflicts,
+        })
+        .collect())
+}
+
+// ── Import checklist ────────────────────────────────────────────────────────
+
+/// Where an account stands for the next statement export.
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HouseholdImportStatus {
+    /// Nothing imported yet: export everything the bank offers.
+    NeverImported,
+    /// Its imports end more than `dueAfterDays` before today (or the day it closed).
+    Due,
+    /// Covered to within `dueAfterDays`.
+    UpToDate,
+}
+
+impl From<household::checklist::Status> for HouseholdImportStatus {
+    fn from(s: household::checklist::Status) -> Self {
+        use household::checklist::Status;
+        match s {
+            Status::NeverImported => Self::NeverImported,
+            Status::Due => Self::Due,
+            Status::UpToDate => Self::UpToDate,
+        }
+    }
+}
+
+/// One account on the import checklist.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdImportChecklistItem {
+    pub account_id: ID,
+    pub account_name: String,
+    pub institution: String,
+    pub currency: String,
+    pub status: HouseholdImportStatus,
+    /// The last day its imports cover.
+    pub last_date: Option<String>,
+    /// Days from `lastDate` to `exportTo`.
+    pub days_behind: Option<i32>,
+    /// First day the next export should include — a week before `lastDate`
+    /// (overlap is safe). None when never imported: export everything.
+    pub export_from: Option<String>,
+    /// Last day it should include: today, or the day the account closed.
+    pub export_to: String,
+    /// What to download. None when no importer exists for the institution.
+    pub file_format: Option<String>,
+    /// Whether the export carries a running balance. If not, a recorded
+    /// statement balance is the only check that nothing is missing.
+    pub running_balance: bool,
+    /// The latest day a balance is recorded for.
+    pub last_balance_check_date: Option<String>,
+    /// A statement balance should be recorded (`recordHouseholdBalance`).
+    pub balance_check_due: bool,
+    /// Days between imports that no import covers (a backfill, not this month's export).
+    pub gaps: Vec<HouseholdDateRange>,
+    pub open_conflicts: i32,
+}
+
+/// `householdImportChecklist`.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdImportChecklist {
+    /// The day it was worked out for (UTC).
+    pub as_of: String,
+    pub due_after_days: i32,
+    /// Every open account by name, and every closed one whose imports don't
+    /// yet reach the day it closed.
+    pub items: Vec<HouseholdImportChecklistItem>,
+    /// How many items need an export (`DUE` or `NEVER_IMPORTED`).
+    pub due_count: i32,
+    /// How many need a statement balance recorded.
+    pub balance_checks_due: i32,
+    /// Open conflicts across every account.
+    pub open_conflicts: i32,
+}
+
+/// `householdImportChecklist`: what to export from each bank next.
+pub async fn import_checklist<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    due_after_days: Option<i32>,
+) -> Result<HouseholdImportChecklist> {
+    let due_after = due_after_days
+        .map(i64::from)
+        .unwrap_or(household::checklist::DEFAULT_DUE_AFTER_DAYS);
+    if !(0..=365).contains(&due_after) {
+        return Err(anyhow!("dueAfterDays must be between 0 and 365"));
+    }
+    let instance = household_instance(app, instance_id).await?;
+    let coverage = account_coverage(app, &instance.id).await?;
+    let mut last_check: std::collections::HashMap<String, String> = Default::default();
+    for c in app
+        .db()
+        .list_household_balance_checks_by_instance(&instance.id)
+        .await?
+    {
+        let e = last_check.entry(c.account_id).or_default();
+        if c.date > *e {
+            *e = c.date;
+        }
+    }
+    let today = crate::finance::today_utc();
+    let items: Vec<HouseholdImportChecklistItem> = coverage
+        .into_iter()
+        .filter_map(|c| {
+            let last_date = c.ranges.last().map(|r| r.1.clone());
+            let last_balance = last_check.get(&c.account.id).cloned();
+            let i = household::checklist::item(
+                &c.account.fields,
+                last_date.as_deref(),
+                last_balance.as_deref(),
+                &today,
+                due_after,
+            )?;
+            Some(HouseholdImportChecklistItem {
+                account_id: ID(c.account.id.clone()),
+                account_name: c.account.fields.name.clone(),
+                institution: c.account.fields.institution.clone(),
+                currency: c.account.fields.currency.clone(),
+                status: i.status.into(),
+                last_date,
+                days_behind: i.days_behind.map(|d| d as i32),
+                export_from: i.export_from,
+                export_to: i.export_to,
+                file_format: i.format.map(|f| f.format.to_string()),
+                running_balance: i.format.is_some_and(|f| f.running_balance),
+                last_balance_check_date: last_balance,
+                balance_check_due: i.balance_check_due,
+                gaps: c.gaps.into_iter().map(date_range).collect(),
+                open_conflicts: c.open_conflicts,
+            })
+        })
+        .collect();
+    Ok(HouseholdImportChecklist {
+        as_of: today,
+        due_after_days: due_after as i32,
+        due_count: items
+            .iter()
+            .filter(|i| i.status != HouseholdImportStatus::UpToDate)
+            .count() as i32,
+        balance_checks_due: items.iter().filter(|i| i.balance_check_due).count() as i32,
+        open_conflicts: items.iter().map(|i| i.open_conflicts).sum(),
+        items,
+    })
 }
 
 // ── Balance checks ──────────────────────────────────────────────────────────

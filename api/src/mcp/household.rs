@@ -1935,6 +1935,42 @@ pub fn catalogue() -> Vec<Value> {
             } })),
             "annotations": { "title": "Get import coverage", "readOnlyHint": true, "idempotentHint": true },
         }),
+        json!({
+            "name": "get_household_import_checklist",
+            "title": "Get the monthly import checklist",
+            "description": "What the user should export from each bank now, for a HOUSEHOLD \
+                instance — the monthly reminder. For each account: `status` (`DUE`, \
+                `NEVER_IMPORTED`, `UP_TO_DATE`), the days to export (`exportFrom` — a week \
+                before the last day already imported, since overlap is safe — to `exportTo`), \
+                the `fileFormat` to download, and `balanceCheckDue` when the bank's export has \
+                no running balance and no statement balance is recorded for the last month \
+                (ask the user for the statement's closing balance and date, then \
+                `record_household_balance`). `gaps` are older holes needing a backfill, not this \
+                month's export; `openConflicts` need `resolve_household_conflict`. Tell the \
+                user each due account with its dates and format; import the files with \
+                `import_household_statement`. `dueAfterDays` (default 7) is how far behind \
+                today an account may be before it is due. Any member can read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "dueAfterDays": { "type": "integer", "minimum": 0, "maximum": 365 },
+                },
+                "required": ["instanceId"],
+            },
+            "outputSchema": wrap("checklist", json!({
+                "type": "object",
+                "properties": {
+                    "asOf": { "type": "string" },
+                    "dueAfterDays": { "type": "integer" },
+                    "dueCount": { "type": "integer" },
+                    "balanceChecksDue": { "type": "integer" },
+                    "openConflicts": { "type": "integer" },
+                    "items": { "type": "array", "items": checklist_item_schema() },
+                },
+            })),
+            "annotations": { "title": "Get the monthly import checklist", "readOnlyHint": true, "idempotentHint": true },
+        }),
     ]
 }
 
@@ -2887,7 +2923,56 @@ where
                 "coverage",
             )
         }
+        "get_household_import_checklist" => {
+            let Some(instance_id) = string_arg(arguments, "instanceId") else {
+                return Some(missing_argument("instanceId"));
+            };
+            let doc = "query McpImportChecklist($instanceId: ID!, $dueAfterDays: Int) { \
+                householdImportChecklist(instanceId: $instanceId, dueAfterDays: $dueAfterDays) { \
+                asOf dueAfterDays dueCount balanceChecksDue openConflicts items { accountId \
+                accountName institution currency status lastDate daysBehind exportFrom \
+                exportTo fileFormat runningBalance lastBalanceCheckDate balanceCheckDue \
+                gaps { start end } openConflicts } } }";
+            rename(
+                ctx.run(
+                    doc,
+                    json!({
+                        "instanceId": instance_id,
+                        "dueAfterDays": arguments.get("dueAfterDays").and_then(Value::as_i64),
+                    }),
+                )
+                .await,
+                "householdImportChecklist",
+                "checklist",
+            )
+        }
         _ => return None,
+    })
+}
+
+/// One item of `get_household_import_checklist`'s output (its own `json!`
+/// to stay under the macro's recursion limit).
+fn checklist_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "accountId": { "type": "string" },
+            "accountName": { "type": "string" },
+            "institution": { "type": "string" },
+            "currency": { "type": "string" },
+            "status": { "type": "string", "enum": ["NEVER_IMPORTED", "DUE", "UP_TO_DATE"] },
+            "lastDate": { "type": ["string", "null"] },
+            "daysBehind": { "type": ["integer", "null"] },
+            "exportFrom": { "type": ["string", "null"] },
+            "exportTo": { "type": "string" },
+            "fileFormat": { "type": ["string", "null"] },
+            "runningBalance": { "type": "boolean" },
+            "lastBalanceCheckDate": { "type": ["string", "null"] },
+            "balanceCheckDue": { "type": "boolean" },
+            "gaps": { "type": "array", "items": { "type": "object", "properties": {
+                "start": { "type": "string" }, "end": { "type": "string" } } } },
+            "openConflicts": { "type": "integer" },
+        },
     })
 }
 

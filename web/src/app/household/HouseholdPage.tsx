@@ -86,6 +86,24 @@ const householdPageQuery = graphql`
       conflictCount
       createdAt
     }
+    householdImportChecklist(instanceId: $instanceId) {
+      asOf
+      dueAfterDays
+      dueCount
+      items {
+        accountId
+        accountName
+        status
+        lastDate
+        daysBehind
+        exportFrom
+        exportTo
+        fileFormat
+        runningBalance
+        lastBalanceCheckDate
+        balanceCheckDue
+      }
+    }
     householdCoverage(instanceId: $instanceId) {
       accountId
       accountName
@@ -224,6 +242,43 @@ function Table({
   );
 }
 
+type ChecklistData = HouseholdPageQuery["response"]["householdImportChecklist"];
+type ChecklistItem = ChecklistData["items"][number];
+
+function checklistSummary(c: ChecklistData): string {
+  if (c.items.length === 0) return "No accounts to import.";
+  if (c.dueCount === 0)
+    return `Every account is imported to within ${c.dueAfterDays} days of ${c.asOf}.`;
+  return `${c.dueCount} of ${c.items.length} accounts ${
+    c.dueCount === 1 ? "is" : "are"
+  } due for an export.`;
+}
+
+function importStatusLabel(
+  status: ChecklistItem["status"],
+  daysBehind: number | null | undefined,
+): string {
+  switch (status) {
+    case "NEVER_IMPORTED":
+      return "Never imported";
+    case "DUE":
+      return `Due (${daysBehind} days behind)`;
+    case "UP_TO_DATE":
+      return "Up to date";
+    default:
+      return String(status);
+  }
+}
+
+function balanceCheckLabel(i: ChecklistItem): string {
+  if (i.runningBalance) return "Not needed (the export has balances)";
+  if (i.balanceCheckDue)
+    return i.lastBalanceCheckDate
+      ? `Record one (last ${i.lastBalanceCheckDate})`
+      : "Record one";
+  return i.lastBalanceCheckDate ? `Recorded ${i.lastBalanceCheckDate}` : "";
+}
+
 function Content({ instanceId }: { instanceId: string }) {
   // Fixed for the life of the page so the query's variables stay stable.
   const [fxRange] = useState(() => ({
@@ -335,6 +390,50 @@ function Content({ instanceId }: { instanceId: string }) {
                 <td className={td}>{p.archived ? "Yes" : ""}</td>
                 <td className={`${td} font-mono text-xs text-ink-muted`}>
                   {p.id}
+                </td>
+              </tr>
+            ))}
+          </Table>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-3">
+        <h2 className="text-lg font-semibold text-ink-strong">Next imports</h2>
+        <p className="text-sm text-ink-muted">
+          {checklistSummary(data.householdImportChecklist)} Each export starts a
+          week before the last day imported: the overlap is safe, and picks up
+          anything that was still pending.
+        </p>
+        {data.householdImportChecklist.items.length > 0 && (
+          <Table
+            headings={[
+              "Account",
+              "Status",
+              "Imported to",
+              "Export",
+              "File",
+              "Statement balance",
+            ]}
+          >
+            {data.householdImportChecklist.items.map((i) => (
+              <tr key={i.accountId}>
+                <td className={`${td} font-medium`}>{i.accountName}</td>
+                <td
+                  className={
+                    i.status === "UP_TO_DATE" ? td : `${td} font-semibold`
+                  }
+                >
+                  {importStatusLabel(i.status, i.daysBehind)}
+                </td>
+                <td className={td}>{i.lastDate}</td>
+                <td className={td}>
+                  {i.status === "UP_TO_DATE"
+                    ? ""
+                    : `${i.exportFrom ?? "Everything"} – ${i.exportTo}`}
+                </td>
+                <td className={td}>{i.fileFormat ?? "No importer yet"}</td>
+                <td className={i.balanceCheckDue ? `${td} font-semibold` : td}>
+                  {balanceCheckLabel(i)}
                 </td>
               </tr>
             ))}
