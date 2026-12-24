@@ -3831,6 +3831,22 @@ pub struct ListTicketsPage {
     pub descending: bool,
 }
 
+/// The answer to [`Handler::claim_processed_message`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboundClaim {
+    /// This caller holds the claim. The ids are what the ticket (if the
+    /// message opens one) and the message row must be created under; they are
+    /// the same for every attempt at one SES message.
+    Claimed {
+        ticket_id: String,
+        message_id: String,
+    },
+    /// Another attempt holds the claim and may still be working.
+    InFlight,
+    /// The message has already been dealt with.
+    Done,
+}
+
 /// `ticket_message.kind`. `Note` rows are internal-only: never emailed, and
 /// filtered out of any requester-visible resolver (enforced in
 /// `graphql::query::Ticket::messages`, not only in the web UI).
@@ -5369,6 +5385,18 @@ pub trait Handler: Sync {
         requester_emails: &[String],
         cc_emails: &[String],
     ) -> impl Future<Output = Result<Ticket>> + Send;
+    /// [`Handler::create_ticket`] under an id the caller already holds — the
+    /// inbound pipeline's, reserved with its claim. `None` if that ticket
+    /// exists: an earlier attempt at the same message created it.
+    fn create_ticket_with_id(
+        &self,
+        id: &str,
+        instance_id: &str,
+        number: u64,
+        subject: &str,
+        requester_emails: &[String],
+        cc_emails: &[String],
+    ) -> impl Future<Output = Result<Option<Ticket>>> + Send;
     fn update_ticket(
         &self,
         id: &str,
@@ -5424,6 +5452,23 @@ pub trait Handler: Sync {
         in_reply_to: Option<&str>,
         references: Option<&str>,
     ) -> impl Future<Output = Result<TicketMessage>> + Send;
+    /// [`Handler::create_ticket_message`] under an id the caller already
+    /// holds. `None` if that message exists, and then nothing is written.
+    #[allow(clippy::too_many_arguments)]
+    fn create_ticket_message_with_id(
+        &self,
+        id: &str,
+        ticket_id: &str,
+        kind: TicketMessageKind,
+        author_user_id: Option<&str>,
+        from_email: Option<&str>,
+        to_emails: &[String],
+        cc_emails: &[String],
+        body_text: Option<&str>,
+        body_html: Option<&str>,
+        in_reply_to: Option<&str>,
+        references: Option<&str>,
+    ) -> impl Future<Output = Result<Option<TicketMessage>>> + Send;
     /// Every message for a ticket, oldest first (the GSI's natural ascending
     /// scan order) — the thread view's data source.
     fn list_ticket_messages(
@@ -5449,23 +5494,40 @@ pub trait Handler: Sync {
     ) -> impl Future<Output = Result<Option<String>>> + Send;
 
     // ── processed_message ─────────────────────────────────────────────────
-    /// Inbound-mail idempotency: a conditional `PutItem`
-    /// (`attribute_not_exists(ses_message_id)`) written *before* any other
-    /// processing of a given SES message id. Returns `true` when this call
-    /// is the one that claimed it (processing should proceed); `false` when
-    /// another call already claimed it (a duplicate SQS delivery — the
-    /// caller exits successfully without reprocessing). See `SCHEMA.md`'s
-    /// "Known issues" register for the window this does and does not close:
-    /// marking *before* the work means a crash mid-processing drops the
-    /// message rather than duplicating it, a deliberate trade (SES retries
-    /// are common; double-posting a customer reply into a ticket is worse
-    /// than a rare dropped message that stays in S3 and the DLQ).
+    /// Inbound-mail idempotency, step one of two: take the claim on a SES
+    /// message id, held until `claimed_until`. Exactly one caller gets
+    /// [`InboundClaim::Claimed`]; the claim is refused while another holds
+    /// it (`InFlight`) and for good once the message is stored (`Done`). A
+    /// claim nobody finished — the worker crashed or timed out — can be
+    /// taken again once it has run out, and comes back with the *same*
+    /// `ticket_id`/`message_id` the first attempt was given, so the retry
+    /// finds whatever that attempt had already written instead of writing it
+    /// twice.
     fn claim_processed_message(
         &self,
         ses_message_id: &str,
         now: u64,
+        claimed_until: u64,
         expires_at: u64,
+    ) -> impl Future<Output = Result<InboundClaim>> + Send;
+    /// Step two: the message is stored (or was dropped on purpose), so every
+    /// later delivery is a duplicate. `claimed_until` must be the value the
+    /// claim was taken with; `false` means the claim ran out and someone else
+    /// has taken it since, so the rest of the work is theirs.
+    fn complete_processed_message(
+        &self,
+        ses_message_id: &str,
+        claimed_until: u64,
+        now: u64,
     ) -> impl Future<Output = Result<bool>> + Send;
+    /// Give up a claim after an error, so a retry needn't wait for it to run
+    /// out. A no-op if the claim is no longer this caller's.
+    fn release_processed_message(
+        &self,
+        ses_message_id: &str,
+        claimed_until: u64,
+        now: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     // ── email_suppression ─────────────────────────────────────────────────
     /// Batch-fetch suppression rows for `emails` (already lowercased),

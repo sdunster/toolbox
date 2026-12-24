@@ -1031,11 +1031,9 @@ resource "aws_dynamodb_table" "email_suppression" {
 }
 
 # ── processed_message ────────────────────────────────────────────────────────
-# Inbound-mail idempotency: one row per SES message id, written with a
-# conditional PutItem (attribute_not_exists(ses_message_id)) before any other
-# processing happens, so a duplicate SQS delivery of the same message exits
-# cleanly instead of creating a second ticket/reply. See SCHEMA.md "Known
-# issues and risks" for the window this does and does not close.
+# Inbound-mail idempotency: one row per SES message id, claimed before the
+# message is processed and completed once it is stored, so a duplicate SQS
+# delivery is ignored and a crashed attempt is retried. See SCHEMA.md.
 
 resource "aws_dynamodb_table" "processed_message" {
   name         = "${var.db_prefix}_processed_message"

@@ -33,8 +33,27 @@
 //! has no equivalent check because it can't produce a cross-tenant result in
 //! the first place: its lookup key already includes the resolved
 //! `instance_id`, so a hit is structurally confined to that instance.
+//!
+//! # Surviving a crash part-way
+//!
+//! SQS delivers at least once and the worker can die at any point, so a
+//! message is *claimed* before the work and *completed* after it, in the
+//! `processed_message` row (`db::Handler::claim_processed_message`):
+//!
+//! - **Until it is stored, it is retried.** An attempt that fails gives its
+//!   claim up; one that crashes leaves a claim that runs out
+//!   ([`CLAIM_SECS`]). Either way SQS's next delivery starts again. A delivery
+//!   arriving while the claim is still held *fails* rather than succeeding,
+//!   so SQS keeps the message until the outcome is known.
+//! - **A retry repeats nothing.** The ticket and message ids are reserved with
+//!   the claim, so the retry finds the rows an earlier attempt wrote. Every
+//!   other write before completion is harmless to repeat.
+//! - **Mail is sent once at most.** The claim is completed before the notices
+//!   to other participants and staff go out, so a crash there loses a
+//!   best-effort notice, never the customer's message, and never mails anyone
+//!   twice.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use mail_parser::{Message, MessagePart, PartKind};
 
 use crate::app::{App, HasDb, HasMail, HasStorage};
@@ -53,6 +72,13 @@ use crate::suppression;
 /// its DLQ retention, 14 days per the build plan's `sqs.tf` sketch), not
 /// indefinitely — see `SCHEMA.md`.
 const PROCESSED_MESSAGE_RETENTION_SECS: u64 = 60 * 60 * 24 * 14;
+
+/// How long one attempt may hold its claim. At least the worker Lambda's
+/// timeout (60s, `infra/lambda_worker.tf`), so a claim never runs out under an
+/// attempt that is still working; and enough under the queue's visibility
+/// timeout (90s, `infra/sqs.tf`) that it has run out by the next delivery
+/// after a crash.
+const CLAIM_SECS: u64 = 60;
 
 /// Placeholder subject for a new ticket opened by a message with no
 /// (usable) `Subject:` header.
@@ -81,6 +107,26 @@ impl Outcome {
     }
 }
 
+/// What [`store_inbound`] did with a message.
+enum Stored {
+    Dropped(Outcome),
+    Message(Box<StoredMessage>),
+}
+
+/// A message now on its ticket, and what the notices about it need.
+struct StoredMessage {
+    outcome: Outcome,
+    ticket: db::Ticket,
+    from_normalized: String,
+    body_text: Option<String>,
+}
+
+/// The ids reserved for a message with its claim — the same on every attempt.
+struct ReservedIds {
+    ticket_id: String,
+    message_id: String,
+}
+
 /// Process one raw RFC 5322 message end to end. `ses_message_id` is the
 /// idempotency key (SES's own message id for the Lambda; a caller-chosen
 /// stable id, derived from the file's own content, for `make local-mail`).
@@ -96,25 +142,88 @@ pub async fn process_raw_message<A>(
 where
     A: App + HasDb + HasMail + HasStorage + Send + Sync,
 {
+    // 1. Claim it — see this module's "Surviving a crash part-way".
     let now = crate::clock::now_sec();
-
-    // 1. Idempotency — see db::Handler::claim_processed_message's doc
-    // comment for the crash-window trade this makes.
-    let expires_at = now + PROCESSED_MESSAGE_RETENTION_SECS;
-    let claimed = app
+    let claimed_until = now + CLAIM_SECS;
+    let reserved = match app
         .db()
-        .claim_processed_message(ses_message_id, now, expires_at)
-        .await?;
-    if !claimed {
-        tracing::info!(ses_message_id, "duplicate SES message id; skipping");
-        return Ok(Outcome::dropped("duplicate SES message id"));
+        .claim_processed_message(
+            ses_message_id,
+            now,
+            claimed_until,
+            now + PROCESSED_MESSAGE_RETENTION_SECS,
+        )
+        .await?
+    {
+        db::InboundClaim::Claimed {
+            ticket_id,
+            message_id,
+        } => ReservedIds {
+            ticket_id,
+            message_id,
+        },
+        db::InboundClaim::Done => {
+            tracing::info!(ses_message_id, "duplicate SES message id; skipping");
+            return Ok(Outcome::dropped("duplicate SES message id"));
+        }
+        // An error, not a drop: if that attempt has in fact crashed, this
+        // delivery is what will be retried.
+        db::InboundClaim::InFlight => {
+            bail!("SES message {ses_message_id} is still being processed by another attempt")
+        }
+    };
+
+    // 2–8. Everything up to having the message on a ticket.
+    let stored = match store_inbound(app, ses_message_id, &reserved, raw, raw_s3_key, now).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            if let Err(release) = app
+                .db()
+                .release_processed_message(ses_message_id, claimed_until, crate::clock::now_sec())
+                .await
+            {
+                tracing::warn!(ses_message_id, "could not release the claim: {release:#}");
+            }
+            return Err(e);
+        }
+    };
+    if !app
+        .db()
+        .complete_processed_message(ses_message_id, claimed_until, crate::clock::now_sec())
+        .await?
+    {
+        bail!("the claim on SES message {ses_message_id} ran out and was taken by another attempt");
     }
+
+    match stored {
+        Stored::Dropped(outcome) => Ok(outcome),
+        Stored::Message(stored) => {
+            notify(app, ses_message_id, &stored).await;
+            Ok(stored.outcome)
+        }
+    }
+}
+
+/// Steps 2–8: parse, guard, route, and put the message on its ticket. Safe to
+/// run again after an attempt that got part-way — see the module doc.
+async fn store_inbound<A>(
+    app: &A,
+    ses_message_id: &str,
+    reserved: &ReservedIds,
+    raw: &[u8],
+    raw_s3_key: Option<&str>,
+    now: u64,
+) -> Result<Stored>
+where
+    A: App + HasDb + HasMail + HasStorage + Send + Sync,
+{
+    let dropped = |reason: String| Ok(Stored::Dropped(Outcome::dropped(reason)));
 
     // 2. Fetch + parse. Fetching is the caller's job (S3 for the Lambda,
     // already-in-hand bytes for local-mail) — this function only parses.
     let Some(msg) = mail_parser::MessageParser::new().parse(raw) else {
         tracing::warn!(ses_message_id, "raw message failed to parse; dropping");
-        return Ok(Outcome::dropped("failed to parse as RFC 5322"));
+        return dropped("failed to parse as RFC 5322".to_string());
     };
 
     let from = first_address(msg.from());
@@ -134,7 +243,7 @@ where
     };
     if let Some(reason) = mailloop::check_structural(&loop_headers) {
         tracing::info!(ses_message_id, %reason, "dropping (loop guard)");
-        return Ok(Outcome::dropped(reason.to_string()));
+        return dropped(reason.to_string());
     }
 
     // 4. Resolve the instance.
@@ -144,9 +253,7 @@ where
             ?recipients,
             "no matching inbound address; dropping"
         );
-        return Ok(Outcome::dropped(
-            "no recipient matched a known inbound address",
-        ));
+        return dropped("no recipient matched a known inbound address".to_string());
     };
 
     // A recipient can resolve to an instance that has since been
@@ -173,9 +280,7 @@ where
             instance_id,
             "resolved instance is deleted or not a support instance; dropping"
         );
-        return Ok(Outcome::dropped(
-            "resolved instance is deleted or not a support instance",
-        ));
+        return dropped("resolved instance is deleted or not a support instance".to_string());
     }
 
     // Loop prevention, part 4: From is one of our own inbound addresses —
@@ -188,16 +293,24 @@ where
     {
         let reason = DropReason::FromOwnAddress(from_addr.clone());
         tracing::info!(ses_message_id, %reason, "dropping (loop guard)");
-        return Ok(Outcome::dropped(reason.to_string()));
+        return dropped(reason.to_string());
     }
 
     let Some(from_raw) = from else {
         tracing::warn!(ses_message_id, "message has no From address; dropping");
-        return Ok(Outcome::dropped("no From address"));
+        return dropped("no From address".to_string());
     };
     let from_normalized = routing::normalize_recipient(&from_raw).address;
 
-    // 5. Resolve the ticket.
+    // 5. Resolve the ticket — unless an earlier attempt at this message had
+    // already opened one for it.
+    let resumed = app
+        .db()
+        .get_tickets(&[reserved.ticket_id.as_str()])
+        .await?
+        .into_iter()
+        .next()
+        .flatten();
     let plan = resolution::build_resolution_plan(
         &recipients,
         in_reply_to.as_deref(),
@@ -211,9 +324,9 @@ where
                 instance_id,
                 "resolved a ticket belonging to a different instance; rejecting message"
             );
-            return Ok(Outcome::dropped(
-                "resolved ticket belongs to a different instance (cross-tenant reject)",
-            ));
+            return dropped(
+                "resolved ticket belongs to a different instance (cross-tenant reject)".to_string(),
+            );
         }
         TicketLookup::Found(t) => Some(t),
         TicketLookup::NotFound => None,
@@ -224,8 +337,9 @@ where
         .list_inbound_addresses_by_instance(&instance_id)
         .await?;
 
-    let (ticket, created_new_ticket, mut added_sender_as_cc, reopened) = match resolved {
-        Some(ticket) => {
+    let (ticket, created_new_ticket, mut added_sender_as_cc, reopened) = match (resumed, resolved) {
+        (Some(ticket), _) => (ticket, true, false, false),
+        (None, Some(ticket)) => {
             // 7. Existing ticket: append, bump activity, reopen if closed.
             let added_as_cc = !ticket.requester_emails.contains(&from_normalized)
                 && !ticket.cc_emails.contains(&from_normalized);
@@ -266,7 +380,7 @@ where
             }
             (*ticket, false, added_as_cc, was_closed)
         }
-        None => {
+        (None, None) => {
             // 6. New ticket.
             let subject_for_ticket = if subject.trim().is_empty() {
                 NO_SUBJECT_PLACEHOLDER.to_string()
@@ -277,14 +391,16 @@ where
             let number = app.db().increment_ticket_counter(&instance_id).await?;
             let ticket = app
                 .db()
-                .create_ticket(
+                .create_ticket_with_id(
+                    &reserved.ticket_id,
                     &instance_id,
                     number,
                     &subject_for_ticket,
                     std::slice::from_ref(&from_normalized),
                     &ccs,
                 )
-                .await?;
+                .await?
+                .context("the reserved ticket id was taken by another attempt")?;
             (ticket, true, false, false)
         }
     };
@@ -316,9 +432,11 @@ where
     let body_text = msg.body_text(0).map(|c| c.to_string());
     let body_html = msg.body_html(0).map(|c| c.to_string());
 
-    let message = app
+    let message_id = reserved.message_id.as_str();
+    let created = app
         .db()
-        .create_ticket_message(
+        .create_ticket_message_with_id(
+            message_id,
             &ticket.id,
             db::TicketMessageKind::Inbound,
             None,
@@ -331,11 +449,18 @@ where
             references.as_deref(),
         )
         .await?;
+    if created.is_none() {
+        tracing::info!(
+            ses_message_id,
+            message_id,
+            "message already stored by an earlier attempt; finishing it"
+        );
+    }
 
     if let Some(mid) = &arriving_message_id {
         app.db()
             .update_ticket_message(
-                &message.id,
+                message_id,
                 db::TicketMessageUpdateShape::SetRfcMessageId {
                     rfc_message_id: mid,
                 },
@@ -345,19 +470,18 @@ where
     if let Some(key) = raw_s3_key {
         app.db()
             .update_ticket_message(
-                &message.id,
+                message_id,
                 db::TicketMessageUpdateShape::SetRawS3Key { raw_s3_key: key },
             )
             .await?;
     }
 
     // 8. Attachments.
-    let stored_attachments =
-        store_attachments(app.storage(), &msg, &ticket.id, &message.id).await?;
+    let stored_attachments = store_attachments(app.storage(), &msg, &ticket.id, message_id).await?;
     if !stored_attachments.is_empty() {
         app.db()
             .update_ticket_message(
-                &message.id,
+                message_id,
                 db::TicketMessageUpdateShape::SetAttachments {
                     attachments: &stored_attachments,
                 },
@@ -368,6 +492,35 @@ where
             .update_ticket(&ticket.id, db::TicketUpdateShape::MarkHasAttachments)
             .await?;
     }
+
+    Ok(Stored::Message(Box::new(StoredMessage {
+        outcome: Outcome {
+            dropped_reason: None,
+            ticket_id: Some(ticket.id.clone()),
+            message_id: Some(message_id.to_string()),
+            created_new_ticket,
+            reopened,
+            added_sender_as_cc,
+            attachment_count: stored_attachments.len(),
+        },
+        ticket,
+        from_normalized,
+        body_text,
+    })))
+}
+
+/// Steps 9–10: tell everyone else about a message that is safely stored. All
+/// best-effort: nothing here can fail the message.
+async fn notify<A>(app: &A, ses_message_id: &str, stored: &StoredMessage)
+where
+    A: App + HasDb + HasMail + Send + Sync,
+{
+    let StoredMessage {
+        outcome,
+        ticket,
+        from_normalized,
+        body_text,
+    } = stored;
 
     // 9. Notify — forward this activity to every requester/CC who wasn't
     // the sender, so participants added purely through the ticket system
@@ -383,7 +536,7 @@ where
         .requester_emails
         .iter()
         .chain(ticket.cc_emails.iter())
-        .filter(|e| **e != from_normalized)
+        .filter(|e| *e != from_normalized)
         .cloned()
         .collect();
     let outbound_message_id = if notify_recipients.is_empty() {
@@ -391,7 +544,7 @@ where
     } else {
         notify_others(
             app,
-            &ticket,
+            ticket,
             &notify_recipients,
             &notify_body,
             ses_message_id,
@@ -404,40 +557,29 @@ where
     // (not `notify_body`'s customer-relay fallback text) — `staff_notify`
     // applies its own "(no message body)" placeholder for an empty/missing
     // text part.
-    let staff_event = if created_new_ticket {
+    let staff_event = if outcome.created_new_ticket {
         StaffEvent::NewTicket {
-            requester_email: &from_normalized,
+            requester_email: from_normalized,
         }
     } else {
         StaffEvent::CustomerMessage {
-            from_email: &from_normalized,
-            reopened,
+            from_email: from_normalized,
+            reopened: outcome.reopened,
         }
     };
     staff_notify::notify_staff(
         app,
-        &ticket,
+        ticket,
         ticket.assignee_user_id.as_deref(),
         staff_event,
-        Actor::Email(&from_normalized),
+        Actor::Email(from_normalized),
         Some(body_text.as_deref().unwrap_or("")),
     )
     .await;
 
-    Ok(Outcome {
-        dropped_reason: None,
-        ticket_id: Some(ticket.id.clone()),
-        message_id: Some(message.id.clone()),
-        created_new_ticket,
-        reopened,
-        added_sender_as_cc,
-        attachment_count: stored_attachments.len(),
-    })
-    .inspect(|_| {
-        if let Some(id) = outbound_message_id {
-            tracing::debug!(ses_message_id, notify_message_id = %id, "notified other participants");
-        }
-    })
+    if let Some(id) = outbound_message_id {
+        tracing::debug!(ses_message_id, notify_message_id = %id, "notified other participants");
+    }
 }
 
 /// The outcome of walking a [`resolution::ResolutionPlan`] against the
