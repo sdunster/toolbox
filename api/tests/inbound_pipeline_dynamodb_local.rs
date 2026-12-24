@@ -532,6 +532,154 @@ async fn a_duplicate_ses_message_id_is_a_no_op() {
     assert_eq!(messages.len(), 1, "{messages:?}");
 }
 
+/// How many tickets `support_address`'s instance has.
+async fn ticket_count(db: &dynamodb::Handler, instance: &db::Instance) -> usize {
+    db.list_tickets(
+        &instance.id,
+        db::TicketListFilter::Visible,
+        db::ListTicketsPage {
+            after: None,
+            before: None,
+            limit: 50,
+            descending: true,
+        },
+    )
+    .await
+    .unwrap()
+    .len()
+}
+
+#[tokio::test]
+async fn a_failed_attempt_is_retried_without_repeating_what_it_wrote() {
+    let prefix = require_local_db!();
+    let db = dynamodb::Handler::new(&prefix, false).await;
+    let (instance, _domain, support_address) = setup_instance(&db, "retry").await;
+
+    // A file where the storage directory should be: storing the attachment
+    // fails, after the ticket and the message have been written.
+    let dir = std::env::temp_dir().join(format!("toolbox-inbound-retry-{}", nanoid::nanoid!(8)));
+    std::fs::write(&dir, b"in the way").unwrap();
+    let app: TestApp = app::new(
+        db.clone(),
+        mockmail::Handler::new(),
+        mockstorage::Storage::with_dir(dir.clone()),
+        mockqueue::Queue::new(),
+        0,
+    );
+    let watcher = unique_email("watcher");
+    let raw = build_eml_with_attachment(
+        &unique_email("requester"),
+        &format!("{support_address}, {watcher}"),
+        "Retry me",
+        "With a file.",
+        "log.txt",
+        b"hello",
+    );
+    let ses_id = ses_message_id();
+
+    pipeline::process_raw_message(&app, &ses_id, &raw, None)
+        .await
+        .expect_err("the attachment can't be stored");
+    assert_eq!(ticket_count(&db, &instance).await, 1);
+    assert!(
+        app.mail.sent_raw().is_empty(),
+        "nobody is told about a message that isn't stored yet"
+    );
+
+    std::fs::remove_file(&dir).unwrap();
+    let retried = pipeline::process_raw_message(&app, &ses_id, &raw, None)
+        .await
+        .expect("the claim was released, so the retry runs");
+    assert!(retried.dropped_reason.is_none(), "{retried:?}");
+    assert!(retried.created_new_ticket);
+    assert_eq!(retried.attachment_count, 1);
+
+    assert_eq!(ticket_count(&db, &instance).await, 1);
+    let messages = db
+        .list_ticket_messages(retried.ticket_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    let inbound: Vec<_> = messages
+        .iter()
+        .filter(|m| m.kind == db::TicketMessageKind::Inbound)
+        .collect();
+    assert_eq!(inbound.len(), 1, "{messages:?}");
+    assert_eq!(inbound[0].attachments.len(), 1);
+    assert_eq!(app.mail.sent_raw().len(), 1, "the watcher is told once");
+
+    let again = pipeline::process_raw_message(&app, &ses_id, &raw, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        again.dropped_reason.as_deref(),
+        Some("duplicate SES message id")
+    );
+}
+
+#[tokio::test]
+async fn a_crashed_attempt_is_picked_up_once_its_claim_runs_out() {
+    let prefix = require_local_db!();
+    let db = dynamodb::Handler::new(&prefix, false).await;
+    let (instance, _domain, support_address) = setup_instance(&db, "crash").await;
+    let app = test_app(db.clone(), "crash");
+    let raw = build_eml(
+        &unique_email("requester"),
+        &[("To", &support_address)],
+        "Crash test",
+        "Don't lose me.",
+    );
+    let now = toolbox::clock::now_sec();
+    let expires = now + 3600;
+
+    // An attempt that is still running: the delivery must fail, so that SQS
+    // keeps the message, and must write nothing.
+    let live = ses_message_id();
+    db.claim_processed_message(&live, now, now + 60, expires)
+        .await
+        .unwrap();
+    pipeline::process_raw_message(&app, &live, &raw, None)
+        .await
+        .expect_err("another attempt holds the claim");
+    assert_eq!(ticket_count(&db, &instance).await, 0);
+
+    // One that died a while ago.
+    let dead = ses_message_id();
+    let first = db
+        .claim_processed_message(&dead, now - 100, now - 40, expires)
+        .await
+        .unwrap();
+    let db::InboundClaim::Claimed {
+        ticket_id,
+        message_id,
+    } = first
+    else {
+        panic!("a new id can be claimed: {first:?}");
+    };
+    let outcome = pipeline::process_raw_message(&app, &dead, &raw, None)
+        .await
+        .unwrap();
+    assert!(outcome.dropped_reason.is_none(), "{outcome:?}");
+    // The retry works under the ids the first attempt was given.
+    assert_eq!(outcome.ticket_id, Some(ticket_id));
+    assert_eq!(outcome.message_id, Some(message_id));
+
+    // The first attempt's claim is no longer good for anything.
+    assert!(
+        !db.complete_processed_message(&dead, now - 40, now)
+            .await
+            .unwrap()
+    );
+    db.release_processed_message(&dead, now - 40, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.claim_processed_message(&dead, now + 1000, now + 1060, expires)
+            .await
+            .unwrap(),
+        db::InboundClaim::Done
+    );
+}
+
 #[tokio::test]
 async fn in_reply_to_threading_appends_to_the_right_ticket() {
     let prefix = require_local_db!();

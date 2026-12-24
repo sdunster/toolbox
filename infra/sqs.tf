@@ -21,8 +21,8 @@ resource "aws_sqs_queue" "worker" {
   # Must be >= the worker lambda's timeout (60s, lambda_worker.tf).
   # If it were shorter, SQS could make a message visible to a second
   # consumer while the first invocation was still mid-processing it —
-  # exactly the duplicate-delivery race processed_message's conditional
-  # PutItem (and a broadcast batch's per-recipient claim) exists to guard
+  # exactly the duplicate-delivery race processed_message's claim
+  # (and a broadcast batch's per-recipient claim) exists to guard
   # against, so there's no reason to invite it when a generous visibility
   # timeout avoids it for free.
   visibility_timeout_seconds = 90

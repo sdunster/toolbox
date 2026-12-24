@@ -1542,15 +1542,25 @@ client, or a value the caller can recompute), never a scan or query by kind. Bac
 | `ses_message_id` | S    | Hash key (PK) — SES's own message id, not a nanoid |
 
 No GSIs. Ephemeral: `ttl { attribute_name = "expires_at" }`, no deletion protection, no PITR.
-Inbound-mail idempotency: one row per SES message id, written with a conditional `PutItem`
-(`attribute_not_exists(ses_message_id)`) _before_ any other processing — a duplicate SQS
-delivery of the same message finds the condition already failed and exits cleanly instead of
-creating a second ticket or reply. See "Known issues and risks" below for the window this does
-and does not close.
+Inbound-mail idempotency: one row per SES message id, in two steps. The worker **claims** it before
+any other processing (`claimed_until`, 60 seconds ahead: at least the Lambda's timeout, and under
+the queue's visibility timeout) and **completes** it once the message is stored on its ticket (or
+dropped on purpose), by removing `claimed_until`.
+
+- A completed row makes every later delivery a duplicate, ignored.
+- While a claim is held, another delivery fails, so SQS keeps the message.
+- A failed attempt gives its claim up, and a crashed one's runs out. The next delivery then takes the
+  claim with the _same_ reserved `ticket_id` and `message_id`, so rows the earlier attempt wrote are
+  found rather than written twice.
+- Notices (to other participants and to staff) go out after completion: a crash there can lose one,
+  and never sends one twice.
 
 **Non-obvious attributes:**
 
-- `processed_at` (N)
+- `claimed_until` (N) — present only while the message is being processed
+- `ticket_id`, `message_id` (S) — reserved by the first claim; the ticket id is only used if the
+  message opens a ticket
+- `processed_at` (N) — absent until completed
 - `expires_at` (N) — drives TTL deletion; retained only long enough to outlast SQS's redelivery
   window (the queue's visibility timeout and its 3-retry DLQ policy), not indefinitely
 
@@ -1559,7 +1569,7 @@ and does not close.
 ## Known issues and risks
 
 > Each entry below that is worth acting on has a GitHub issue: [#4](../../issues/4) message
-> ordering within a second, [#9](../../issues/9) inbound mark-before-work, [#10](../../issues/10)
+> ordering within a second, [#10](../../issues/10)
 > slug uniqueness, [#12](../../issues/12) ticket-number gaps. This register is the technical
 > detail; the issues are where the decision to act gets made. Keep them in step — an entry that
 > gets fixed should be struck through here rather than deleted, so the record of what was once
@@ -1611,26 +1621,16 @@ never moves backward, a failed finalize never writes the number it allocated ont
 every finalize's transaction creates that number's reservation row only if it doesn't already exist
 — which is what also covers a number an owner chose explicitly.
 
-#### `processed_message` — the idempotency check has a window, not a guarantee, against non-SQS redelivery
+#### ~~`processed_message` — a crash part-way dropped the message~~
 
-The conditional `PutItem` (`attribute_not_exists(ses_message_id)`) closes the specific race SQS
-redelivery creates: two overlapping Lambda invocations for the same `ses_message_id` (an
-at-least-once queue redelivering before the first invocation finishes, or two invocations from a
-raised `batch_size`) will have exactly one `PutItem` succeed, and the loser exits without touching
-`ticket`/`ticket_message`. That is a real, load-bearing guarantee, not a false one.
+~~The row was written before any work, so a worker that crashed or timed out before storing the
+message left it marked as processed, and SQS's retry was turned away as a duplicate.~~ Fixed
+([#9](../../issues/9)): the message is claimed before the work and completed after it, and an
+unfinished claim is taken over by the next delivery — see the table's entry above.
 
-What it does _not_ guard against: the row is written before step 6 ("Store") completes, so a
-Lambda that crashes (times out, OOMs, is killed) _after_ the `PutItem` succeeds but _before_ the
-`ticket_message` is stored will leave `processed_message` marked as processed for a message that
-was, from the requester's point of view, silently dropped. SQS's retry will not help — the
-idempotency check itself will reject the retry. This is the inverse failure mode from the one the
-table is designed to prevent, and is an inherent tension in "mark done first, then do the work":
-marking done _after_ the work closes this gap but reopens the original race (a second delivery
-arriving mid-processing would not yet see the row). A durable fix needs a two-phase state (e.g. a
-`processing` marker with its own short TTL, promoted to permanent only after the ticket write
-commits, with a periodic sweep re-driving anything stuck in `processing` past its TTL) — not
-implemented as of this step; flagged here so step 7 (inbound mail) makes a deliberate choice
-about it rather than inheriting the simple version by default.
+What is left: an attempt that fails on all three deliveries lands in the worker DLQ (alarmed), with
+its raw MIME still in S3; and a ticket number can be skipped, never repeated, if the crash falls
+between allocating it and writing the ticket.
 
 #### Deleted instances — a former member with a ticket id already in hand can still reach it
 

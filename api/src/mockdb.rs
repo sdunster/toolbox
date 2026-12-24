@@ -1274,6 +1274,18 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn create_ticket_with_id(
+        &self,
+        _id: &str,
+        _instance_id: &str,
+        _number: u64,
+        _subject: &str,
+        _requester_emails: &[String],
+        _cc_emails: &[String],
+    ) -> db::Result<Option<db::Ticket>> {
+        Self::unsupported()
+    }
+
     async fn update_ticket(&self, _id: &str, _change: db::TicketUpdateShape<'_>) -> db::Result<()> {
         Self::unsupported()
     }
@@ -1313,6 +1325,23 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn create_ticket_message_with_id(
+        &self,
+        _id: &str,
+        _ticket_id: &str,
+        _kind: db::TicketMessageKind,
+        _author_user_id: Option<&str>,
+        _from_email: Option<&str>,
+        _to_emails: &[String],
+        _cc_emails: &[String],
+        _body_text: Option<&str>,
+        _body_html: Option<&str>,
+        _in_reply_to: Option<&str>,
+        _references: Option<&str>,
+    ) -> db::Result<Option<db::TicketMessage>> {
+        Self::unsupported()
+    }
+
     async fn list_ticket_messages(&self, _ticket_id: &str) -> db::Result<Vec<db::TicketMessage>> {
         Self::unsupported()
     }
@@ -1338,8 +1367,27 @@ impl db::Handler for Handler {
         &self,
         _ses_message_id: &str,
         _now: u64,
+        _claimed_until: u64,
         _expires_at: u64,
+    ) -> db::Result<db::InboundClaim> {
+        Self::unsupported()
+    }
+
+    async fn complete_processed_message(
+        &self,
+        _ses_message_id: &str,
+        _claimed_until: u64,
+        _now: u64,
     ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn release_processed_message(
+        &self,
+        _ses_message_id: &str,
+        _claimed_until: u64,
+        _now: u64,
+    ) -> db::Result<()> {
         Self::unsupported()
     }
 

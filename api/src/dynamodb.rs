@@ -2557,6 +2557,46 @@ impl Handler {
         Ok(())
     }
 
+    /// End this caller's claim on an inbound message with `update` (which sees
+    /// `:now`), if it is still this caller's; `false` if it isn't.
+    async fn end_inbound_claim(
+        &self,
+        op: &'static str,
+        ses_message_id: &str,
+        claimed_until: u64,
+        now: u64,
+        update: &str,
+    ) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let resp = self
+            .client
+            .update_item()
+            .table_name(self.table_name("processed_message"))
+            .key(
+                "ses_message_id",
+                AttributeValue::S(ses_message_id.to_string()),
+            )
+            .update_expression(update)
+            .condition_expression("claimed_until = :mine")
+            .expression_attribute_values(":mine", AttributeValue::N(claimed_until.to_string()))
+            .expression_attribute_values(":now", AttributeValue::N(now.to_string()))
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await;
+        match resp {
+            Ok(r) => {
+                record_capacity(op, r.consumed_capacity(), CapKind::Write);
+                Ok(true)
+            }
+            Err(SdkError::ServiceError(ref se))
+                if se.err().is_conditional_check_failed_exception() =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        }
+    }
+
     /// `BatchWriteItem` puts of `items` into `table`, 25 per request (the
     /// API's limit). Unprocessed items (throttling) are retried with a short
     /// bounded backoff; anything still unprocessed after that fails the call —
@@ -8695,8 +8735,31 @@ impl db::Handler for Handler {
         requester_emails: &[String],
         cc_emails: &[String],
     ) -> db::Result<db::Ticket> {
+        self.create_ticket_with_id(
+            &new_id(),
+            instance_id,
+            number,
+            subject,
+            requester_emails,
+            cc_emails,
+        )
+        .await?
+        // An astronomically unlikely nanoid collision.
+        .ok_or_else(|| {
+            db::Error::Infrastructure("create_ticket: generated id already exists".into())
+        })
+    }
+
+    async fn create_ticket_with_id(
+        &self,
+        id: &str,
+        instance_id: &str,
+        number: u64,
+        subject: &str,
+        requester_emails: &[String],
+        cc_emails: &[String],
+    ) -> db::Result<Option<db::Ticket>> {
         self.ensure_writable()?;
-        let id = new_id();
         let now = crate::clock::now_sec();
         let reply_token = nanoid!(16, &NANOID_ALPHABET);
         // A freshly created ticket is always Open and unassigned — the only
@@ -8709,7 +8772,7 @@ impl db::Handler for Handler {
             .client
             .put_item()
             .table_name(self.table_name("ticket"))
-            .item("id", AttributeValue::S(id.clone()))
+            .item("id", AttributeValue::S(id.to_string()))
             .item("instance_id", AttributeValue::S(instance_id.to_string()))
             .item("number", AttributeValue::N(number.to_string()))
             .item("subject", AttributeValue::S(subject.to_string()))
@@ -8729,8 +8792,6 @@ impl db::Handler for Handler {
             .item("created_at", AttributeValue::N(now.to_string()))
             .item("updated_at", AttributeValue::N(now.to_string()))
             .item("last_activity_at", AttributeValue::N(now.to_string()))
-            // Guards against an astronomically unlikely nanoid collision, same
-            // convention as create_instance/create_user_token.
             .condition_expression("attribute_not_exists(id)")
             .return_consumed_capacity(ReturnConsumedCapacity::Total);
         if let Some(v) = &markers.instance_visible {
@@ -8749,14 +8810,19 @@ impl db::Handler for Handler {
             req = req.item("cc_emails", AttributeValue::Ss(cc_emails.to_vec()));
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(SdkError::ServiceError(ref se))
+                if se.err().is_conditional_check_failed_exception() =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        };
         record_capacity("create_ticket", resp.consumed_capacity(), CapKind::Write);
 
-        Ok(db::Ticket {
-            id,
+        Ok(Some(db::Ticket {
+            id: id.to_string(),
             instance_id: instance_id.to_string(),
             number,
             subject: subject.to_string(),
@@ -8769,7 +8835,7 @@ impl db::Handler for Handler {
             updated_at: now,
             last_activity_at: now,
             has_attachments: false,
-        })
+        }))
     }
 
     async fn update_ticket(&self, id: &str, change: db::TicketUpdateShape<'_>) -> db::Result<()> {
@@ -9154,15 +9220,49 @@ impl db::Handler for Handler {
         in_reply_to: Option<&str>,
         references: Option<&str>,
     ) -> db::Result<db::TicketMessage> {
+        self.create_ticket_message_with_id(
+            &new_id(),
+            ticket_id,
+            kind,
+            author_user_id,
+            from_email,
+            to_emails,
+            cc_emails,
+            body_text,
+            body_html,
+            in_reply_to,
+            references,
+        )
+        .await?
+        // An astronomically unlikely nanoid collision.
+        .ok_or_else(|| {
+            db::Error::Infrastructure("create_ticket_message: generated id already exists".into())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_ticket_message_with_id(
+        &self,
+        id: &str,
+        ticket_id: &str,
+        kind: db::TicketMessageKind,
+        author_user_id: Option<&str>,
+        from_email: Option<&str>,
+        to_emails: &[String],
+        cc_emails: &[String],
+        body_text: Option<&str>,
+        body_html: Option<&str>,
+        in_reply_to: Option<&str>,
+        references: Option<&str>,
+    ) -> db::Result<Option<db::TicketMessage>> {
         self.ensure_writable()?;
-        let id = new_id();
         let now = crate::clock::now_sec();
 
         let mut req = self
             .client
             .put_item()
             .table_name(self.table_name("ticket_message"))
-            .item("id", AttributeValue::S(id.clone()))
+            .item("id", AttributeValue::S(id.to_string()))
             .item("ticket_id", AttributeValue::S(ticket_id.to_string()))
             .item("kind", AttributeValue::S(kind.as_str().to_string()))
             .item("created_at", AttributeValue::N(now.to_string()))
@@ -9193,18 +9293,23 @@ impl db::Handler for Handler {
             req = req.item("references", AttributeValue::S(refs.to_string()));
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(SdkError::ServiceError(ref se))
+                if se.err().is_conditional_check_failed_exception() =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        };
         record_capacity(
             "create_ticket_message",
             resp.consumed_capacity(),
             CapKind::Write,
         );
 
-        Ok(db::TicketMessage {
-            id,
+        Ok(Some(db::TicketMessage {
+            id: id.to_string(),
             ticket_id: ticket_id.to_string(),
             kind,
             author_user_id: author_user_id.map(String::from),
@@ -9219,7 +9324,7 @@ impl db::Handler for Handler {
             attachments: vec![],
             raw_s3_key: None,
             created_at: now,
-        })
+        }))
     }
 
     async fn list_ticket_messages(&self, ticket_id: &str) -> db::Result<Vec<db::TicketMessage>> {
@@ -9395,20 +9500,33 @@ impl db::Handler for Handler {
         &self,
         ses_message_id: &str,
         now: u64,
+        claimed_until: u64,
         expires_at: u64,
-    ) -> db::Result<bool> {
+    ) -> db::Result<db::InboundClaim> {
         self.ensure_writable()?;
+        // `claimed_until` is present only while a claim is held, so a finished
+        // row (and any row from before claims existed) fails both halves of
+        // the condition.
         let resp = self
             .client
-            .put_item()
+            .update_item()
             .table_name(self.table_name("processed_message"))
-            .item(
+            .key(
                 "ses_message_id",
                 AttributeValue::S(ses_message_id.to_string()),
             )
-            .item("processed_at", AttributeValue::N(now.to_string()))
-            .item("expires_at", AttributeValue::N(expires_at.to_string()))
-            .condition_expression("attribute_not_exists(ses_message_id)")
+            .update_expression(
+                "SET claimed_until = :until, expires_at = :expires, \
+                 ticket_id = if_not_exists(ticket_id, :ticket_id), \
+                 message_id = if_not_exists(message_id, :message_id)",
+            )
+            .condition_expression("attribute_not_exists(ses_message_id) OR claimed_until <= :now")
+            .expression_attribute_values(":until", AttributeValue::N(claimed_until.to_string()))
+            .expression_attribute_values(":expires", AttributeValue::N(expires_at.to_string()))
+            .expression_attribute_values(":now", AttributeValue::N(now.to_string()))
+            .expression_attribute_values(":ticket_id", AttributeValue::S(new_id()))
+            .expression_attribute_values(":message_id", AttributeValue::S(new_id()))
+            .return_values(ReturnValue::AllNew)
             .return_consumed_capacity(ReturnConsumedCapacity::Total)
             .send()
             .await;
@@ -9419,15 +9537,81 @@ impl db::Handler for Handler {
                     r.consumed_capacity(),
                     CapKind::Write,
                 );
-                Ok(true)
+                let id = |name: &str| {
+                    r.attributes()
+                        .and_then(|a| a.get(name))
+                        .and_then(|v| v.as_s().ok())
+                        .cloned()
+                        .ok_or_else(|| {
+                            db::Error::Infrastructure(format!("processed_message has no {name}"))
+                        })
+                };
+                return Ok(db::InboundClaim::Claimed {
+                    ticket_id: id("ticket_id")?,
+                    message_id: id("message_id")?,
+                });
             }
             Err(SdkError::ServiceError(ref se))
-                if se.err().is_conditional_check_failed_exception() =>
-            {
-                Ok(false)
-            }
-            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
+                if se.err().is_conditional_check_failed_exception() => {}
+            Err(e) => return Err(db::Error::Infrastructure(sdk_err_msg(e))),
         }
+
+        // Refused: say whether by a finished message or a claim still held.
+        let resp = self
+            .client
+            .get_item()
+            .table_name(self.table_name("processed_message"))
+            .key(
+                "ses_message_id",
+                AttributeValue::S(ses_message_id.to_string()),
+            )
+            .consistent_read(true)
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
+        record_capacity(
+            "claim_processed_message",
+            resp.consumed_capacity(),
+            CapKind::Read,
+        );
+        Ok(match resp.item {
+            Some(item) if !item.contains_key("claimed_until") => db::InboundClaim::Done,
+            _ => db::InboundClaim::InFlight,
+        })
+    }
+
+    async fn complete_processed_message(
+        &self,
+        ses_message_id: &str,
+        claimed_until: u64,
+        now: u64,
+    ) -> db::Result<bool> {
+        self.end_inbound_claim(
+            "complete_processed_message",
+            ses_message_id,
+            claimed_until,
+            now,
+            "SET processed_at = :now REMOVE claimed_until",
+        )
+        .await
+    }
+
+    async fn release_processed_message(
+        &self,
+        ses_message_id: &str,
+        claimed_until: u64,
+        now: u64,
+    ) -> db::Result<()> {
+        self.end_inbound_claim(
+            "release_processed_message",
+            ses_message_id,
+            claimed_until,
+            now,
+            "SET claimed_until = :now",
+        )
+        .await
+        .map(|_| ())
     }
 
     // ── email_suppression ─────────────────────────────────────────────────
