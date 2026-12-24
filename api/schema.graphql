@@ -5565,14 +5565,20 @@ type QueryRoot {
 	narrowed by `status` via a `FilterExpression` when it isn't `ALL` (see
 	`db::TicketListFilter`'s doc comment).
 	
-	**No `search` argument.** The build plan's schema sketch shows one,
-	but DynamoDB cannot do a text search without a table scan, and a
-	bounded post-filter (fetch a page, then filter in memory) would look
-	like search while silently missing matches outside that page — worse
-	than not having it. Left out of the schema; see `SCHEMA.md` for the
-	same note next to the `ticket` table.
+	**No `search` argument**: filtering a page after reading it would look
+	like search while silently missing matches outside that page. Use
+	`searchTickets`, which reads them all and says if it couldn't.
 	"""
 	tickets(instanceId: ID!, status: TicketStatusFilterType! = OPEN, assignedTo: ID, after: String, before: String, first: Int, last: Int): TicketConnection!
+	"""
+	Find tickets by number (`42`, `#42`, `[#acme-42]`), subject, or
+	requester/CC address. Every word must match, in any order, ignoring
+	case. **Message text is not searched.** `status` defaults to `ALL`
+	(every ticket that isn't deleted); `DELETED` is owner-only, like
+	`tickets`. An instance with more tickets than one search reads has its
+	most recently active ones searched, and `complete` is then `false`.
+	"""
+	searchTickets(instanceId: ID!, query: String!, status: TicketStatusFilterType! = ALL): TicketSearchResult!
 	"""
 	Fetch a single ticket by id. Reachable by a member of its instance, or
 	by the `Requester` who opened it (matching `instance_id` *and*
@@ -6308,6 +6314,26 @@ enum TicketMessageKindType {
 	REPLY
 	NOTE
 	SYSTEM
+}
+
+type TicketSearchResult {
+	"""
+	The matches, newest activity first: at most 100 of them.
+	"""
+	tickets: [Ticket!]!
+	"""
+	How many tickets matched, including any past the 100 returned.
+	"""
+	matchCount: Int!
+	"""
+	How many tickets were searched.
+	"""
+	searchedCount: Int!
+	"""
+	Whether that was every ticket there is. `false` means older tickets
+	were not looked at and may match.
+	"""
+	complete: Boolean!
 }
 
 """

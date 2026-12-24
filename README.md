@@ -12,6 +12,7 @@ PDF, rendered server-side from its frozen content (see CLAUDE.md's "Finance" hou
 be emailed to the client, paid off in part or in full, and corrected only by a credit note.
 
 **Features:**
+
 - Inbound email → ticket, with reply threading via `+tag` addressing and `In-Reply-To`/`References`
 - Outbound replies mailed to requesters and CCs, with internal notes that are never emailed
 - Multiple inbound addresses per instance, including domain wildcards (`*@sub.example.com`)
@@ -52,8 +53,8 @@ make dev-local   # DynamoDB Local + mocked SES/SQS, API :8000, Relay watch, web 
 Prerequisites: Rust (via [rustup](https://rustup.rs)), Node.js >= 22, and — for `make dev`
 only — AWS credentials.
 
-> **Known gaps.** Ticket message threads are unpaged ([#1](../../issues/1)), there is no
-> ticket search ([#8](../../issues/8)), and adding a member needs a superuser (CLI or web admin
+> **Known gaps.** Ticket message threads are unpaged ([#1](../../issues/1)), ticket
+> search covers numbers, subjects and addresses but not message text, and adding a member needs a superuser (CLI or web admin
 > UI) rather than a self-serve email invite ([#7](../../issues/7)). The full list is in the
 > [issue tracker](../../issues); `SCHEMA.md` carries the data-model-level register.
 
@@ -76,10 +77,10 @@ model.
 
 ## Branches & deployments
 
-| Branch | Environment |
-| --- | --- |
+| Branch | Environment                       |
+| ------ | --------------------------------- |
 | `main` | stable branch; never force-pushed |
-| `prod` | deploys to production on push |
+| `prod` | deploys to production on push     |
 
 Fork PR branches from `main`.
 

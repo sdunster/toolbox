@@ -1,5 +1,6 @@
 import { Suspense, useState } from "react";
 import { graphql } from "react-relay";
+import { useSearchParams } from "react-router";
 import type {
   TicketListPageQuery,
   TicketStatusFilterType,
@@ -11,6 +12,7 @@ import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { ButtonLink } from "../../components/ui/Button";
 import { TicketList } from "./TicketList";
+import { TicketSearchForm, TicketSearchResults } from "./TicketSearch";
 
 const ticketListPageQuery = graphql`
   query TicketListPageQuery(
@@ -78,7 +80,7 @@ function Content({
  * One of `/app/tickets/{open,closed,all,mine,deleted}`. All five routes
  * render this same component with different `status`/`assignedToMe` props —
  * see `TicketList`'s doc comment for why that matters (no remount on tab
- * switch).
+ * switch). While there is a search (`?q=`), its results stand in for the list.
  */
 export function TicketListPage({
   status,
@@ -87,6 +89,9 @@ export function TicketListPage({
   emptyMessage,
 }: TicketListPageProps) {
   const instance = useSelectedInstance();
+  // In the URL (`?q=`), so opening a result and going back keeps the search.
+  const [params, setParams] = useSearchParams();
+  const query = params.get("q")?.trim() ?? "";
 
   if (!instance) {
     return (
@@ -116,18 +121,35 @@ export function TicketListPage({
   }
 
   return (
-    <RelayErrorBoundary canRetry>
-      <Suspense fallback={<LoadingIndicator />}>
-        <ContentForInstance
-          key={instance.id}
-          instanceId={instance.id}
-          status={status}
-          assignedToMe={assignedToMe ?? false}
-          title={title}
-          emptyMessage={emptyMessage}
-        />
-      </Suspense>
-    </RelayErrorBoundary>
+    <>
+      <TicketSearchForm
+        query={query}
+        onSearch={(q) => {
+          if (q !== query) setParams(q ? { q } : {});
+        }}
+      />
+      {/* Keyed, so an error from one search doesn't outlive it. */}
+      <RelayErrorBoundary key={query} canRetry>
+        <Suspense fallback={<LoadingIndicator />}>
+          {query ? (
+            <TicketSearchResults
+              instanceId={instance.id}
+              query={query}
+              status={status === "DELETED" ? "DELETED" : "ALL"}
+            />
+          ) : (
+            <ContentForInstance
+              key={instance.id}
+              instanceId={instance.id}
+              status={status}
+              assignedToMe={assignedToMe ?? false}
+              title={title}
+              emptyMessage={emptyMessage}
+            />
+          )}
+        </Suspense>
+      </RelayErrorBoundary>
+    </>
   );
 }
 

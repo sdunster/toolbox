@@ -156,6 +156,39 @@ pub fn catalogue() -> Vec<Value> {
             "annotations": { "title": "List tickets", "readOnlyHint": true, "idempotentHint": true },
         }),
         json!({
+            "name": "search_tickets",
+            "title": "Search tickets",
+            "description": "Find tickets in a support instance by ticket number (42, #42 or \
+                [#acme-42]), subject, or requester/CC email address. Every word must match, in \
+                any order, ignoring case; part of a word or address is enough. The text of \
+                messages is NOT searched, so no match doesn't mean nobody wrote about it. \
+                Searches open and closed tickets unless `status` says otherwise; DELETED is \
+                owner-only. Returns at most 100 tickets, newest activity first; `matchCount` \
+                counts them all. If `complete` is false the instance has more tickets than one \
+                search reads and only the `searchedCount` most recently active were searched: \
+                tell the user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instanceId": { "type": "string" },
+                    "query": { "type": "string", "description": "At most 10 words." },
+                    "status": { "type": "string", "enum": ["OPEN", "CLOSED", "ALL", "DELETED"], "default": "ALL" },
+                },
+                "required": ["instanceId", "query"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "tickets": { "type": "array", "items": ticket_schema() },
+                    "matchCount": { "type": "integer" },
+                    "searchedCount": { "type": "integer" },
+                    "complete": { "type": "boolean" },
+                },
+                "required": ["tickets", "matchCount", "searchedCount", "complete"],
+            },
+            "annotations": { "title": "Search tickets", "readOnlyHint": true, "idempotentHint": true },
+        }),
+        json!({
             "name": "get_ticket",
             "title": "Get ticket",
             "description": "Fetch one ticket with its whole conversation, oldest message first \
@@ -324,6 +357,30 @@ where
 {
     Some(match name {
         "list_tickets" => list_tickets(ctx, arguments).await,
+        "search_tickets" => {
+            let (Some(id), Some(query)) = (
+                string_arg(arguments, "instanceId"),
+                string_arg(arguments, "query"),
+            ) else {
+                return Some(missing_argument("instanceId/query"));
+            };
+            let doc = format!(
+                "query McpSearch($instanceId: ID!, $query: String!, \
+                 $status: TicketStatusFilterType!) {{ searchTickets(instanceId: $instanceId, \
+                 query: $query, status: $status) {{ tickets {{ {TICKET_FIELDS} }} \
+                 matchCount searchedCount complete }} }}"
+            );
+            ctx.run(
+                &doc,
+                json!({
+                    "instanceId": id, "query": query,
+                    "status": string_arg(arguments, "status").unwrap_or("ALL"),
+                }),
+            )
+            .await
+            .map(|mut data| data["searchTickets"].take())
+            .into()
+        }
         "get_ticket" => get_ticket(ctx, arguments).await,
         "reply_to_ticket" => {
             let (Some(id), Some(body)) = (
