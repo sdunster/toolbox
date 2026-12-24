@@ -251,6 +251,11 @@ lookup during inbound routing, and the caller does a follow-up strongly-consiste
 before mutating the ticket anyway (GSI reads are only eventually consistent), so nothing is
 gained by projecting more.
 
+**Search (`searchTickets`, `ticket_search.rs`) has no index.** It reads the instance's tickets through
+the listing GSIs above, newest activity first, and matches number, subject and requester/CC
+addresses in memory: complete up to 5,000 tickets, and beyond that it reports that older ones weren't
+searched. Message text isn't searched.
+
 **Non-obvious attributes:**
 
 - `instance_id` (S)

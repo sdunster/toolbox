@@ -16,6 +16,7 @@ use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::Handler as _;
 use crate::storage::Handler as _;
+use crate::ticket_search::{self, TicketSearch};
 
 use super::auth::{AuthGuard, AuthRequirement, is_member, is_owner};
 use super::dataloader::DatabaseLoader;
@@ -1468,6 +1469,50 @@ pub enum TicketStatusFilterType {
     Closed,
     All,
     Deleted,
+}
+
+impl TicketStatusFilterType {
+    /// The listing of every ticket with this status, whoever has it.
+    fn list_filter(self) -> db::TicketListFilter {
+        match self {
+            Self::Open => db::TicketListFilter::Status(db::TicketStatus::Open),
+            Self::Closed => db::TicketListFilter::Status(db::TicketStatus::Closed),
+            Self::All => db::TicketListFilter::Visible,
+            Self::Deleted => db::TicketListFilter::Status(db::TicketStatus::Deleted),
+        }
+    }
+}
+
+/// `searchTickets`' answer, and how far it can be trusted.
+pub struct TicketSearchResult<A: App + HasDb + Send + Sync> {
+    tickets: Vec<Ticket<A>>,
+    match_count: usize,
+    searched_count: usize,
+    complete: bool,
+}
+
+#[Object]
+impl<A: App + HasDb + HasStorage + Send + Sync + 'static> TicketSearchResult<A> {
+    /// The matches, newest activity first: at most 100 of them.
+    async fn tickets(&self) -> &[Ticket<A>] {
+        &self.tickets
+    }
+
+    /// How many tickets matched, including any past the 100 returned.
+    async fn match_count(&self) -> usize {
+        self.match_count
+    }
+
+    /// How many tickets were searched.
+    async fn searched_count(&self) -> usize {
+        self.searched_count
+    }
+
+    /// Whether that was every ticket there is. `false` means older tickets
+    /// were not looked at and may match.
+    async fn complete(&self) -> bool {
+        self.complete
+    }
 }
 
 /// Why an address is on the suppression list — `db::SuppressionReason`
@@ -3533,12 +3578,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// narrowed by `status` via a `FilterExpression` when it isn't `ALL` (see
     /// `db::TicketListFilter`'s doc comment).
     ///
-    /// **No `search` argument.** The build plan's schema sketch shows one,
-    /// but DynamoDB cannot do a text search without a table scan, and a
-    /// bounded post-filter (fetch a page, then filter in memory) would look
-    /// like search while silently missing matches outside that page — worse
-    /// than not having it. Left out of the schema; see `SCHEMA.md` for the
-    /// same note next to the `ticket` table.
+    /// **No `search` argument**: filtering a page after reading it would look
+    /// like search while silently missing matches outside that page. Use
+    /// `searchTickets`, which reads them all and says if it couldn't.
     #[allow(clippy::too_many_arguments)]
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn tickets(
@@ -3579,18 +3621,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
                     TicketStatusFilterType::Deleted => Some(db::TicketStatus::Deleted),
                 },
             },
-            None => match status {
-                TicketStatusFilterType::Open => {
-                    db::TicketListFilter::Status(db::TicketStatus::Open)
-                }
-                TicketStatusFilterType::Closed => {
-                    db::TicketListFilter::Status(db::TicketStatus::Closed)
-                }
-                TicketStatusFilterType::All => db::TicketListFilter::Visible,
-                TicketStatusFilterType::Deleted => {
-                    db::TicketListFilter::Status(db::TicketStatus::Deleted)
-                }
-            },
+            None => status.list_filter(),
         };
 
         let app = ctx.data_unchecked::<Arc<A>>();
@@ -3616,6 +3647,60 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             has_before,
             |t| (encode_ticket_cursor(t), Ticket::new(t.clone())),
         ))
+    }
+
+    /// Find tickets by number (`42`, `#42`, `[#acme-42]`), subject, or
+    /// requester/CC address. Every word must match, in any order, ignoring
+    /// case. **Message text is not searched.** `status` defaults to `ALL`
+    /// (every ticket that isn't deleted); `DELETED` is owner-only, like
+    /// `tickets`. An instance with more tickets than one search reads has its
+    /// most recently active ones searched, and `complete` is then `false`.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn search_tickets(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        query: String,
+        #[graphql(default_with = "TicketStatusFilterType::All")] status: TicketStatusFilterType,
+    ) -> Result<TicketSearchResult<A>> {
+        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
+            return Err(ApiError::forbidden("Must be authenticated as a user").into());
+        };
+        if status == TicketStatusFilterType::Deleted && !is_owner(memberships, instance_id.as_str())
+        {
+            return Err(ApiError::forbidden("Only an owner can search deleted tickets").into());
+        }
+        let search = TicketSearch::parse(&query).map_err(|e| anyhow!(e))?;
+
+        let app = ctx.data_unchecked::<Arc<A>>();
+        let mut tickets = app
+            .db()
+            .list_tickets(
+                instance_id.as_str(),
+                status.list_filter(),
+                db::ListTicketsPage {
+                    after: None,
+                    before: None,
+                    // One more than is searched, to know whether there are more.
+                    limit: ticket_search::MAX_SEARCHED as i32 + 1,
+                    descending: true,
+                },
+            )
+            .await?;
+        let complete = tickets.len() <= ticket_search::MAX_SEARCHED;
+        tickets.truncate(ticket_search::MAX_SEARCHED);
+        let searched_count = tickets.len();
+        tickets.retain(|t| search.matches(t));
+        Ok(TicketSearchResult {
+            match_count: tickets.len(),
+            tickets: tickets
+                .into_iter()
+                .take(ticket_search::MAX_RESULTS)
+                .map(Ticket::new)
+                .collect(),
+            searched_count,
+            complete,
+        })
     }
 
     /// Fetch a single ticket by id. Reachable by a member of its instance, or

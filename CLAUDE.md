@@ -283,6 +283,14 @@ delete-suppressed-destination` command for SES's own list).
   exact.
   Mail sent before this shipped simply has no rows.
 
+- **Ticket search never returns a silently incomplete answer (`searchTickets`,
+  `api/src/ticket_search.rs`).** DynamoDB can't search text, so the resolver reads the instance's
+  tickets (≤ `MAX_SEARCHED`, 5,000, newest activity first) and matches number, subject and
+  requester/CC addresses in memory. `complete`/`searchedCount` say whether that was all of them, and
+  the web and the MCP tool (`search_tickets`) pass it on, as they do that **message text isn't
+  searched**. Don't add a `search` argument to `tickets`: filtering a page after reading it misses
+  matches without saying so. An instance that outgrows the cap needs a real index, not a higher cap.
+
 - **Rows reference an instance by `id`, never by `slug`.** Slugs are editable and exist for
   humans; `id` is the foreign key every other table stores. Anything taking an instance from user
   input (the CLI's `--instance`, an argument, a path segment) must resolve it through

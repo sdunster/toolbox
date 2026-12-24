@@ -38,6 +38,7 @@ pub mod storage;
 pub mod suppression;
 pub mod telemetry;
 pub mod ticket_delivery;
+pub mod ticket_search;
 pub mod turnstile;
 pub mod worker;
 

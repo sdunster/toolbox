@@ -190,6 +190,87 @@ async fn list_and_get_follow_membership() {
 }
 
 #[tokio::test]
+async fn search_finds_tickets_by_number_subject_and_address() {
+    let Some(w) = world().await else { return };
+    let printer = make_ticket(&w, "Printer on fire").await;
+    let closed = make_ticket(&w, "Printer out of paper").await;
+    let deleted = make_ticket(&w, "Printer spam").await;
+    for (id, status) in [(&closed.id, "CLOSED"), (&deleted.id, "DELETED")] {
+        call_tool(
+            &w.f,
+            &w.owner_token,
+            "set_ticket_status",
+            json!({"ticketId": id, "status": status, "quiet": true}),
+        )
+        .await
+        .unwrap();
+    }
+    let search = async |token: &str, args: Value| {
+        let mut arguments = json!({"instanceId": w.instance});
+        for (k, v) in args.as_object().unwrap() {
+            arguments[k] = v.clone();
+        }
+        call_tool(&w.f, token, "search_tickets", arguments)
+            .await
+            .map(|r| {
+                assert_eq!(r["complete"], true);
+                let mut ids: Vec<String> = r["tickets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["id"].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(r["matchCount"], ids.len());
+                ids.sort();
+                ids
+            })
+    };
+    let sorted = |ids: &[&db::Ticket]| {
+        let mut ids: Vec<String> = ids.iter().map(|t| t.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+
+    // Open and closed by default, never deleted.
+    let found = search(&w.agent_token, json!({"query": "printer"})).await;
+    assert_eq!(found.unwrap(), sorted(&[&printer, &closed]));
+    let found = search(
+        &w.agent_token,
+        json!({"query": format!("#{}", printer.number)}),
+    )
+    .await;
+    assert_eq!(found.unwrap(), sorted(&[&printer]));
+    let found = search(
+        &w.agent_token,
+        json!({"query": format!("{} paper", w.requester)}),
+    )
+    .await;
+    assert_eq!(found.unwrap(), sorted(&[&closed]));
+    let found = search(
+        &w.agent_token,
+        json!({"query": "printer", "status": "OPEN"}),
+    )
+    .await;
+    assert_eq!(found.unwrap(), sorted(&[&printer]));
+
+    // Deleted tickets are the owner's to search.
+    let deleted_only = json!({"query": "printer", "status": "DELETED"});
+    assert!(search(&w.agent_token, deleted_only.clone()).await.is_err());
+    assert_eq!(
+        search(&w.owner_token, deleted_only).await.unwrap(),
+        sorted(&[&deleted])
+    );
+
+    // Not a member (and a superuser): nothing. Nothing typed: refused.
+    assert!(
+        search(&w.outsider_token, json!({"query": "printer"}))
+            .await
+            .is_err()
+    );
+    assert!(search(&w.agent_token, json!({"query": " "})).await.is_err());
+}
+
+#[tokio::test]
 async fn assigned_to_me_filters_the_queue() {
     let Some(w) = world().await else { return };
     let mine = make_ticket(&w, "mine").await;
@@ -472,6 +553,7 @@ async fn ticket_tools_are_listed_with_schemas_and_missing_args_are_errors() {
         .collect();
     for expected in [
         "list_tickets",
+        "search_tickets",
         "get_ticket",
         "reply_to_ticket",
         "add_internal_note",
