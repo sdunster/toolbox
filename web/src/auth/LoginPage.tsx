@@ -213,7 +213,7 @@ export default function LoginPage({
       <Card className="w-full max-w-md">
         <h1 className="mb-1 text-2xl font-semibold text-ink-strong">Log in</h1>
         <p className="mb-6 text-sm text-ink-muted">
-          Sign in to work your team&apos;s ticket queue.
+          Sign in to continue to your apps.
         </p>
 
         {errorMessage ? (
