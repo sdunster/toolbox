@@ -24,6 +24,7 @@ pub mod portfolio_workbook;
 pub mod provisional;
 pub mod receipt;
 pub mod rules;
+pub mod search;
 pub mod spread;
 pub mod statement;
 pub mod summary;

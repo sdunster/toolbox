@@ -21,6 +21,7 @@ use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::Handler as _;
 use crate::finance;
+use crate::household::search::{self, Hit, Search};
 use crate::household::{self, fx, summary};
 
 use super::auth::is_member;
@@ -936,6 +937,13 @@ pub async fn list_import_batches<A: App + HasDb>(
 /// given must hold.
 #[derive(InputObject, Clone, Debug, Default)]
 pub struct HouseholdTransactionFilter {
+    /// Words (at most 8, ignoring case and order) looked for in everything
+    /// the transaction is known by: the bank's description and merchant
+    /// name, its merchant, tags and split notes, its receipts' merchant
+    /// names, and the lines on its receipts. Each must appear in its own
+    /// text or, with the others, in one receipt line
+    /// (`householdTransactionSearchLines` says which).
+    pub search: Option<String>,
     /// Words (at most 8) that must each appear in the description or the
     /// bank's merchant name, ignoring case and order.
     pub description_contains: Option<String>,
@@ -972,6 +980,18 @@ pub struct HouseholdTransactionFilter {
     /// Only those that need this attention (`householdTransactionIssueCounts`
     /// says how many each issue has).
     pub issue: Option<HouseholdTxnIssue>,
+}
+
+/// A receipt line that made a transaction match a search.
+#[derive(SimpleObject, Clone, Debug)]
+pub struct HouseholdSearchLine {
+    pub txn_id: ID,
+    pub receipt_id: ID,
+    /// 1-based, in the receipt's order.
+    pub line: i32,
+    pub name: String,
+    /// As printed, in the receipt's currency.
+    pub amount_cents: i64,
 }
 
 /// Something about a transaction that still needs attention. A check is
@@ -1141,10 +1161,10 @@ pub async fn list_transactions<A: App + HasDb>(
     account_id: Option<&str>,
     from: &str,
     to: &str,
-    filter: Option<&HouseholdTransactionFilter>,
+    narrow_by: Option<&HouseholdTransactionFilter>,
 ) -> Result<Vec<HouseholdTransaction>> {
     let instance = household_instance(app, instance_id).await?;
-    let filter = match filter {
+    let filter = match narrow_by {
         None => household::filter::TxnFilter::default(),
         Some(f) => household::filter::TxnFilter::new(
             f.description_contains.as_deref(),
@@ -1169,7 +1189,13 @@ pub async fn list_transactions<A: App + HasDb>(
         .map_err(|e| anyhow!(e))?,
     };
     let mut filter = filter;
-    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
+    let search =
+        Search::parse(narrow_by.and_then(|f| f.search.as_deref())).map_err(|e| anyhow!(e))?;
+    let mut txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
+    if let Some(search) = &search {
+        let index = search_index(app, &instance.id).await?;
+        txns.retain(|t| index.hit(search, t).is_some());
+    }
     // The receipts and rates are read once, and only when the filter asks
     // about them.
     let with_receipt = if filter.needs_receipts() {
@@ -1185,6 +1211,55 @@ pub async fn list_transactions<A: App + HasDb>(
         .filter(|t| filter.matches(t, with_receipt.contains(&t.id)))
         .map(HouseholdTransaction::from)
         .collect())
+}
+
+/// What a search looks in. The instance's receipts and their lines are read
+/// whole rather than by date: a line is dated by its receipt, which can be
+/// well away from the day the bank posted the payment.
+async fn search_index<A: App + HasDb>(app: &A, instance_id: &str) -> Result<search::Index> {
+    let db = app.db();
+    let merchants = db.list_household_merchants_by_instance(instance_id).await?;
+    let receipts = db.list_household_receipts_by_instance(instance_id).await?;
+    let items = db
+        .search_household_receipt_items(instance_id, "0000-01-01", "9999-12-31", &[])
+        .await?;
+    Ok(search::Index::new(
+        merchants.into_iter().map(|m| (m.id, m.name)),
+        &receipts,
+        items,
+    ))
+}
+
+/// `householdTransactionSearchLines`: the receipt lines that make the
+/// transactions dated `from..=to` match `search`, in the transactions'
+/// order. None for a transaction whose own text already has every word.
+pub async fn search_lines<A: App + HasDb>(
+    app: &A,
+    instance_id: &str,
+    account_id: Option<&str>,
+    from: &str,
+    to: &str,
+    search: Option<&str>,
+) -> Result<Vec<HouseholdSearchLine>> {
+    let instance = household_instance(app, instance_id).await?;
+    let Some(search) = Search::parse(search).map_err(|e| anyhow!(e))? else {
+        return Ok(vec![]);
+    };
+    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
+    let index = search_index(app, &instance.id).await?;
+    let mut lines = vec![];
+    for t in &txns {
+        if let Some(Hit::Lines(found)) = index.hit(&search, t) {
+            lines.extend(found.into_iter().map(|i| HouseholdSearchLine {
+                txn_id: ID(t.id.clone()),
+                receipt_id: ID(i.receipt_id.clone()),
+                line: i.line as i32,
+                name: i.name.clone(),
+                amount_cents: i.amount_cents,
+            }));
+        }
+    }
+    Ok(lines)
 }
 
 /// An instance's transactions dated `from..=to` (at most two years), oldest

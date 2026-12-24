@@ -702,7 +702,14 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     `event`, `person`, `batch`, `dir`, `min`/`max`, `receipt`, `unconfirmed`, `flagged`,
     `provisional`, `from`/`to`, `order`), and **the API does the filtering**
     (`householdTransactions(filter:)`, `household::filter::TxnFilter`; a split
-    transaction matches a category, event or person when any part does). A row opens
+    transaction matches a category, event or person when any part does). **`q` is the
+    API's `search` (`household/search.rs`)**, which looks in everything a transaction is
+    known by: description, bank merchant, merchant, tags, split notes, its receipts'
+    merchant names and **the lines on its receipts**. The words the transaction's own
+    text lacks must all be in _one_ line, so "bunnings drill" works and "chocolate milk"
+    doesn't find a chocolate bar and a bottle of milk; `householdTransactionSearchLines`
+    returns those lines and the list shows them under the row. It reads the instance's
+    receipts and lines whole (a line is dated by its receipt, not the bank). A row opens
     to the shared details panel. **"Needs attention" (`household/issues.rs`)** is its
     `issue` filter plus `householdTransactionIssueCounts` (MCP
     `get_household_issue_counts`, and `issue` on `list_household_transactions`): no kind,
@@ -1361,7 +1368,8 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   The receipt's _file_ is never an argument: upload it first with
   `create_household_receipt_upload` (no transaction needed) and pass the `key`.
   `list_household_transactions` narrows by `descriptionContains`, a `minAmountCents`/
-  `maxAmountCents` **magnitude** (the sign is ignored), `merchantId` and `hasReceipt`
+  `maxAmountCents` **magnitude** (the sign is ignored), `merchantId`, `hasReceipt` and the
+  broader `search` (receipt lines included, given back as `matchedLines`)
   (`household::filter::TxnFilter`, the GraphQL `householdTransactions(filter:)`), and gives each
   transaction a `receiptCount` (from `householdReceiptCounts`, merged in by the tool);
   `list_household_receipts` takes `summary: true` (an `itemCount` instead of `text` and

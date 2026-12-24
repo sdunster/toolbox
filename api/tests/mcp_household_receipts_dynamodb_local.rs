@@ -405,6 +405,39 @@ async fn lines_are_recorded_searched_and_split_by() {
         .is_err()
     );
 
+    // The transaction list's own search looks in the lines too, on its own
+    // or with the transaction's words, and says which line it was.
+    let listed = async |search: &str| {
+        call_tool(
+            &w.f,
+            &w.token,
+            "list_household_transactions",
+            json!({"instanceId": w.instance, "from": "2026-01-01", "to": "2026-01-31",
+                   "search": search}),
+        )
+        .await
+        .unwrap()["transactions"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    for search in ["birthday", "CAKE woolworths"] {
+        let txns = listed(search).await;
+        assert_eq!(txns.len(), 1, "{search}");
+        assert_eq!(txns[0]["id"], w.woolworths);
+        let lines = txns[0]["matchedLines"].as_array().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["name"], "Birthday cake");
+        assert_eq!(lines[0]["receiptId"], id);
+    }
+    // Its own text is enough: no line to point at.
+    let by_text = listed("woolworths sydney").await;
+    assert_eq!(by_text.len(), 1);
+    assert!(by_text[0].get("matchedLines").is_none());
+    // Two lines don't add up to a match, nor does another shop's name.
+    assert!(listed("milk cake").await.is_empty());
+    assert!(listed("bunnings cake").await.is_empty());
+
     // Split by lines: the cake is a gift, the nappies are the baby's, and
     // the milk is what's left. The discount comes off all three.
     let split = call_tool(

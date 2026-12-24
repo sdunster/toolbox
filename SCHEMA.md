@@ -937,7 +937,7 @@ says, or both. Attached to an imported transaction and a provisional one alike. 
 
 **GSIs:** `txn_id-index` (ALL) — one transaction's receipts (at most 10 live ones). `instance_id-index`
 (ALL) — every receipt of a household, for marking which transactions have one
-(`householdReceiptCounts`); removed ones are filtered by the reader.
+(`householdReceiptCounts`) and for the transaction search; removed ones are filtered by the reader.
 
 **Non-obvious attributes:**
 
@@ -968,6 +968,7 @@ One line of a receipt's item list. The list is replaced whole and adds up to the
 
 **GSIs:** `instance_id-date_key-index` (ALL) — an instance's lines by date; a search by name
 queries a date range with a `contains(name_norm, …)` filter per word, so it reads the whole range.
+The transaction search (`household/search.rs`) reads every line of the instance.
 
 **Non-obvious attributes:**
 

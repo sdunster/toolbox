@@ -105,8 +105,7 @@ function usePage(calls: Record<string, unknown>[]) {
     ),
     relayEndpoint.query("HouseholdTransactionsPageQuery", ({ variables }) => {
       calls.push(variables);
-      const q = (variables.filter as { descriptionContains?: string } | null)
-        ?.descriptionContains;
+      const q = (variables.filter as { search?: string } | null)?.search;
       const all = [
         txn("t1", { postedDate: "2026-11-01" }),
         txn("t2", { postedDate: "2026-11-05", amountCents: 2000 }),
@@ -114,10 +113,26 @@ function usePage(calls: Record<string, unknown>[]) {
       return HttpResponse.json({
         data: {
           householdTransactions: q
-            ? all.filter((t) => t.description.includes(q.toUpperCase()))
+            ? all.filter(
+                (t) =>
+                  t.description.includes(q.toUpperCase()) ||
+                  (q === "drill" && t.id === "t1"),
+              )
             : all,
           householdFxRates: [],
           householdReceiptCounts: [],
+          householdTransactionSearchLines:
+            variables.search === "drill"
+              ? [
+                  {
+                    txnId: "t1",
+                    receiptId: "r1",
+                    line: 3,
+                    name: "Drill bit set",
+                    amountCents: 1995,
+                  },
+                ]
+              : [],
           householdTransactionIssueCounts: [
             { issue: "NO_KIND", count: 0 },
             { issue: "MISSING_RECEIPT", count: 2 },
@@ -192,12 +207,12 @@ describe("HouseholdTransactionsPage", () => {
     ).toHaveAttribute("aria-expanded", "true");
   });
 
-  it("searches descriptions after typing stops", async () => {
+  it("searches after typing stops", async () => {
     const calls: Record<string, unknown>[] = [];
     usePage(calls);
     renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
     await screen.findByRole("link", { name: "SHOP T1" });
-    await userEvent.type(screen.getByLabelText("Description"), "t2");
+    await userEvent.type(screen.getByLabelText("Search"), "t2");
     await waitFor(() =>
       expect(
         screen.queryByRole("link", { name: "SHOP T1" }),
@@ -205,8 +220,33 @@ describe("HouseholdTransactionsPage", () => {
     );
     expect(screen.getByRole("link", { name: "SHOP T2" })).toBeInTheDocument();
     expect(calls.at(-1)).toMatchObject({
-      filter: { descriptionContains: "t2" },
+      filter: { search: "t2" },
+      search: "t2",
     });
+  });
+
+  it("shows the receipt items a search found, and searches further back", async () => {
+    const calls: Record<string, unknown>[] = [];
+    usePage(calls);
+    renderPage(
+      "/app/household/transactions?q=drill&from=2026-11-01&to=2026-11-30",
+    );
+    const row = (await screen.findByRole("link", { name: "SHOP T1" })).closest(
+      "tr",
+    )!;
+    expect(
+      within(row).getByRole("list", { name: "Matching receipt items" }),
+    ).toHaveTextContent("Drill bit set · 19.95");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Search back to 2024-11-29" }),
+    );
+    await waitFor(() =>
+      expect(calls.at(-1)).toMatchObject({
+        from: "2024-11-29",
+        to: "2026-11-30",
+        search: "drill",
+      }),
+    );
   });
 
   it("lists what needs attention and narrows to it", async () => {

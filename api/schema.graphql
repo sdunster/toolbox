@@ -2863,6 +2863,23 @@ type HouseholdRulesApplied {
 }
 
 """
+A receipt line that made a transaction match a search.
+"""
+type HouseholdSearchLine {
+	txnId: ID!
+	receiptId: ID!
+	"""
+	1-based, in the receipt's order.
+	"""
+	line: Int!
+	name: String!
+	"""
+	As printed, in the receipt's currency.
+	"""
+	amountCents: Int!
+}
+
+"""
 When `householdSpendingSummary` and `householdSpendingLines` count a
 payment that has a spread.
 """
@@ -3331,6 +3348,15 @@ What `householdTransactions` narrows its listing by; every condition
 given must hold.
 """
 input HouseholdTransactionFilter {
+	"""
+	Words (at most 8, ignoring case and order) looked for in everything
+	the transaction is known by: the bank's description and merchant
+	name, its merchant, tags and split notes, its receipts' merchant
+	names, and the lines on its receipts. Each must appear in its own
+	text or, with the others, in one receipt line
+	(`householdTransactionSearchLines` says which).
+	"""
+	search: String
 	"""
 	Words (at most 8) that must each appear in the description or the
 	bank's merchant name, ignoring case and order.
@@ -5806,10 +5832,18 @@ type QueryRoot {
 	"""
 	A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
 	at most two years), oldest first — every account's, or one's —
-	optionally narrowed by `filter` (text, amount, merchant, receipt).
+	optionally narrowed by `filter` (a search, amount, merchant, receipt…).
 	Member; refuses another kind.
 	"""
 	householdTransactions(instanceId: ID!, accountId: ID, from: String!, to: String!, filter: HouseholdTransactionFilter): [HouseholdTransaction!]!
+	"""
+	The receipt lines that make a household instance's transactions
+	dated `from..=to` match `householdTransactions(filter: { search })`
+	— why each is in the list. None for a transaction whose own text
+	(description, merchant, tags…) already has every word, and none at
+	all without a `search`. Member; refuses another kind.
+	"""
+	householdTransactionSearchLines(instanceId: ID!, accountId: ID, from: String!, to: String!, search: String): [HouseholdSearchLine!]!
 	"""
 	How many of a household instance's transactions dated `from..=to`
 	(at most two years; every account's, or one's) need each kind of

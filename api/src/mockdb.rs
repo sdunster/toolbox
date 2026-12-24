@@ -642,6 +642,13 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    async fn list_household_receipts_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdReceipt>> {
+        Self::unsupported()
+    }
+
     async fn list_household_receipt_txn_ids(&self, _instance_id: &str) -> db::Result<Vec<String>> {
         Self::unsupported()
     }

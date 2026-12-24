@@ -4580,6 +4580,12 @@ pub trait Handler: Sync {
         &self,
         ids: &[T],
     ) -> impl Future<Output = Result<Vec<Option<HouseholdReceipt>>>> + Send;
+    /// Every receipt of an instance, in no order — `instance_id-index`
+    /// (eventually consistent). Removed ones included; callers filter.
+    fn list_household_receipts_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> impl Future<Output = Result<Vec<HouseholdReceipt>>> + Send;
     /// The `txn_id` of every live (not removed) receipt of an instance, one
     /// entry per receipt, in no order — for marking which transactions
     /// have one. Read through `instance_id-index` (eventually consistent).
@@ -4621,7 +4627,7 @@ pub trait Handler: Sync {
         ids: &[T],
     ) -> impl Future<Output = Result<Vec<Option<HouseholdReceiptItem>>>> + Send;
     /// An instance's receipt lines dated `from..=to` whose normalised name
-    /// contains every one of `tokens` (already normalised), oldest first —
+    /// contains every one of `tokens` (already normalised; none = every line), oldest first —
     /// `instance_id-date_key-index` with a filter, so it reads the whole
     /// range. Lines of removed receipts included; callers filter.
     fn search_household_receipt_items(

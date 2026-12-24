@@ -37,7 +37,7 @@ export type FilterParam = (typeof FILTER_PARAMS)[number];
 
 /** What `householdTransactions(filter:)` takes. */
 export interface TxnListFilter {
-  descriptionContains?: string;
+  search?: string;
   minAmountCents?: number;
   maxAmountCents?: number;
   merchantId?: string;
@@ -178,7 +178,7 @@ export function parseTxnListParams(
 
   const dir = get("dir");
   const filter: TxnListFilter = {
-    descriptionContains: q ?? undefined,
+    search: q ?? undefined,
     minAmountCents,
     maxAmountCents,
     merchantId: get("merchant") ?? undefined,
@@ -206,6 +206,15 @@ export function parseTxnListParams(
     newestFirst: get("order") !== "oldest",
     problem,
   };
+}
+
+/** The earliest `from` one listing can reach back to from `to`. */
+export function earliestFrom(to: string): string {
+  return new Date(
+    Date.parse(`${to}T00:00:00Z`) - (MAX_RANGE_DAYS - 1) * 86_400_000,
+  )
+    .toISOString()
+    .slice(0, 10);
 }
 
 /** Whether any filter beyond the date range is set. */

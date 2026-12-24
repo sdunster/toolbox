@@ -4314,7 +4314,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
 
     /// A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
     /// at most two years), oldest first — every account's, or one's —
-    /// optionally narrowed by `filter` (text, amount, merchant, receipt).
+    /// optionally narrowed by `filter` (a search, amount, merchant, receipt…).
     /// Member; refuses another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn household_transactions(
@@ -4334,6 +4334,33 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             &from,
             &to,
             filter.as_ref(),
+        )
+        .await
+    }
+
+    /// The receipt lines that make a household instance's transactions
+    /// dated `from..=to` match `householdTransactions(filter: { search })`
+    /// — why each is in the list. None for a transaction whose own text
+    /// (description, merchant, tags…) already has every word, and none at
+    /// all without a `search`. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_transaction_search_lines(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        account_id: Option<ID>,
+        from: String,
+        to: String,
+        search: Option<String>,
+    ) -> Result<Vec<hh::HouseholdSearchLine>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        hh::search_lines(
+            &**app,
+            instance_id.as_str(),
+            account_id.as_ref().map(|a| a.as_str()),
+            &from,
+            &to,
+            search.as_deref(),
         )
         .await
     }

@@ -39,6 +39,7 @@ import {
   txnPath,
 } from "../../lib/household";
 import {
+  earliestFrom,
   FILTER_PARAMS,
   hasFilters,
   ISSUES,
@@ -91,6 +92,7 @@ const transactionsQuery = graphql`
     $to: String!
     $rateFrom: String!
     $filter: HouseholdTransactionFilter
+    $search: String
   ) @throwOnFieldError {
     householdTransactions(
       instanceId: $instanceId
@@ -109,6 +111,19 @@ const transactionsQuery = graphql`
     householdReceiptCounts(instanceId: $instanceId) {
       txnId
       count
+    }
+    householdTransactionSearchLines(
+      instanceId: $instanceId
+      accountId: $accountId
+      from: $from
+      to: $to
+      search: $search
+    ) {
+      txnId
+      receiptId
+      line
+      name
+      amountCents
     }
     householdTransactionIssueCounts(
       instanceId: $instanceId
@@ -319,10 +334,10 @@ function Filters({
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-end gap-3">
         <DebouncedInput
-          label="Description"
+          label="Search"
           value={v("q")}
           onChange={on("q")}
-          placeholder="Search descriptions"
+          placeholder="Descriptions, merchants, tags, receipt items"
           className="min-w-64 flex-1"
         />
         <label className="flex flex-col gap-1 text-xs text-ink-muted">
@@ -587,11 +602,13 @@ function Results({
   query,
   names,
   setIssue,
+  setFrom,
 }: {
   instanceId: string;
   query: TxnListQuery;
   names: Names;
   setIssue: (issue: string | undefined) => void;
+  setFrom: (from: string) => void;
 }) {
   const rateFrom = new Date(
     Date.parse(`${query.from}T00:00:00Z`) - 14 * 86_400_000,
@@ -607,6 +624,7 @@ function Results({
       to: query.to,
       rateFrom,
       filter: query.filter as HouseholdTransactionFilter,
+      search: query.filter.search ?? null,
     },
     { fetchPolicy: "store-and-network" },
   );
@@ -643,6 +661,19 @@ function Results({
     [instanceId, txns, names.account, data],
   );
 
+  // The receipt lines that made a row match the search.
+  const matched = useMemo(() => {
+    type Line = (typeof data.householdTransactionSearchLines)[number];
+    const byTxn = new Map<string, Line[]>();
+    for (const l of data.householdTransactionSearchLines) {
+      const lines = byTxn.get(l.txnId);
+      if (lines) lines.push(l);
+      else byTxn.set(l.txnId, [l]);
+    }
+    return byTxn;
+  }, [data]);
+  const earliest = earliestFrom(query.to);
+
   const aud = txns.filter((t) => t.currency === "AUD");
   const moneyIn = aud.reduce((s, t) => s + Math.max(0, t.amountCents), 0);
   const moneyOut = aud.reduce((s, t) => s + Math.max(0, -t.amountCents), 0);
@@ -668,6 +699,18 @@ function Results({
             </>
           )}
           . Open a row for everything known about it.
+          {query.filter.search && query.from > earliest && (
+            <>
+              {" "}
+              <button
+                type="button"
+                className={linkButton}
+                onClick={() => setFrom(earliest)}
+              >
+                Search back to {earliest}
+              </button>
+            </>
+          )}
         </p>
         {txns.length > 0 && (
           <div className="overflow-x-auto rounded-lg border border-line">
@@ -719,6 +762,18 @@ function Results({
                             <span className="ml-2 text-xs text-ink-muted">
                               provisional
                             </span>
+                          )}
+                          {matched.has(t.id) && (
+                            <ul
+                              aria-label="Matching receipt items"
+                              className="mt-0.5 text-xs text-ink-muted"
+                            >
+                              {matched.get(t.id)!.map((l) => (
+                                <li key={`${l.receiptId}:${l.line}`}>
+                                  {l.name} · {formatCents(l.amountCents)}
+                                </li>
+                              ))}
+                            </ul>
                           )}
                         </td>
                         <td className={td}>
@@ -779,10 +834,12 @@ function Content({
   instanceId,
   query,
   setIssue,
+  setFrom,
 }: {
   instanceId: string;
   query: TxnListQuery;
   setIssue: (issue: string | undefined) => void;
+  setFrom: (from: string) => void;
 }) {
   const data = useRetryableLazyLoadQuery<HouseholdTransactionsPageNamesQuery>(
     namesQuery,
@@ -811,14 +868,15 @@ function Content({
       query={query}
       names={names}
       setIssue={setIssue}
+      setFrom={setFrom}
     />
   );
 }
 
 /**
  * `/app/household/transactions` — every transaction, in date order, narrowed
- * by what the URL says: an account, a statement, an event, a description
- * search, a category and more, so other pages link here with a filter
+ * by what the URL says: an account, a statement, an event, a search
+ * (which looks in receipt lines too), a category and more, so other pages link here with a filter
  * already chosen. Each row opens to the same details panel as the review
  * and explore pages. The API does the filtering
  * (`householdTransactions(filter:)`), at most two years at a time.
@@ -875,6 +933,7 @@ export function HouseholdTransactionsPage() {
                   instanceId={instance.id}
                   query={deferred}
                   setIssue={(issue) => set({ issue })}
+                  setFrom={(from) => set({ from })}
                 />
               </div>
             </Suspense>

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { hasFilters, parseTxnListParams } from "./householdTransactions";
+import {
+  earliestFrom,
+  hasFilters,
+  parseTxnListParams,
+} from "./householdTransactions";
 
 const parse = (q: string) =>
   parseTxnListParams(new URLSearchParams(q), "2026-12-12");
@@ -30,7 +34,7 @@ describe("parseTxnListParams", () => {
     expect(q.accountId).toBe("a1");
     expect(q.newestFirst).toBe(false);
     expect(q.filter).toEqual({
-      descriptionContains: "bunnings 123",
+      search: "bunnings 123",
       minAmountCents: 1000,
       maxAmountCents: 12050,
       merchantId: "m1",
@@ -54,6 +58,12 @@ describe("parseTxnListParams", () => {
     expect(parse("min=abc").problem).toMatch(/isn't an amount/);
     expect(parse("min=20&max=10").problem).toMatch(/more than/);
     expect(parse("q=a b c d e f g h i").problem).toMatch(/8 words/);
+  });
+
+  it("reaches back as far as one listing allows", () => {
+    const from = earliestFrom("2026-12-12");
+    expect(parse(`from=${from}`).problem).toBeNull();
+    expect(from).toBe("2024-12-11");
   });
 
   it("ignores a malformed date rather than refusing", () => {

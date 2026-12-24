@@ -5970,18 +5970,25 @@ impl db::Handler for Handler {
         self.get_records_consistent("household_receipt", ids).await
     }
 
+    async fn list_household_receipts_by_instance(
+        &self,
+        instance_id: &str,
+    ) -> db::Result<Vec<db::HouseholdReceipt>> {
+        query_all("list_household_receipts_by_instance", || {
+            self.client
+                .query()
+                .table_name(self.table_name("household_receipt"))
+                .index_name("instance_id-index")
+                .key_condition_expression("instance_id = :i")
+                .expression_attribute_values(":i", AttributeValue::S(instance_id.to_string()))
+        })
+        .await
+    }
+
     async fn list_household_receipt_txn_ids(&self, instance_id: &str) -> db::Result<Vec<String>> {
-        let receipts: Vec<db::HouseholdReceipt> =
-            query_all("list_household_receipt_txn_ids", || {
-                self.client
-                    .query()
-                    .table_name(self.table_name("household_receipt"))
-                    .index_name("instance_id-index")
-                    .key_condition_expression("instance_id = :i")
-                    .expression_attribute_values(":i", AttributeValue::S(instance_id.to_string()))
-            })
-            .await?;
-        Ok(receipts
+        Ok(self
+            .list_household_receipts_by_instance(instance_id)
+            .await?
             .into_iter()
             .filter(|r| r.removed_at.is_none())
             .map(|r| r.txn_id)
