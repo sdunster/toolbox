@@ -13,6 +13,16 @@ pub struct PageRequest {
     pub after: Option<String>,
 }
 
+/// [`PageRequest`] for a list that can also be read from its end: the last
+/// `last` rows, before the row whose cursor is `before`.
+#[derive(Clone, Debug, Default)]
+pub struct TwoWayPageRequest {
+    pub first: Option<i32>,
+    pub last: Option<i32>,
+    pub after: Option<String>,
+    pub before: Option<String>,
+}
+
 /// One page of rows, in order, each with the cursor that resumes after it.
 #[derive(Clone, Debug)]
 pub struct Page<T> {
@@ -26,16 +36,38 @@ impl<T> Page<T> {
     /// one more than `page_size` means there is a next page. `has_after` is
     /// whether the request had a cursor.
     pub fn new(
-        mut rows: Vec<T>,
+        rows: Vec<T>,
         page_size: usize,
         has_after: bool,
         cursor: impl Fn(&T) -> String,
     ) -> Self {
-        let has_next_page = rows.len() > page_size;
+        Self::two_way(rows, page_size, false, has_after, false, cursor)
+    }
+
+    /// [`Self::new`] for a [`TwoWayPageRequest`]. In last mode the store is
+    /// asked for the rows in reverse, so they are put back in order here, and
+    /// the extra one means there is a *previous* page.
+    pub fn two_way(
+        mut rows: Vec<T>,
+        page_size: usize,
+        is_last_mode: bool,
+        has_after: bool,
+        has_before: bool,
+        cursor: impl Fn(&T) -> String,
+    ) -> Self {
+        let fetched_extra = rows.len() > page_size;
         rows.truncate(page_size);
+        if is_last_mode {
+            rows.reverse();
+        }
+        let (has_previous_page, has_next_page) = if is_last_mode {
+            (fetched_extra || has_after, has_before)
+        } else {
+            (has_after, fetched_extra)
+        };
         Self {
             rows: rows.into_iter().map(|row| (cursor(&row), row)).collect(),
-            has_previous_page: has_after,
+            has_previous_page,
             has_next_page,
         }
     }

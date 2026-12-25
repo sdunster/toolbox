@@ -41,6 +41,7 @@ pub mod sesmail;
 pub mod sqsqueue;
 pub mod staff_notify;
 pub mod storage;
+pub mod support;
 pub mod suppression;
 pub mod telemetry;
 pub mod ticket_delivery;

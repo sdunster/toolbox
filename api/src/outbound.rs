@@ -2,8 +2,8 @@
 //!
 //! Mirrors [`crate::inbound::routing`]'s split: this module decides *what*
 //! goes on the wire (headers, body, envelope recipients), and
-//! [`crate::graphql::mutations`] is the only caller that touches the
-//! database or the [`crate::mail::Handler`] trait. [`sesmail`](crate::sesmail)
+//! its callers ([`crate::support::service`], `inbound::pipeline`) are what
+//! touch the database and the [`crate::mail::Handler`] trait. [`sesmail`](crate::sesmail)
 //! and [`mockmail`](crate::mockmail) each get handed a [`BuiltMessage`] and
 //! never construct MIME themselves.
 //!
@@ -68,7 +68,7 @@ pub struct BuiltMessage {
 ///
 /// Not literally "the last row by `created_at`": an internal note never has
 /// one (notes aren't emailed), and neither does a reply whose send failed
-/// (see `graphql::mutations::reply_to_ticket`'s doc comment for why that row
+/// (see `support::service::tickets::reply`'s doc comment for why that row
 /// is still persisted). Skipping those and chaining from the last message
 /// that *is* actually part of the RFC 5322 thread is what keeps the chain
 /// unbroken across either case.
@@ -145,9 +145,9 @@ pub fn reply_to_address(from_address: &str, ticket_id: &str, reply_token: &str) 
 /// exclude our own addresses from `To`/`Cc` so a ticket can never mail
 /// itself into a loop, however it ended up on the requester/CC list.
 ///
-/// `pub(crate)`, not private: `graphql::mutations::submit_verified_ticket`
+/// `pub(crate)`, not private: `support::service::submit::submit_verified`
 /// reuses this to reject a caller-supplied `to`/`cc` address that is itself
-/// one of the instance's own inbound addresses — see that mutation's doc
+/// one of the instance's own inbound addresses — see its doc
 /// comment for why silently filtering it (the way [`build_outbound`] does
 /// for `To`/`Cc`) would be the wrong behaviour there.
 pub(crate) fn is_own_address(addresses: &[db::InboundAddress], candidate: &str) -> bool {
@@ -205,7 +205,7 @@ pub fn tag_subject(slug: &str, number: u64, subject: &str) -> String {
 }
 
 /// Body text for the acknowledgement `submitTicket` sends the requester —
-/// see `graphql::mutations::submit_ticket`. A constant, not a template: the
+/// see `support::service::submit::submit`. A constant, not a template: the
 /// copy is deliberately short and generic (no per-instance customization in
 /// v1), so there is exactly one string to keep in sync with what the public
 /// submit form itself tells the requester happens next.

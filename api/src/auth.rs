@@ -149,6 +149,16 @@ const SUBMIT_TOKEN_STATE_KIND: &str = "submit_token";
 /// both directions.
 pub const SUBMIT_CODE_STATE_KIND: &str = "submit_code";
 
+/// One emailed code per address per this many seconds, for signing in and for
+/// the public submit form alike — cheap anti-spam, independent of a code's own
+/// 10-minute validity.
+pub(crate) const LOGIN_CODE_RATE_LIMIT_S: u64 = 30;
+/// An emailed code is burned (deleted, forcing a fresh request) after this many
+/// wrong guesses.
+pub(crate) const LOGIN_CODE_MAX_ATTEMPTS: u64 = 5;
+/// Decimal digits in an emailed code.
+pub(crate) const LOGIN_CODE_DIGITS: u32 = 6;
+
 /// Deterministic `ephemeral_state` id for a submit code, scoped to
 /// `(instance_id, email)` — not just `email` the way `login_code` is keyed,
 /// because a requester may hold an outstanding code for more than one public
@@ -339,7 +349,7 @@ pub async fn issue_user_token<A: App + HasDb>(app: &A, user_id: &str) -> anyhow:
 /// Mint a fresh `mta_{id}.{secret}` integration token for `instance_id` and
 /// persist its row, returning both the created [`db::ApiToken`] and the full
 /// secret — the only time it ever exists in full. `createApiToken`
-/// (`graphql::mutations`) hands the secret straight back to the caller and
+/// (`support::service::settings`) hands the secret straight back to the caller and
 /// keeps nothing.
 ///
 /// The id is minted *here*, before the row is written, specifically so it

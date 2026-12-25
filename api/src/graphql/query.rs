@@ -11,14 +11,13 @@ use async_graphql::connection::{Connection, EmptyFields};
 use async_graphql::dataloader::DataLoader;
 use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
-use crate::access::is_member;
 use crate::app::{App, HasDb, HasStorage};
 use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::prelude::*;
 use crate::error::ApiError;
 use crate::storage::Handler as _;
-use crate::ticket_search::{self, TicketSearch};
+use crate::support::service::{broadcasts, settings as support_settings, submit, tickets};
 
 use super::auth::{AuthGuard, AuthRequirement, actor};
 use super::dataloader::DatabaseLoader;
@@ -41,13 +40,13 @@ use super::household_portfolio::{
 use super::household_receipts::{
     self as hr, HouseholdReceipt, HouseholdReceiptFile, HouseholdReceiptItemMatches,
 };
-use super::pagination::{build_connection, connection, pagination_args};
+use super::pagination::connection;
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
 use crate::finance::service::{
     clients, credit_notes, expenses, invoices, items, projects, reports, settings,
 };
 use crate::finance::{self, money, report, vehicle};
-use crate::page::PageRequest;
+use crate::page::{PageRequest, TwoWayPageRequest};
 
 /// Metadata for a stored passkey credential — never the credential itself (no
 /// private key material, no raw `passkey_json`).
@@ -573,11 +572,8 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
     )]
     async fn inbound_addresses(&self, ctx: &Context<'_>) -> Result<Vec<InboundAddressInfo>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let addrs = app
-            .db()
-            .list_inbound_addresses_by_instance(&self.rec.id)
-            .await?;
-        Ok(addrs.into_iter().map(InboundAddressInfo::from).collect())
+        let rows = support_settings::inbound_addresses(&**app, actor(ctx), &self.rec.id).await?;
+        Ok(rows.into_iter().map(InboundAddressInfo::from).collect())
     }
 
     /// Every member of this instance and their role. Readable by any member
@@ -623,9 +619,8 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
     )]
     async fn api_tokens(&self, ctx: &Context<'_>) -> Result<Vec<ApiTokenInfo<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let mut tokens = app.db().list_api_tokens_by_instance(&self.rec.id).await?;
-        tokens.sort_by_key(|t| t.created_at);
-        Ok(tokens.into_iter().map(ApiTokenInfo::new).collect())
+        let rows = support_settings::api_tokens(&**app, actor(ctx), &self.rec.id).await?;
+        Ok(rows.into_iter().map(ApiTokenInfo::new).collect())
     }
 
     /// This instance's broadcasts, newest first (at most `first`, default
@@ -640,10 +635,7 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
         #[graphql(default = 25)] first: i32,
     ) -> Result<Vec<Broadcast<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let rows = app
-            .db()
-            .list_broadcasts(&self.rec.id, first.clamp(0, 100))
-            .await?;
+        let rows = broadcasts::list(&**app, actor(ctx), &self.rec.id, first).await?;
         Ok(rows.into_iter().map(Broadcast::new).collect())
     }
 
@@ -653,12 +645,8 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(self.rec.id.clone()))")]
     async fn broadcast(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Broadcast<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        Ok(app
-            .db()
-            .get_broadcast_consistent(id.as_str())
-            .await?
-            .filter(|b| b.instance_id == self.rec.id)
-            .map(Broadcast::new))
+        let row = broadcasts::get(&**app, actor(ctx), &self.rec.id, id.as_str()).await?;
+        Ok(row.map(Broadcast::new))
     }
 
     /// The domains a broadcast from this instance may be sent from — the
@@ -667,15 +655,8 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
     /// instance.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(self.rec.id.clone()))")]
     async fn broadcast_from_domains(&self, ctx: &Context<'_>) -> Result<Vec<String>> {
-        if self.rec.kind != db::InstanceKind::Support {
-            return Ok(Vec::new());
-        }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let addresses = app
-            .db()
-            .list_inbound_addresses_by_instance(&self.rec.id)
-            .await?;
-        Ok(crate::broadcast::instance_mail_domains(&addresses))
+        broadcasts::from_domains(&**app, actor(ctx), &self.rec).await
     }
 
     /// Saved From name + address pairs to pick from when drafting a
@@ -683,16 +664,9 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
     /// Owner-only, like [`Self::broadcasts`]; empty for a finance
     /// instance.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(self.rec.id.clone()))")]
-    async fn broadcast_senders(&self) -> Vec<BroadcastSender> {
-        if self.rec.kind != db::InstanceKind::Support {
-            return Vec::new();
-        }
-        self.rec
-            .broadcast_senders
-            .iter()
-            .cloned()
-            .map(BroadcastSender::from)
-            .collect()
+    async fn broadcast_senders(&self, ctx: &Context<'_>) -> Result<Vec<BroadcastSender>> {
+        let rows = broadcasts::senders(actor(ctx), &self.rec)?;
+        Ok(rows.into_iter().map(BroadcastSender::from).collect())
     }
 }
 
@@ -897,6 +871,33 @@ pub struct SaveBroadcastDraftInput {
     pub asset_urls: Vec<BroadcastAssetUrlInput>,
     #[graphql(default)]
     pub recipients: Vec<String>,
+}
+
+impl From<SendBroadcastInput> for broadcasts::BroadcastInput {
+    fn from(i: SendBroadcastInput) -> Self {
+        Self {
+            from_address: i.from_address,
+            from_name: i.from_name,
+            subject: i.subject,
+            body: i.body,
+            recipients: i.recipients,
+        }
+    }
+}
+
+impl From<SaveBroadcastDraftInput> for broadcasts::DraftInput {
+    fn from(i: SaveBroadcastDraftInput) -> Self {
+        Self {
+            id: i.id.map(|id| id.to_string()),
+            from_address: i.from_address,
+            from_name: i.from_name,
+            subject: i.subject,
+            body: i.body,
+            html: i.html,
+            asset_urls: i.asset_urls.into_iter().map(|a| (a.path, a.url)).collect(),
+            recipients: i.recipients,
+        }
+    }
 }
 
 /// One relative image path in a draft's HTML (`images/logo.png`) and the
@@ -1206,46 +1207,26 @@ impl<A: App + HasDb + Send + Sync + 'static> CreatedApiToken<A> {
 /// One of the caller's own memberships: which instance, and their role in it.
 /// Backs `User.memberships` (i.e. `me.memberships`), which `adminUser` also
 /// reuses for a superuser looking up someone else's memberships — see that
-/// field's doc comment. `user_id` is carried alongside `instance`/`role`
-/// purely so [`Self::notification_settings`] can enforce its self-only
-/// guard without a second DB round trip; `settings` is loaded once here
-/// (from the same `db::Membership` row `role` already came from) rather
-/// than re-fetched by that resolver.
+/// field's doc comment. Holds the whole membership row, so
+/// [`Self::notification_settings`] needs no second read.
 #[derive(Debug, PartialEq)]
 pub struct MembershipInfo<A: App + HasDb + Send + Sync> {
-    user_id: String,
+    rec: db::Membership,
     instance: Instance<A>,
-    role: MembershipRoleType,
-    settings: db::NotificationSettings,
 }
 
 impl<A: App + HasDb + Send + Sync> MembershipInfo<A> {
-    /// Construct directly from already-loaded parts — used by
-    /// `graphql::mutations::update_notification_settings`, which builds its
-    /// response from the membership row it just patched rather than a fresh
-    /// `User.memberships` read.
-    pub fn new(
-        user_id: String,
-        instance: Instance<A>,
-        role: MembershipRoleType,
-        settings: db::NotificationSettings,
-    ) -> Self {
-        Self {
-            user_id,
-            instance,
-            role,
-            settings,
-        }
+    /// A membership row with its instance, both already read.
+    pub fn new(rec: db::Membership, instance: Instance<A>) -> Self {
+        Self { rec, instance }
     }
 }
 
 impl<A: App + HasDb + Send + Sync> Clone for MembershipInfo<A> {
     fn clone(&self) -> Self {
         Self {
-            user_id: self.user_id.clone(),
+            rec: self.rec.clone(),
             instance: self.instance.clone(),
-            role: self.role,
-            settings: self.settings,
         }
     }
 }
@@ -1256,7 +1237,7 @@ impl<A: App + HasDb + Send + Sync + 'static> MembershipInfo<A> {
         &self.instance
     }
     async fn role(&self) -> MembershipRoleType {
-        self.role
+        self.rec.role.into()
     }
 
     /// This member's own staff-notification preferences for this instance.
@@ -1271,13 +1252,7 @@ impl<A: App + HasDb + Send + Sync + 'static> MembershipInfo<A> {
     /// empty list.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn notification_settings(&self, ctx: &Context<'_>) -> Result<NotificationSettingsInfo> {
-        let user = actor(ctx).require_user()?;
-        if user.id != self.user_id {
-            return Err(
-                ApiError::forbidden("Cannot view another member's notification settings").into(),
-            );
-        }
-        Ok(self.settings.into())
+        Ok(support_settings::notification_settings(actor(ctx), &self.rec)?.into())
     }
 }
 
@@ -1427,12 +1402,8 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
             .into_iter()
             .zip(instances)
             .filter_map(|(m, inst)| {
-                inst.filter(|i| !i.deleted).map(|i| MembershipInfo {
-                    user_id: m.user_id.clone(),
-                    instance: Instance::new(i),
-                    role: m.role.into(),
-                    settings: m.notification_settings,
-                })
+                inst.filter(|i| !i.deleted)
+                    .map(|i| MembershipInfo::new(m, Instance::new(i)))
             })
             .collect())
     }
@@ -1484,13 +1455,13 @@ pub enum TicketStatusFilterType {
 }
 
 impl TicketStatusFilterType {
-    /// The listing of every ticket with this status, whoever has it.
-    fn list_filter(self) -> db::TicketListFilter {
+    /// The status to list; `None` for every ticket that isn't deleted.
+    fn status(self) -> Option<db::TicketStatus> {
         match self {
-            Self::Open => db::TicketListFilter::Status(db::TicketStatus::Open),
-            Self::Closed => db::TicketListFilter::Status(db::TicketStatus::Closed),
-            Self::All => db::TicketListFilter::Visible,
-            Self::Deleted => db::TicketListFilter::Status(db::TicketStatus::Deleted),
+            Self::Open => Some(db::TicketStatus::Open),
+            Self::Closed => Some(db::TicketStatus::Closed),
+            Self::All => None,
+            Self::Deleted => Some(db::TicketStatus::Deleted),
         }
     }
 }
@@ -1882,28 +1853,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> Ticket<A> {
     /// notices skip these. Members only (`FORBIDDEN` otherwise): it's for
     /// the agent deciding who to contact, not for a requester's view.
     async fn undeliverable_emails(&self, ctx: &Context<'_>) -> Result<Vec<UndeliverableEmail>> {
-        match ctx.data_opt::<AuthInfo>() {
-            Some(AuthInfo::User { memberships, .. })
-                if is_member(memberships, &self.rec.instance_id) => {}
-            _ => {
-                return Err(ApiError::forbidden("Not a member of this ticket's instance").into());
-            }
-        }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let emails: Vec<String> = self
-            .rec
-            .requester_emails
-            .iter()
-            .chain(&self.rec.cc_emails)
-            .cloned()
-            .collect();
-        Ok(
-            crate::suppression::find_suppressed(&**app, &emails, "Ticket.undeliverableEmails")
-                .await
-                .into_iter()
-                .map(UndeliverableEmail::from)
-                .collect(),
-        )
+        let rows = tickets::undeliverable_emails(&**app, actor(ctx), &self.rec).await?;
+        Ok(rows.into_iter().map(UndeliverableEmail::from).collect())
     }
     async fn assignee_user_id(&self) -> Option<ID> {
         self.rec.assignee_user_id.clone().map(ID)
@@ -1949,37 +1901,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> Ticket<A> {
     /// `FORBIDDEN`, not a filtered (possibly empty) list — this field must
     /// not become a way to probe whether a ticket id exists.
     async fn messages(&self, ctx: &Context<'_>) -> Result<Vec<TicketMessage<A>>> {
-        let show_notes = match ctx.data_opt::<AuthInfo>() {
-            Some(AuthInfo::User { memberships, .. }) => {
-                if !is_member(memberships, &self.rec.instance_id) {
-                    return Err(
-                        ApiError::forbidden("Not a member of this ticket's instance").into(),
-                    );
-                }
-                true
-            }
-            Some(AuthInfo::Requester { email, instance_id }) => {
-                if instance_id != &self.rec.instance_id
-                    || !self.rec.requester_emails.iter().any(|e| e == email)
-                {
-                    return Err(ApiError::forbidden("Not authorized to view this ticket").into());
-                }
-                false
-            }
-            // An integration token authorises `submitVerifiedTicket` alone —
-            // it has no business reading a thread back, notes or otherwise.
-            Some(AuthInfo::ApiToken { .. }) => {
-                return Err(ApiError::forbidden("Must be authenticated").into());
-            }
-            None => return Err(ApiError::forbidden("Must be authenticated").into()),
-        };
         let app = ctx.data_unchecked::<Arc<A>>();
-        let msgs = app.db().list_ticket_messages(&self.rec.id).await?;
-        Ok(msgs
-            .into_iter()
-            .filter(|m| show_notes || m.kind != db::TicketMessageKind::Note)
-            .map(TicketMessage::new)
-            .collect())
+        let rows = tickets::messages(&**app, actor(ctx), &self.rec).await?;
+        Ok(rows.into_iter().map(TicketMessage::new).collect())
     }
 }
 
@@ -3165,35 +3089,6 @@ impl From<expenses::VehicleKmSummary> for VehicleKmSummary {
     }
 }
 
-/// Default/max page size for `tickets`, matching seslogin's periods
-/// convention (small default so a queue page render stays cheap; a generous
-/// but bounded max so a client can't force an unbounded scan).
-const DEFAULT_TICKET_PAGE_SIZE: usize = 25;
-const MAX_TICKET_PAGE_SIZE: usize = 100;
-
-/// `{last_activity_at}:{id}` — see `db::TicketCursor`'s doc comment. Mirrors
-/// seslogin's `encode_period_cursor`.
-fn encode_ticket_cursor(t: &db::Ticket) -> String {
-    format!("{}:{}", t.last_activity_at, t.id)
-}
-
-fn decode_ticket_cursor(cursor: &str) -> Result<db::TicketCursor> {
-    let mut parts = cursor.splitn(2, ':');
-    let last_activity_at = parts
-        .next()
-        .ok_or_else(|| anyhow!("Invalid cursor"))?
-        .parse::<u64>()
-        .map_err(|_| anyhow!("Invalid cursor"))?;
-    let id = parts.next().ok_or_else(|| anyhow!("Invalid cursor"))?;
-    if id.is_empty() {
-        return Err(anyhow!("Invalid cursor"));
-    }
-    Ok(db::TicketCursor {
-        last_activity_at,
-        id: id.to_string(),
-    })
-}
-
 /// A user's "connected AI app" — an authorized OAuth client. Never exposes the
 /// token hashes or the (self-claimed, DCR-issued) `client_id`; the redirect
 /// host is what actually identifies the client to a viewer, same reasoning as
@@ -3390,14 +3285,8 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// comment for why nothing else about a tenant may leak here.
     async fn public_instances(&self, ctx: &Context<'_>) -> Result<Vec<PublicInstance>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instances = app.db().list_instances().await?;
-        Ok(instances
-            .into_iter()
-            .filter(|i| {
-                i.public_submission_enabled && !i.deleted && i.kind == db::InstanceKind::Support
-            })
-            .map(PublicInstance::from)
-            .collect())
+        let rows = submit::public_instances(&**app).await?;
+        Ok(rows.into_iter().map(PublicInstance::from).collect())
     }
 
     /// One of the four ticket listing views, as a Relay connection ordered
@@ -3425,56 +3314,19 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         first: Option<i32>,
         last: Option<i32>,
     ) -> Result<Connection<String, Ticket<A>, EmptyFields, EmptyFields>> {
-        let user = actor(ctx).require_user()?;
-        if status == TicketStatusFilterType::Deleted && !user.is_owner(instance_id.as_str()) {
-            return Err(ApiError::forbidden("Only an owner can list deleted tickets").into());
-        }
-
-        let after_cursor = after.as_deref().map(decode_ticket_cursor).transpose()?;
-        let before_cursor = before.as_deref().map(decode_ticket_cursor).transpose()?;
-        let has_after = after_cursor.is_some();
-        let has_before = before_cursor.is_some();
-        let (page_size, is_last_mode) =
-            pagination_args(first, last, DEFAULT_TICKET_PAGE_SIZE, MAX_TICKET_PAGE_SIZE)?;
-        let fetch_limit = i32::try_from(page_size.saturating_add(1))
-            .map_err(|_| anyhow!("Requested page is too large"))?;
-
-        let filter = match &assigned_to {
-            Some(uid) => db::TicketListFilter::AssignedTo {
-                user_id: uid.to_string(),
-                status: match status {
-                    TicketStatusFilterType::Open => Some(db::TicketStatus::Open),
-                    TicketStatusFilterType::Closed => Some(db::TicketStatus::Closed),
-                    TicketStatusFilterType::All => None,
-                    TicketStatusFilterType::Deleted => Some(db::TicketStatus::Deleted),
-                },
-            },
-            None => status.list_filter(),
-        };
-
         let app = ctx.data_unchecked::<Arc<A>>();
-        let items = app
-            .db()
-            .list_tickets(
-                instance_id.as_str(),
-                filter,
-                db::ListTicketsPage {
-                    after: after_cursor,
-                    before: before_cursor,
-                    limit: fetch_limit,
-                    descending: !is_last_mode,
-                },
-            )
-            .await?;
-
-        Ok(build_connection(
-            items,
-            page_size,
-            is_last_mode,
-            has_after,
-            has_before,
-            |t| (encode_ticket_cursor(t), Ticket::new(t.clone())),
-        ))
+        let input = tickets::ListTicketsInput {
+            status: status.status(),
+            assigned_to: assigned_to.map(|id| id.to_string()),
+            page: TwoWayPageRequest {
+                first,
+                last,
+                after,
+                before,
+            },
+        };
+        let page = tickets::list(&**app, actor(ctx), instance_id.as_str(), input).await?;
+        Ok(connection(page, Ticket::new))
     }
 
     /// Find tickets by number (`42`, `#42`, `[#acme-42]`), subject, or
@@ -3491,40 +3343,20 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         query: String,
         #[graphql(default_with = "TicketStatusFilterType::All")] status: TicketStatusFilterType,
     ) -> Result<TicketSearchResult<A>> {
-        let user = actor(ctx).require_user()?;
-        if status == TicketStatusFilterType::Deleted && !user.is_owner(instance_id.as_str()) {
-            return Err(ApiError::forbidden("Only an owner can search deleted tickets").into());
-        }
-        let search = TicketSearch::parse(&query).map_err(|e| anyhow!(e))?;
-
         let app = ctx.data_unchecked::<Arc<A>>();
-        let mut tickets = app
-            .db()
-            .list_tickets(
-                instance_id.as_str(),
-                status.list_filter(),
-                db::ListTicketsPage {
-                    after: None,
-                    before: None,
-                    // One more than is searched, to know whether there are more.
-                    limit: ticket_search::MAX_SEARCHED as i32 + 1,
-                    descending: true,
-                },
-            )
-            .await?;
-        let complete = tickets.len() <= ticket_search::MAX_SEARCHED;
-        tickets.truncate(ticket_search::MAX_SEARCHED);
-        let searched_count = tickets.len();
-        tickets.retain(|t| search.matches(t));
+        let found = tickets::search(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            &query,
+            status.status(),
+        )
+        .await?;
         Ok(TicketSearchResult {
-            match_count: tickets.len(),
-            tickets: tickets
-                .into_iter()
-                .take(ticket_search::MAX_RESULTS)
-                .map(Ticket::new)
-                .collect(),
-            searched_count,
-            complete,
+            tickets: found.tickets.into_iter().map(Ticket::new).collect(),
+            match_count: found.match_count,
+            searched_count: found.searched_count,
+            complete: found.complete,
         })
     }
 
@@ -3538,30 +3370,8 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn ticket(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Ticket<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let Some(rec) = app
-            .db()
-            .get_tickets(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        let visible = match ctx.data_opt::<AuthInfo>() {
-            Some(AuthInfo::User { memberships, .. }) => is_member(memberships, &rec.instance_id),
-            Some(AuthInfo::Requester { email, instance_id }) => {
-                instance_id == &rec.instance_id && rec.requester_emails.iter().any(|e| e == email)
-            }
-            // Never visible to an integration token — see `messages`'s
-            // matching arm above.
-            Some(AuthInfo::ApiToken { .. }) => false,
-            None => false,
-        };
-        if !visible {
-            return Ok(None);
-        }
-        Ok(Some(Ticket::new(rec)))
+        let row = tickets::get(&**app, actor(ctx), id.as_str()).await?;
+        Ok(row.map(Ticket::new))
     }
 
     /// Every project for a finance instance, sorted by name
@@ -4607,64 +4417,5 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
             .next()
             .flatten();
         Ok(rec.map(User::new))
-    }
-}
-
-#[cfg(test)]
-mod ticket_cursor_tests {
-    use super::*;
-
-    #[test]
-    fn ticket_cursor_round_trips() {
-        let t = db::Ticket {
-            id: "tick0000001".into(),
-            instance_id: "inst1".into(),
-            number: 7,
-            subject: "Help".into(),
-            status: db::TicketStatus::Open,
-            requester_emails: vec!["a@example.com".into()],
-            cc_emails: vec![],
-            assignee_user_id: None,
-            reply_token: "0123456789abcdef".into(),
-            created_at: 1_000,
-            updated_at: 1_000,
-            last_activity_at: 1_234_567,
-            has_attachments: false,
-        };
-        let cursor = encode_ticket_cursor(&t);
-        assert_eq!(cursor, "1234567:tick0000001");
-        let decoded = decode_ticket_cursor(&cursor).unwrap();
-        assert_eq!(decoded.last_activity_at, 1_234_567);
-        assert_eq!(decoded.id, "tick0000001");
-    }
-
-    #[test]
-    fn decode_ticket_cursor_rejects_missing_separator() {
-        assert!(decode_ticket_cursor("nosep").is_err());
-    }
-
-    #[test]
-    fn decode_ticket_cursor_rejects_non_numeric_timestamp() {
-        assert!(decode_ticket_cursor("notanumber:tick1").is_err());
-    }
-
-    #[test]
-    fn decode_ticket_cursor_rejects_empty_id() {
-        assert!(decode_ticket_cursor("1234567:").is_err());
-    }
-
-    #[test]
-    fn decode_ticket_cursor_rejects_empty_string() {
-        assert!(decode_ticket_cursor("").is_err());
-    }
-
-    #[test]
-    fn decode_ticket_cursor_accepts_an_id_containing_a_colon() {
-        // splitn(2, ':') means only the first colon splits — an id (unlikely
-        // in practice, since ids are nanoids, but not schema-forbidden)
-        // containing a colon must not truncate.
-        let decoded = decode_ticket_cursor("42:abc:def").unwrap();
-        assert_eq!(decoded.last_activity_at, 42);
-        assert_eq!(decoded.id, "abc:def");
     }
 }

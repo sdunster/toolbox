@@ -1,10 +1,8 @@
-//! `MutationRoot`: email-code login, opaque token issuance/revocation,
-//! passkeys, and instance-scoped API token management. Ported from
-//! seslogin's `graphql/mutations.rs` (the auth block around its lines
-//! 360-570, and the passkey block around 2146-2560), trimmed to Toolbox's
-//! principals — no kiosk sessions. `createApiToken`/`updateApiToken`/
-//! `deleteApiToken` below are a later addition (see `auth::AuthInfo::ApiToken`'s
-//! doc comment) with no seslogin equivalent to port from.
+//! `MutationRoot`. Finance and support mutations only convert their input and
+//! call their product's `service`; signing in, passkeys, users, instances,
+//! members and OAuth are still implemented here. The sign-in and passkey
+//! blocks were ported from seslogin's `graphql/mutations.rs`, trimmed to
+//! Toolbox's principals — no kiosk sessions.
 
 use std::sync::Arc;
 
@@ -14,11 +12,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tracing::{info, warn};
 
-use crate::access::{ApiToken, Requester};
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
-use crate::auth::{self, AuthInfo};
-use crate::broadcast;
-use crate::broadcast_send;
+use crate::auth::{
+    self, AuthInfo, LOGIN_CODE_DIGITS, LOGIN_CODE_MAX_ATTEMPTS, LOGIN_CODE_RATE_LIMIT_S,
+};
 use crate::db;
 use crate::db::prelude::*;
 use crate::error::ApiError;
@@ -26,13 +23,8 @@ use crate::finance::service::{
     clients, credit_notes, documents, expenses, invoices, items, payments, projects, reports,
     settings,
 };
-use crate::inbound::{attachments, routing};
 use crate::mail::Handler as _;
-use crate::outbound;
-use crate::recipients::{normalize_ticket_email, normalize_verified_recipients};
-use crate::staff_notify::{self, Actor, StaffEvent};
-use crate::storage::Handler as _;
-use crate::suppression;
+use crate::support::service::{broadcasts, settings as support_settings, submit, tickets};
 
 use super::auth::{AuthGuard, AuthRequirement, actor};
 use super::finance::{
@@ -63,22 +55,10 @@ use super::query::{
     Ticket, TicketMessage, TicketStatusType, UpdateProjectInput, User,
 };
 
-/// One code per address per this many seconds — cheap anti-spam for
-/// `requestAuthCode`, independent of the code's own 10-minute validity.
-const LOGIN_CODE_RATE_LIMIT_S: u64 = 30;
-/// A code is burned (deleted, forcing a fresh `requestAuthCode`) after this many
-/// wrong guesses.
-const LOGIN_CODE_MAX_ATTEMPTS: u64 = 5;
-/// Decimal digits in a login code.
-const LOGIN_CODE_DIGITS: u32 = 6;
 /// Passkeys a single user may register. Matches seslogin's cap; re-checked after
 /// the WebAuthn ceremony completes (see `finish_passkey_registration`) to close
 /// the race between the pre-check and the write.
 const MAX_PASSKEYS_PER_USER: usize = 10;
-/// `createApiToken`/`updateApiToken`'s `name` length cap — generous for a
-/// human-chosen label ("Zendesk sync", "Partner portal"), not meant to be a
-/// meaningful constraint in practice.
-const MAX_API_TOKEN_NAME_LEN: usize = 100;
 fn sha256_hex(input: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -91,291 +71,6 @@ fn sha256_hex(input: &str) -> String {
 /// users, not to the public submit flow).
 fn require_user_id(ctx: &Context<'_>) -> Result<String> {
     Ok(actor(ctx).require_user()?.id.to_string())
-}
-
-/// The per-ticket authorization check every ticket mutation uses: fetch the
-/// ticket by id, then verify the caller is a member of *its* `instance_id`.
-///
-/// This is deliberately not "check the caller is a member of an `instanceId`
-/// argument" — these mutations take only `ticketId`, and a ticket's instance
-/// is a fact of the record, not something the caller gets to assert. Checking
-/// an `instanceId` argument instead (or trusting one, if a resolver even had
-/// one to check) would let a member of instance A act on instance B's ticket
-/// simply by passing B's ticket id; fetching the record and checking *its*
-/// `instance_id` closes that off structurally. A ticket that doesn't exist,
-/// and a ticket that exists but belongs to an instance the caller isn't a
-/// member of, are reported identically — `NOT_FOUND` — so this can't be used
-/// to probe which ticket ids exist in another instance.
-async fn require_ticket_member<A: App + HasDb + HasMail + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    ticket_id: &str,
-) -> Result<db::Ticket> {
-    let ticket = app
-        .db()
-        .get_tickets(&[ticket_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("Ticket", ticket_id))?;
-    let user = actor(ctx).require_user()?;
-    Ok(user.member_record("Ticket", ticket_id, Some(ticket), |t| &t.instance_id)?)
-}
-
-/// The per-record authorization check `updateApiToken`/`deleteApiToken` use —
-/// they take only a token `id` (never an `instanceId`), so, like
-/// [`require_ticket_member`], authorization has to happen inside the
-/// resolver body after fetching the row, not in a static `#[graphql(guard)]`.
-/// Both mutations are declared with **no** static guard at all (`Authenticated`
-/// would admit a `Requester`, which must never manage tokens), so this is the
-/// entire authorization story for both, checked in this order:
-///
-/// 1. The caller isn't an `AuthInfo::User` at all → `FORBIDDEN`, checked
-///    *before* the fetch so a non-user caller learns nothing about whether
-///    `id` exists.
-/// 2. The row doesn't exist → `NOT_FOUND`.
-/// 3. The caller is neither a superuser nor an owner of the row's
-///    `instance_id` → `NOT_FOUND` — the same "missing and unauthorized look
-///    identical" posture as [`require_ticket_member`], so this can't be used
-///    to probe which token ids exist in another instance.
-async fn require_api_token_manager<A: App + HasDb + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<db::ApiToken> {
-    let user = actor(ctx).require_user()?;
-    let token = app.db().get_api_token(id).await?;
-    Ok(user.owner_or_superuser_record("ApiToken", id, token, |t| &t.instance_id)?)
-}
-
-/// Move every validated `pending/…` key in `keys` into
-/// `attachments/{ticket_id}/{message_id}/{n}/{filename}`, returning the
-/// `db::Attachment` records to stamp onto the message row. A key that
-/// doesn't belong to `ticket.instance_id`'s pending prefix is rejected
-/// outright (`FORBIDDEN`) — see `reply_to_ticket`'s doc comment. A free
-/// function, not a method on `MutationRoot`'s `#[Object]` impl — everything
-/// in that impl block becomes a GraphQL field, which this must not.
-async fn move_attachments<A: App + HasStorage + Send + Sync>(
-    app: &A,
-    ticket: &db::Ticket,
-    message_id: &str,
-    keys: Vec<String>,
-) -> Result<Vec<db::Attachment>> {
-    let mut stored = Vec::with_capacity(keys.len());
-    for (index, key) in keys.iter().enumerate() {
-        if !attachments::is_pending_key_for_instance(key, &ticket.instance_id) {
-            return Err(ApiError::forbidden(format!(
-                "attachment key {key:?} is not a pending upload for this ticket's instance"
-            ))
-            .into());
-        }
-        let filename = key.rsplit('/').next().unwrap_or("attachment").to_string();
-        let content_type = attachments::guess_content_type(&filename).to_string();
-        let final_key = attachments::attachment_key(&ticket.id, message_id, index, &filename);
-        app.storage().move_object(key, &final_key).await?;
-        let size = app.storage().object_size(&final_key).await.unwrap_or(0);
-        stored.push(db::Attachment {
-            s3_key: final_key,
-            filename,
-            content_type,
-            size,
-        });
-    }
-    Ok(stored)
-}
-
-/// Load an instance and its inbound addresses together — the "can't build
-/// outbound mail without these" precondition every mail-sending mutation
-/// needs — logging and returning `None` on any failure rather than
-/// propagating. Only used by [`send_system_notification`]'s best-effort
-/// sends (the acknowledgement, a status notice); `reply_to_ticket` does its
-/// own non-swallowing lookup, because a reply that can't be built/sent must
-/// fail loudly (see that mutation's doc comment), not silently skip.
-async fn load_instance_and_addresses<A: App + HasDb + Send + Sync>(
-    app: &A,
-    instance_id: &str,
-    context: &str,
-) -> Option<(db::Instance, Vec<db::InboundAddress>)> {
-    let instance = match app.db().get_instances(&[instance_id]).await {
-        Ok(v) => v.into_iter().next().flatten(),
-        Err(e) => {
-            warn!("{context}: could not load instance {instance_id}: {e}");
-            return None;
-        }
-    };
-    let Some(instance) = instance else {
-        warn!("{context}: instance {instance_id} missing");
-        return None;
-    };
-    match app
-        .db()
-        .list_inbound_addresses_by_instance(&instance.id)
-        .await
-    {
-        Ok(addresses) => Some((instance, addresses)),
-        Err(e) => {
-            warn!("{context}: could not load inbound addresses for instance {instance_id}: {e}");
-            None
-        }
-    }
-}
-
-/// Build, send, and persist (as a `System` `ticket_message`) one
-/// best-effort outbound notification: the `submitTicket` acknowledgement or
-/// a `setTicketStatus` close/reopen notice. Every failure, at any stage, is
-/// logged and swallowed rather than propagated — see those two mutations'
-/// doc comments for why a notification failure must never fail a mutation
-/// whose primary effect (the ticket exists; its status changed) has already
-/// succeeded. Contrast `reply_to_ticket`, where a send failure *is*
-/// surfaced: an agent's reply is primary content, not a secondary notice.
-async fn send_system_notification<A: App + HasDb + HasMail + Send + Sync>(
-    app: &A,
-    ticket: &db::Ticket,
-    requester_emails: &[String],
-    cc_emails: &[String],
-    body: &str,
-    context: &str,
-) {
-    let Some((instance, addresses)) =
-        load_instance_and_addresses(app, &ticket.instance_id, context).await
-    else {
-        return;
-    };
-    let recipients =
-        suppression::filter_recipients(app, requester_emails, cc_emails, context).await;
-    if recipients.to.is_empty() && recipients.cc.is_empty() {
-        info!(
-            "{context}: every recipient of ticket {} is suppressed; no notification sent",
-            ticket.id
-        );
-        return;
-    }
-    let built = match outbound::build_outbound(
-        &instance,
-        &addresses,
-        ticket,
-        &recipients.to,
-        &recipients.cc,
-        body,
-        &outbound::Threading::default(),
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            warn!(
-                "{context}: could not build notification for ticket {}: {e}",
-                ticket.id
-            );
-            return;
-        }
-    };
-    let message_id = match app
-        .mail()
-        .send_raw_tagged(
-            &built.raw,
-            &built.to,
-            &built.cc,
-            &crate::ticket_delivery::send_tags(&ticket.id),
-        )
-        .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            warn!(
-                "{context}: failed to send notification for ticket {}: {e}",
-                ticket.id
-            );
-            return;
-        }
-    };
-    let msg = match app
-        .db()
-        .create_ticket_message(
-            &ticket.id,
-            db::TicketMessageKind::System,
-            None,
-            None,
-            &built.to,
-            &built.cc,
-            Some(body),
-            None,
-            None,
-            None,
-        )
-        .await
-    {
-        Ok(m) => m,
-        Err(e) => {
-            warn!(
-                "{context}: notification sent for ticket {} but could not persist the system message: {e}",
-                ticket.id
-            );
-            return;
-        }
-    };
-    if let Err(e) = app
-        .db()
-        .update_ticket_message(
-            &msg.id,
-            db::TicketMessageUpdateShape::SetRfcMessageId {
-                rfc_message_id: &message_id,
-            },
-        )
-        .await
-    {
-        warn!(
-            "{context}: could not stamp rfc_message_id on notification for ticket {}: {e}",
-            ticket.id
-        );
-    }
-}
-
-/// The shared write path behind `submitTicket` and `submitVerifiedTicket`:
-/// allocate the next per-instance ticket number, create the ticket, and
-/// store the submitter's own message as the first `ticket_message` (`kind:
-/// INBOUND`, `from_email` set, no `author_user_id` — no staff member wrote
-/// it). `requester_emails[0]` is treated as the message's `from_email`
-/// regardless of how many requesters there are — see
-/// `submit_verified_ticket`'s doc comment for why that's the right choice
-/// there too, not just for `submitTicket`'s always-exactly-one-requester
-/// case this was originally written for.
-///
-/// Deliberately stops here: sending the acknowledgement and the staff
-/// notice, and logging, differ enough between the two callers (a token id
-/// to log for one, not the other; matching `context` strings for
-/// `send_system_notification`/`notify_staff`) that folding them in here
-/// would just move the divergence inside this function instead of removing
-/// it.
-async fn open_submitted_ticket<A: App + HasDb + Send + Sync>(
-    app: &A,
-    instance: &db::Instance,
-    subject: &str,
-    body: &str,
-    requester_emails: &[String],
-    cc_emails: &[String],
-) -> Result<db::Ticket> {
-    let number = app.db().increment_ticket_counter(&instance.id).await?;
-    let ticket = app
-        .db()
-        .create_ticket(&instance.id, number, subject, requester_emails, cc_emails)
-        .await?;
-
-    app.db()
-        .create_ticket_message(
-            &ticket.id,
-            db::TicketMessageKind::Inbound,
-            None,
-            Some(&requester_emails[0]),
-            &[],
-            &[],
-            Some(body),
-            None,
-            None,
-            None,
-        )
-        .await?;
-
-    Ok(ticket)
 }
 
 pub struct MutationRoot<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync> {
@@ -412,52 +107,6 @@ struct SubmittedTicket {
     subject_tag: String,
 }
 
-/// The support instance a broadcast mutation names — `NOT_FOUND` for an
-/// finance, deleted or missing one alike, per the kind-isolation rule.
-async fn broadcast_instance<A: App + HasDb>(app: &A, instance_id: &ID) -> Result<db::Instance> {
-    Ok(app
-        .db()
-        .get_instances(&[instance_id.as_str()])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|i| !i.deleted && i.kind == db::InstanceKind::Support)
-        .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?)
-}
-
-/// Write `senders` over the list `instance` was read with — `CONFLICT` if
-/// it changed in between — and return the instance as it now stands.
-async fn save_broadcast_senders<A: App + HasDb + Send + Sync>(
-    app: &A,
-    mut instance: db::Instance,
-    senders: Vec<db::BroadcastSender>,
-) -> Result<Instance<A>> {
-    if !app
-        .db()
-        .set_broadcast_senders(&instance.id, &instance.broadcast_senders, &senders)
-        .await?
-    {
-        return Err(ApiError::conflict(
-            "Saved senders changed while you were editing them — reload and try again",
-        )
-        .into());
-    }
-    instance.broadcast_senders = senders;
-    Ok(Instance::new(instance))
-}
-
-/// Most test addresses one `sendBroadcastTest` may mail.
-const MAX_BROADCAST_TEST_RECIPIENTS: usize = 5;
-
-/// Image types an HTML broadcast may host (`createBroadcastAssetUpload`).
-/// No SVG: most mail clients refuse it, and served from the web app's own
-/// origin it could run script.
-const BROADCAST_ASSET_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
-
-/// Largest image `createBroadcastAssetUpload` will presign.
-const MAX_BROADCAST_ASSET_BYTES: i64 = 5 * 1024 * 1024;
-
 /// `createBroadcastAssetUpload`'s result: PUT the file's bytes to
 /// `uploadUrl` (with the same `Content-Type`, and exactly the declared
 /// size), then reference it as `url` — its permanent public address.
@@ -465,105 +114,6 @@ const MAX_BROADCAST_ASSET_BYTES: i64 = 5 * 1024 * 1024;
 struct BroadcastAssetUpload {
     upload_url: String,
     url: String,
-}
-
-/// A draft broadcast of `instance` — `NOT_FOUND` for a missing one or
-/// another instance's, `CONFLICT` once it has been sent.
-async fn broadcast_draft<A: HasDb + Sync>(
-    app: &A,
-    instance: &db::Instance,
-    broadcast_id: &ID,
-) -> Result<db::Broadcast> {
-    let rec = app
-        .db()
-        .get_broadcast_consistent(broadcast_id.as_str())
-        .await?
-        .filter(|b| b.instance_id == instance.id)
-        .ok_or_else(|| ApiError::not_found("Broadcast", broadcast_id.as_str()))?;
-    if !rec.draft {
-        return Err(ApiError::conflict("This broadcast has already been sent").into());
-    }
-    Ok(rec)
-}
-
-/// Re-validate a stored draft for `purpose`, against the instance as it is
-/// now (its domains may have changed since the draft was saved).
-fn validate_draft(
-    rec: &db::Broadcast,
-    purpose: broadcast::Purpose,
-    instance: &db::Instance,
-    addresses: &[db::InboundAddress],
-) -> Result<broadcast::ValidBroadcast> {
-    let recipients: Vec<String> = rec.recipients.iter().map(|r| r.email.clone()).collect();
-    let no_assets = std::collections::HashMap::new();
-    broadcast::validate(
-        broadcast::BroadcastInput {
-            from_address: &rec.from_address,
-            from_name: Some(&rec.from_name),
-            subject: &rec.subject,
-            body: &rec.body_text,
-            html: rec.body_html.as_deref(),
-            asset_urls: &no_assets,
-            recipients: &recipients,
-        },
-        purpose,
-        instance,
-        addresses,
-    )
-}
-
-/// Every recipient `pending`, except an address on the suppression list (a
-/// past hard bounce or complaint), recorded `suppressed` and never sent —
-/// like every other instance-mail send skips them. Fails open — see
-/// `crate::suppression`. Each batch checks again before it sends.
-async fn broadcast_recipients<A: HasDb + Sync>(
-    app: &A,
-    emails: &[String],
-    context: &str,
-) -> Vec<db::BroadcastRecipient> {
-    let suppressed: std::collections::HashMap<String, String> =
-        suppression::find_suppressed(app, emails, context)
-            .await
-            .into_iter()
-            .map(|s| (s.email.clone(), suppression::describe(&s)))
-            .collect();
-    emails
-        .iter()
-        .map(|email| match suppressed.get(email) {
-            Some(why) => db::BroadcastRecipient {
-                send_status: db::BroadcastSendStatus::Suppressed,
-                error: Some(why.clone()),
-                ..db::BroadcastRecipient::pending(email)
-            },
-            None => db::BroadcastRecipient::pending(email),
-        })
-        .collect()
-}
-
-/// Queue a written broadcast's first batch. If that fails, every pending
-/// recipient is recorded `failed` and the broadcast finished, and the
-/// mutation fails — nothing has been sent.
-async fn queue_broadcast<A: HasDb + HasQueue + Sync>(app: &A, rec: &db::Broadcast) -> Result<()> {
-    if let Err(e) = broadcast_send::start(app, &rec.id).await {
-        warn!(broadcast_id = rec.id, "could not queue broadcast: {e:#}");
-        broadcast_send::fail_pending(app, rec, "the broadcast could not be queued").await;
-        if let Err(e) = app.db().set_broadcast_progress(&rec.id, 0, None).await {
-            warn!(
-                broadcast_id = rec.id,
-                "could not finish failed broadcast: {e:#}"
-            );
-        }
-        return Err(anyhow!(
-            "the broadcast could not be queued for sending; nothing was sent"
-        ));
-    }
-    info!(
-        broadcast_id = rec.id,
-        instance_id = rec.instance_id,
-        recipients = rec.recipients.len(),
-        "broadcast queued"
-    );
-    Ok(())
 }
 
 #[Object]
@@ -906,121 +456,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         let remote_ip = ctx
             .data_opt::<super::ClientIp>()
             .and_then(|ip| ip.0.as_deref());
-        match crate::turnstile::verify(turnstile_token.as_deref(), remote_ip).await {
-            Ok(true) => {}
-            Ok(false) => {
-                info!("Turnstile challenge failed for request_submit_code");
-                return true;
-            }
-            Err(e) => {
-                warn!("Turnstile error in request_submit_code: {:#}", e);
-                return true;
-            }
-        }
-
-        let instance_id = match self.app.db().get_instance_id_by_slug(&slug).await {
-            Ok(Some(id)) => id,
-            Ok(None) => return true,
-            Err(e) => {
-                warn!("DB error resolving slug in request_submit_code: {:#}", e);
-                return true;
-            }
-        };
-
-        let instance = match self.app.db().get_instances(&[&instance_id]).await {
-            Ok(instances) => match instances.into_iter().next().flatten() {
-                Some(i)
-                    if i.public_submission_enabled
-                        && !i.deleted
-                        && i.kind == db::InstanceKind::Support =>
-                {
-                    i
-                }
-                _ => {
-                    info!(
-                        "request_submit_code: instance not public or missing id={}",
-                        instance_id
-                    );
-                    return true;
-                }
-            },
-            Err(e) => {
-                warn!("DB error fetching instance in request_submit_code: {:#}", e);
-                return true;
-            }
-        };
-
-        let now = crate::clock::now_sec();
-        let state_id = auth::submit_code_state_id(&instance_id, &email);
-
-        // Rate limit: at most one code per LOGIN_CODE_RATE_LIMIT_S per
-        // (instance, email) — same window as the login-code flow.
-        if let Ok(Some(existing)) = self.app.db().get_ephemeral_state(&state_id).await
-            && existing.kind == auth::SUBMIT_CODE_STATE_KIND
-            && let Ok(payload) = serde_json::from_str::<auth::SubmitCodePayload>(&existing.payload)
-            && now < payload.last_sent_at + LOGIN_CODE_RATE_LIMIT_S
-        {
-            info!(
-                "Rate limit hit for request_submit_code instance={} email={}",
-                instance_id, email
-            );
-            return true;
-        }
-
-        let code = crate::nonce::generate_code(LOGIN_CODE_DIGITS);
-
-        // Log only in debug builds, so a code never reaches a production log.
-        #[cfg(debug_assertions)]
-        info!(
-            "Submit code for instance slug={} email={}: {}",
-            slug, email, code
-        );
-
-        let payload = match serde_json::to_string(&auth::SubmitCodePayload {
-            code_hash: sha256_hex(&code),
-            attempts: 0,
-            last_sent_at: now,
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("Failed to serialize submit code payload: {:#}", e);
-                return true;
-            }
-        };
-        let expires_at = crate::expire::ExpirePolicy::SubmitCode.expires_at(now);
-
-        if let Err(e) = self
-            .app
-            .db()
-            .put_ephemeral_state(
-                &state_id,
-                auth::SUBMIT_CODE_STATE_KIND,
-                &payload,
-                expires_at,
-            )
-            .await
-        {
-            warn!("Failed to store submit code: {:#}", e);
-            return true;
-        }
-
-        let subject = format!("Your {} verification code", instance.name);
-        let body = format!(
-            "Your verification code is: {code}\n\n\
-             This code expires in 10 minutes. Do not share it.\n\n\
-             If you did not request this code, you can ignore this email."
-        );
-
-        info!(instance_id = %instance_id, "Sending submit code to {}", email);
-        if let Err(e) = self
-            .app
-            .mail()
-            .send_plain_text(&email, &subject, &body)
-            .await
-        {
-            warn!("Failed to send submit code email to {}: {:#}", email, e);
-        }
-
+        submit::request_code(
+            &*self.app,
+            &slug,
+            &email,
+            turnstile_token.as_deref(),
+            remote_ip,
+        )
+        .await;
         true
     }
 
@@ -1039,89 +482,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         email: String,
         code: String,
     ) -> Option<String> {
-        let instance_id = match self.app.db().get_instance_id_by_slug(&slug).await {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                info!("verify_submit_code: unknown slug={}", slug);
-                return None;
-            }
-            Err(e) => {
-                warn!("DB error resolving slug in verify_submit_code: {:#}", e);
-                return None;
-            }
-        };
-
-        let now = crate::clock::now_sec();
-        let state_id = auth::submit_code_state_id(&instance_id, &email);
-
-        let state = match self.app.db().get_ephemeral_state(&state_id).await {
-            Ok(Some(s)) if s.kind == auth::SUBMIT_CODE_STATE_KIND => s,
-            Ok(_) => {
-                info!(
-                    "verify_submit_code: no submit code for instance={} email={}",
-                    instance_id, email
-                );
-                return None;
-            }
-            Err(e) => {
-                warn!("DB error in verify_submit_code: {:#}", e);
-                return None;
-            }
-        };
-
-        if now >= state.expires_at {
-            let _ = self.app.db().delete_ephemeral_state(&state_id).await;
-            info!("verify_submit_code: expired code for email={}", email);
-            return None;
-        }
-
-        let Ok(mut payload) = serde_json::from_str::<auth::SubmitCodePayload>(&state.payload)
-        else {
-            warn!("verify_submit_code: corrupt payload for id={}", state_id);
-            return None;
-        };
-
-        if payload.attempts >= LOGIN_CODE_MAX_ATTEMPTS {
-            let _ = self.app.db().delete_ephemeral_state(&state_id).await;
-            info!("verify_submit_code: too many attempts for email={}", email);
-            return None;
-        }
-
-        // Count this attempt *before* comparing, mirroring verify_auth_code.
-        payload.attempts += 1;
-        if let Ok(updated) = serde_json::to_string(&payload) {
-            let _ = self
-                .app
-                .db()
-                .put_ephemeral_state(
-                    &state_id,
-                    auth::SUBMIT_CODE_STATE_KIND,
-                    &updated,
-                    state.expires_at,
-                )
-                .await;
-        }
-
-        if payload.code_hash != sha256_hex(&code) {
-            info!("verify_submit_code: wrong code for email={}", email);
-            return None;
-        }
-
-        let _ = self.app.db().delete_ephemeral_state(&state_id).await;
-
-        match auth::issue_submit_token(&*self.app, &email, &instance_id).await {
-            Ok(token) => {
-                info!(
-                    "Issued submit token for instance={} email={}",
-                    instance_id, email
-                );
-                Some(token)
-            }
-            Err(e) => {
-                warn!("Failed to issue submit token: {:#}", e);
-                None
-            }
-        }
+        submit::verify_code(&*self.app, &slug, &email, &code).await
     }
 
     /// Send a broadcast email from a support instance: one copy per
@@ -1153,54 +514,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         input: SendBroadcastInput,
     ) -> Result<Broadcast<A>> {
-        let user_id = require_user_id(ctx)?;
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let addresses = self
-            .app
-            .db()
-            .list_inbound_addresses_by_instance(&instance.id)
-            .await?;
-        let no_assets = std::collections::HashMap::new();
-        let valid = broadcast::validate(
-            broadcast::BroadcastInput {
-                from_address: &input.from_address,
-                from_name: input.from_name.as_deref(),
-                subject: &input.subject,
-                body: &input.body,
-                html: None,
-                asset_urls: &no_assets,
-                recipients: &input.recipients,
-            },
-            broadcast::Purpose::Send,
-            &instance,
-            &addresses,
-        )?;
-        // Build one copy now: a MIME error fails the broadcast here, before
-        // anything is queued, rather than failing every batch later. (Copies
-        // differ only in their `To:` address.)
-        broadcast::build_broadcast_message(&valid, &instance.signature, &valid.recipients[0])?;
-
-        let now = crate::clock::now_sec();
-        let rec = db::Broadcast {
-            id: crate::dynamodb::new_id(),
-            instance_id: instance.id.clone(),
-            created_by_user_id: user_id,
-            created_at: now,
-            from_address: valid.from_address.clone(),
-            from_name: valid.from_name.clone(),
-            reply_to: valid.reply_to.clone(),
-            subject: valid.subject.clone(),
-            body_text: valid.body.clone(),
-            body_html: None,
-            draft: false,
-            last_test_sent_at: None,
-            recipients: broadcast_recipients(&*self.app, &valid.recipients, "sendBroadcast").await,
-            send_seq: 0,
-            next_batch_at: Some(now),
-        };
-        self.app.db().create_broadcast(&rec).await?;
-        queue_broadcast(&*self.app, &rec).await?;
-        Ok(Broadcast::new(rec))
+        let row = broadcasts::send(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Broadcast::new(row))
     }
 
     /// Save a broadcast draft — create one (`input.id` absent) or replace
@@ -1223,74 +544,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         input: SaveBroadcastDraftInput,
     ) -> Result<Broadcast<A>> {
-        let user_id = require_user_id(ctx)?;
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let addresses = self
-            .app
-            .db()
-            .list_inbound_addresses_by_instance(&instance.id)
-            .await?;
-        let asset_urls: std::collections::HashMap<String, String> = input
-            .asset_urls
-            .iter()
-            .map(|a| (a.path.clone(), a.url.clone()))
-            .collect();
-        let valid = broadcast::validate(
-            broadcast::BroadcastInput {
-                from_address: &input.from_address,
-                from_name: input.from_name.as_deref(),
-                subject: &input.subject,
-                body: &input.body,
-                html: input.html.as_deref(),
-                asset_urls: &asset_urls,
-                recipients: &input.recipients,
-            },
-            broadcast::Purpose::Draft,
-            &instance,
-            &addresses,
-        )?;
-        let existing = match &input.id {
-            Some(id) => Some(broadcast_draft(&*self.app, &instance, id).await?),
-            None => None,
-        };
-        let rec = db::Broadcast {
-            id: existing
-                .as_ref()
-                .map_or_else(crate::dynamodb::new_id, |b| b.id.clone()),
-            instance_id: instance.id.clone(),
-            created_by_user_id: existing
-                .as_ref()
-                .map_or(user_id, |b| b.created_by_user_id.clone()),
-            created_at: existing
-                .as_ref()
-                .map_or_else(crate::clock::now_sec, |b| b.created_at),
-            from_address: valid.from_address,
-            from_name: valid.from_name,
-            reply_to: valid.reply_to,
-            subject: valid.subject,
-            body_text: valid.body,
-            body_html: valid.html,
-            draft: true,
-            last_test_sent_at: None,
-            recipients: valid
-                .recipients
-                .iter()
-                .map(db::BroadcastRecipient::pending)
-                .collect(),
-            send_seq: 0,
-            next_batch_at: None,
-        };
-        if existing.is_some() {
-            if !self.app.db().update_broadcast_draft(&rec).await? {
-                return Err(ApiError::conflict(
-                    "This draft was sent or deleted while you were editing it",
-                )
-                .into());
-            }
-        } else {
-            self.app.db().create_broadcast(&rec).await?;
-        }
-        Ok(Broadcast::new(rec))
+        let row = broadcasts::save_draft(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Broadcast::new(row))
     }
 
     /// Send a test copy of a saved draft to `to` (at most 5 addresses, the
@@ -1305,44 +566,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
     async fn send_broadcast_test(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         broadcast_id: ID,
         to: Vec<String>,
     ) -> Result<Broadcast<A>> {
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let mut rec = broadcast_draft(&*self.app, &instance, &broadcast_id).await?;
-        let addresses = self
-            .app
-            .db()
-            .list_inbound_addresses_by_instance(&instance.id)
-            .await?;
-        let valid = validate_draft(&rec, broadcast::Purpose::Test, &instance, &addresses)?;
-        let to = broadcast::normalize_recipients(&to, &addresses)?;
-        if to.len() > MAX_BROADCAST_TEST_RECIPIENTS {
-            return Err(anyhow!(
-                "at most {MAX_BROADCAST_TEST_RECIPIENTS} test addresses"
-            ));
-        }
-        suppression::refuse_suppressed(&*self.app, &to, &[], "sendBroadcastTest").await?;
-        for address in &to {
-            let msg = broadcast::build_test_message(&valid, &instance.signature, address)?;
-            self.app
-                .mail()
-                .send_raw(&msg.raw, &msg.to, &msg.cc)
-                .await
-                .with_context(|| format!("sending the test to {address}"))?;
-        }
-        let now = crate::clock::now_sec();
-        if self.app.db().set_broadcast_test_sent(&rec.id, now).await? {
-            rec.last_test_sent_at = Some(now);
-        }
-        info!(
-            broadcast_id = rec.id,
-            instance_id = rec.instance_id,
-            test_recipients = to.len(),
-            "broadcast test sent"
-        );
-        Ok(Broadcast::new(rec))
+        let row = broadcasts::send_test(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            broadcast_id.as_str(),
+            &to,
+        )
+        .await?;
+        Ok(Broadcast::new(row))
     }
 
     /// Send a saved draft for real: the same as `sendBroadcast` from here
@@ -1356,51 +593,38 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
     async fn send_broadcast_draft(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         broadcast_id: ID,
     ) -> Result<Broadcast<A>> {
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let mut rec = broadcast_draft(&*self.app, &instance, &broadcast_id).await?;
-        let addresses = self
-            .app
-            .db()
-            .list_inbound_addresses_by_instance(&instance.id)
-            .await?;
-        let valid = validate_draft(&rec, broadcast::Purpose::Send, &instance, &addresses)?;
-        // As in `sendBroadcast`: fail on a MIME error now, not in every batch.
-        broadcast::build_broadcast_message(&valid, &instance.signature, &valid.recipients[0])?;
-
-        let recipients =
-            broadcast_recipients(&*self.app, &valid.recipients, "sendBroadcastDraft").await;
-        let now = crate::clock::now_sec();
-        if !self
-            .app
-            .db()
-            .start_broadcast_draft(&rec.id, &recipients, now)
-            .await?
-        {
-            return Err(ApiError::conflict("This broadcast has already been sent").into());
-        }
-        rec.draft = false;
-        rec.recipients = recipients;
-        rec.created_at = now;
-        rec.send_seq = 0;
-        rec.next_batch_at = Some(now);
-        queue_broadcast(&*self.app, &rec).await?;
-        Ok(Broadcast::new(rec))
+        let row = broadcasts::send_draft(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            broadcast_id.as_str(),
+        )
+        .await?;
+        Ok(Broadcast::new(row))
     }
 
     /// Delete a draft broadcast. A sent broadcast is a record and can't be
     /// deleted (`CONFLICT`). Same guard and posture as `saveBroadcastDraft`.
     /// Its uploaded images stay where they are — they're write-once.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
-    async fn delete_broadcast_draft(&self, instance_id: ID, broadcast_id: ID) -> Result<ID> {
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let rec = broadcast_draft(&*self.app, &instance, &broadcast_id).await?;
-        if !self.app.db().delete_broadcast_draft(&rec.id).await? {
-            return Err(ApiError::conflict("This broadcast has already been sent").into());
-        }
-        Ok(ID(rec.id))
+    async fn delete_broadcast_draft(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        broadcast_id: ID,
+    ) -> Result<ID> {
+        let id = broadcasts::delete_draft(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            broadcast_id.as_str(),
+        )
+        .await?;
+        Ok(ID(id))
     }
 
     /// Presign an upload of one image an HTML broadcast shows. The file goes
@@ -1413,39 +637,24 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
     async fn create_broadcast_asset_upload(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         filename: String,
         content_type: String,
         size: i64,
     ) -> Result<BroadcastAssetUpload> {
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let content_type = content_type.trim().to_ascii_lowercase();
-        if !BROADCAST_ASSET_TYPES.contains(&content_type.as_str()) {
-            return Err(anyhow!(
-                "{filename}: only PNG, JPEG, GIF and WebP images can be used in a broadcast"
-            ));
-        }
-        if !(1..=MAX_BROADCAST_ASSET_BYTES).contains(&size) {
-            return Err(anyhow!(
-                "{filename}: an image must be at most {} MB",
-                MAX_BROADCAST_ASSET_BYTES / (1024 * 1024)
-            ));
-        }
-        let name = filename.rsplit(['/', '\\']).next().unwrap_or(&filename);
-        let key = format!(
-            "email-assets/{}/{}/{}",
-            instance.id,
-            crate::dynamodb::new_id(),
-            crate::storage::sanitize_download_filename(name)
-        );
-        let upload_url = self
-            .app
-            .storage()
-            .presign_put_public_asset(&key, &content_type, size as u64)
-            .await?;
+        let upload = broadcasts::create_asset_upload(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &filename,
+            &content_type,
+            size,
+        )
+        .await?;
         Ok(BroadcastAssetUpload {
-            upload_url,
-            url: format!("{}/{key}", staff_notify::app_base_url()),
+            upload_url: upload.upload_url,
+            url: upload.url,
         })
     }
 
@@ -1464,25 +673,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
     async fn add_broadcast_sender(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         name: String,
         address: String,
     ) -> Result<Instance<A>> {
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let addresses = self
-            .app
-            .db()
-            .list_inbound_addresses_by_instance(&instance.id)
-            .await?;
-        let (name, address) =
-            broadcast::validate_sender(&name, &address, &addresses, &instance.broadcast_senders)?;
-        let mut senders = instance.broadcast_senders.clone();
-        senders.push(db::BroadcastSender {
-            id: crate::dynamodb::new_id(),
-            name,
-            address,
-        });
-        save_broadcast_senders(&*self.app, instance, senders).await
+        let row = broadcasts::add_sender(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &name,
+            &address,
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Remove a saved broadcast sender. Same guard and `NOT_FOUND`/`CONFLICT`
@@ -1490,18 +694,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// Past broadcasts are unaffected — each one stores the From it was
     /// actually sent with.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
-    async fn delete_broadcast_sender(&self, instance_id: ID, sender_id: ID) -> Result<Instance<A>> {
-        let instance = broadcast_instance(&*self.app, &instance_id).await?;
-        let senders: Vec<db::BroadcastSender> = instance
-            .broadcast_senders
-            .iter()
-            .filter(|s| s.id != sender_id.as_str())
-            .cloned()
-            .collect();
-        if senders.len() == instance.broadcast_senders.len() {
-            return Err(ApiError::not_found("Broadcast sender", sender_id.as_str()).into());
-        }
-        save_broadcast_senders(&*self.app, instance, senders).await
+    async fn delete_broadcast_sender(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        sender_id: ID,
+    ) -> Result<Instance<A>> {
+        let row = broadcasts::delete_sender(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            sender_id.as_str(),
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Add an inbound address to an instance. Owner-or-superuser — see
@@ -1515,36 +721,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     )]
     async fn add_inbound_address(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         address: String,
     ) -> Result<InboundAddressInfo> {
-        // Support-only — see CLAUDE.md's kind-isolation house rule. An
-        // finance instance is treated identically to "not found", never a
-        // distinct error, so this can't be used to probe an instance's kind.
-        self.app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .filter(|i| !i.deleted && i.kind == db::InstanceKind::Support)
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        let (normalized, kind) =
-            routing::classify_for_storage(&address).map_err(ApiError::forbidden)?;
-        if let Some(existing) = self.app.db().get_inbound_address(&normalized).await? {
-            return Err(ApiError::conflict(format!(
-                "{normalized} is already mapped to instance {}",
-                existing.instance_id
-            ))
-            .into());
-        }
-        let created = self
-            .app
-            .db()
-            .create_inbound_address(&normalized, instance_id.as_str(), kind)
-            .await?;
-        Ok(created.into())
+        let row = support_settings::add_inbound_address(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &address,
+        )
+        .await?;
+        Ok(row.into())
     }
 
     /// Remove an inbound address from an instance. Owner-or-superuser — see
@@ -1555,19 +743,19 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(
         guard = "AuthGuard::new(AuthRequirement::InstanceOwnerOrSuperuser(instance_id.to_string()))"
     )]
-    async fn remove_inbound_address(&self, instance_id: ID, address: String) -> Result<bool> {
-        let normalized = address.trim().to_lowercase();
-        let existing = self
-            .app
-            .db()
-            .get_inbound_address(&normalized)
-            .await?
-            .filter(|a| a.instance_id == instance_id.as_str())
-            .ok_or_else(|| ApiError::not_found("InboundAddress", &normalized))?;
-        self.app
-            .db()
-            .delete_inbound_address(&existing.address)
-            .await?;
+    async fn remove_inbound_address(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        address: String,
+    ) -> Result<bool> {
+        support_settings::remove_inbound_address(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &address,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -2021,32 +1209,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         name: String,
     ) -> Result<CreatedApiToken<A>> {
-        let user_id = require_user_id(ctx)?;
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(anyhow!("name cannot be empty"));
-        }
-        if name.chars().count() > MAX_API_TOKEN_NAME_LEN {
-            return Err(anyhow!(
-                "name cannot be longer than {MAX_API_TOKEN_NAME_LEN} characters"
-            ));
-        }
-
-        // Support-only — see CLAUDE.md's kind-isolation house rule. An
-        // finance instance is treated identically to "not found".
-        self.app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .filter(|i| !i.deleted && i.kind == db::InstanceKind::Support)
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-
-        let (token, secret) =
-            auth::issue_api_token(&*self.app, instance_id.as_str(), name, &user_id).await?;
-        Ok(CreatedApiToken::new(secret, ApiTokenInfo::new(token)))
+        let new = support_settings::create_api_token(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &name,
+        )
+        .await?;
+        Ok(CreatedApiToken::new(
+            new.secret,
+            ApiTokenInfo::new(new.token),
+        ))
     }
 
     /// Rename and/or enable/disable an existing token. Takes only `id` — the
@@ -2063,28 +1236,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         name: String,
         enabled: bool,
     ) -> Result<ApiTokenInfo<A>> {
-        let existing = require_api_token_manager(ctx, &*self.app, id.as_str()).await?;
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(anyhow!("name cannot be empty"));
-        }
-        if name.chars().count() > MAX_API_TOKEN_NAME_LEN {
-            return Err(anyhow!(
-                "name cannot be longer than {MAX_API_TOKEN_NAME_LEN} characters"
-            ));
-        }
-        self.app
-            .db()
-            .update_api_token(
-                &existing.id,
-                db::ApiTokenUpdateShape::Fields { name, enabled },
-            )
-            .await?;
-        Ok(ApiTokenInfo::new(db::ApiToken {
-            name: name.to_string(),
+        let row = support_settings::update_api_token(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+            &name,
             enabled,
-            ..existing
-        }))
+        )
+        .await?;
+        Ok(ApiTokenInfo::new(row))
     }
 
     /// Hard delete — see `db::Handler::delete_api_token`'s doc comment for
@@ -2092,8 +1252,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// `require_api_token_manager`-only authorization as
     /// [`Self::update_api_token`].
     async fn delete_api_token(&self, ctx: &Context<'_>, id: ID) -> Result<bool> {
-        let existing = require_api_token_manager(ctx, &*self.app, id.as_str()).await?;
-        self.app.db().delete_api_token(&existing.id).await?;
+        support_settings::delete_api_token(&*self.app, actor(ctx).writer()?, id.as_str()).await?;
         Ok(true)
     }
 
@@ -2121,67 +1280,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         subject: String,
         body: String,
     ) -> Result<Ticket<A>> {
-        let Requester { email, instance_id } = actor(ctx).require_requester()?;
-        let subject = subject.trim();
-        if subject.is_empty() {
-            return Err(anyhow!("subject cannot be empty"));
-        }
-        let body = body.trim();
-        if body.is_empty() {
-            return Err(anyhow!("body cannot be empty"));
-        }
-
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .filter(|i| !i.deleted && i.kind == db::InstanceKind::Support)
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
-
-        let ticket = open_submitted_ticket(
-            &*self.app,
-            &instance,
-            subject,
-            body,
-            &[email.to_string()],
-            &[],
-        )
-        .await?;
-
-        send_system_notification(
-            &*self.app,
-            &ticket,
-            &[email.to_string()],
-            &[],
-            outbound::ACKNOWLEDGEMENT_BODY,
-            "submit_ticket",
-        )
-        .await;
-
-        // Best-effort staff notice — see `staff_notify`'s module doc. A new
-        // ticket is always unassigned, so there is no assignee category to
-        // pass through.
-        staff_notify::notify_staff(
-            &*self.app,
-            &ticket,
-            None,
-            StaffEvent::NewTicket {
-                requester_email: email,
-            },
-            Actor::Email(email),
-            Some(body),
-        )
-        .await;
-
-        info!(
-            "Ticket submitted: instance={} ticket={} number={}",
-            instance.id, ticket.id, ticket.number
-        );
-        Ok(Ticket::new(ticket))
+        let row = submit::submit(&*self.app, actor(ctx).writer()?, &subject, &body).await?;
+        Ok(Ticket::new(row))
     }
 
     /// Open a new ticket with a **caller-supplied, trusted** list of
@@ -2225,82 +1325,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         to: Vec<String>,
         #[graphql(default_with = "Vec::new()")] cc: Vec<String>,
     ) -> Result<SubmittedTicket> {
-        let ApiToken {
-            token_id,
-            instance_id,
-        } = actor(ctx).require_api_token()?;
-        let subject = subject.trim();
-        if subject.is_empty() {
-            return Err(anyhow!("subject cannot be empty"));
-        }
-        let body = body.trim();
-        if body.is_empty() {
-            return Err(anyhow!("body cannot be empty"));
-        }
-        let (to, cc) = normalize_verified_recipients(&to, &cc)?;
-
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .filter(|i| !i.deleted && i.kind == db::InstanceKind::Support)
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
-
-        let addresses = self
-            .app
-            .db()
-            .list_inbound_addresses_by_instance(&instance.id)
-            .await?;
-        if let Some(own) = to
-            .iter()
-            .chain(cc.iter())
-            .find(|addr| outbound::is_own_address(&addresses, addr))
-        {
-            return Err(anyhow!(
-                "{own:?} is one of this instance's own inbound addresses and cannot be a requester or CC"
-            ));
-        }
-
-        let ticket = open_submitted_ticket(&*self.app, &instance, subject, body, &to, &cc).await?;
-
-        send_system_notification(
-            &*self.app,
-            &ticket,
-            &to,
-            &cc,
-            outbound::ACKNOWLEDGEMENT_BODY,
-            "submit_verified_ticket",
-        )
-        .await;
-
-        // Best-effort staff notice — see `staff_notify`'s module doc, and
-        // this mutation's own doc comment for why `to[0]` is the attributed
-        // requester. A new ticket is always unassigned, so there is no
-        // assignee category to pass through.
-        staff_notify::notify_staff(
-            &*self.app,
-            &ticket,
-            None,
-            StaffEvent::NewTicket {
-                requester_email: &to[0],
-            },
-            Actor::Email(&to[0]),
-            Some(body),
-        )
-        .await;
-
-        info!(
-            "Verified ticket submitted: instance={} ticket={} number={} token={}",
-            instance.id, ticket.id, ticket.number, token_id
-        );
+        let input = submit::VerifiedTicketInput {
+            subject,
+            body,
+            to,
+            cc,
+        };
+        let opened = submit::submit_verified(&*self.app, actor(ctx).writer()?, input).await?;
         Ok(SubmittedTicket {
-            id: ID(ticket.id.clone()),
-            number: ticket.number as i64,
-            subject_tag: db::ticket_subject_tag(&instance.slug, ticket.number),
+            id: ID(opened.ticket.id),
+            number: opened.ticket.number as i64,
+            subject_tag: opened.subject_tag,
         })
     }
 
@@ -2323,12 +1358,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         filename: String,
         content_type: String,
     ) -> Result<AttachmentUpload> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let safe_name = attachments::sanitize_filename(Some(&filename), 0);
-        let key =
-            attachments::pending_key(&ticket.instance_id, &crate::dynamodb::new_id(), &safe_name);
-        let upload_url = self.app.storage().presign_put(&key, &content_type).await?;
-        Ok(AttachmentUpload { key, upload_url })
+        let upload = tickets::create_attachment_upload(
+            &*self.app,
+            actor(ctx).writer()?,
+            ticket_id.as_str(),
+            &filename,
+            &content_type,
+        )
+        .await?;
+        Ok(AttachmentUpload {
+            key: upload.key,
+            upload_url: upload.upload_url,
+        })
     }
 
     /// Reply to a ticket as a member (agent/owner): persists the reply
@@ -2376,167 +1417,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         body: String,
         attachment_keys: Option<Vec<String>>,
     ) -> Result<TicketMessage<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let user_id = require_user_id(ctx)?;
-        let body = body.trim();
-        if body.is_empty() {
-            return Err(anyhow!("body cannot be empty"));
-        }
-
-        // Threading is computed from the ticket's *existing* messages,
-        // before this reply is created — see `outbound::threading_for`'s
-        // doc comment for why it chains from the last message that
-        // actually carries an `rfc_message_id`, not just the last row.
-        let prior_messages = self.app.db().list_ticket_messages(&ticket.id).await?;
-        let threading = outbound::threading_for(&prior_messages);
-
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[ticket.instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", &ticket.instance_id))?;
-        let addresses = self
-            .app
-            .db()
-            .list_inbound_addresses_by_instance(&instance.id)
-            .await?;
-
-        // Suppressed addresses (a past hard bounce or spam complaint —
-        // `crate::suppression`) are left off this reply, and off the stored
-        // row's `to`/`cc`. If that leaves nobody, refuse before persisting
-        // anything, naming them: the agent needs to fix the recipients, and
-        // a row for a reply nobody could receive would only mislead.
-        let recipients = suppression::filter_recipients(
+        let keys = attachment_keys.unwrap_or_default();
+        let row = tickets::reply(
             &*self.app,
-            &ticket.requester_emails,
-            &ticket.cc_emails,
-            "replyToTicket",
-        )
-        .await;
-        if recipients.to.is_empty() && recipients.cc.is_empty() && !recipients.suppressed.is_empty()
-        {
-            return Err(ApiError::conflict(format!(
-                "Every recipient of this ticket is undeliverable: {}. Add a working address \
-                 before replying.",
-                suppression::describe_all(&recipients.suppressed)
-            ))
-            .into());
-        }
-
-        // Built (and can fail on a configuration problem — no inbound
-        // address, no recipients left once our own are excluded) *before*
-        // anything is persisted, so a reply that can't possibly be sent
-        // never creates a dangling message row in the first place. That's
-        // a different failure mode from the send failure this method's doc
-        // comment is about: this one means the reply was never attempted.
-        let built = outbound::build_outbound(
-            &instance,
-            &addresses,
-            &ticket,
-            &recipients.to,
-            &recipients.cc,
-            body,
-            &threading,
-        )?;
-
-        let msg = self
-            .app
-            .db()
-            .create_ticket_message(
-                &ticket.id,
-                db::TicketMessageKind::Reply,
-                Some(&user_id),
-                None,
-                &built.to,
-                &built.cc,
-                Some(body),
-                None,
-                threading.in_reply_to.as_deref(),
-                threading.references.as_deref(),
-            )
-            .await?;
-
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::Touch {
-                    now: crate::clock::now_sec(),
-                },
-            )
-            .await?;
-
-        let stored_attachments = move_attachments(
-            &*self.app,
-            &ticket,
-            &msg.id,
-            attachment_keys.unwrap_or_default(),
+            actor(ctx).writer()?,
+            ticket_id.as_str(),
+            &body,
+            &keys,
         )
         .await?;
-        if !stored_attachments.is_empty() {
-            self.app
-                .db()
-                .update_ticket_message(
-                    &msg.id,
-                    db::TicketMessageUpdateShape::SetAttachments {
-                        attachments: &stored_attachments,
-                    },
-                )
-                .await?;
-            // Denormalise onto the ticket so a list row can show a paperclip
-            // without reading every message of every ticket on the page.
-            self.app
-                .db()
-                .update_ticket(&ticket.id, db::TicketUpdateShape::MarkHasAttachments)
-                .await?;
-        }
-
-        // From here on, the row exists no matter what happens next — see
-        // this method's doc comment.
-        let message_id = self
-            .app
-            .mail()
-            .send_raw_tagged(
-                &built.raw,
-                &built.to,
-                &built.cc,
-                &crate::ticket_delivery::send_tags(&ticket.id),
-            )
-            .await
-            .with_context(|| format!("sending reply for ticket {}", ticket.id))?;
-
-        self.app
-            .db()
-            .update_ticket_message(
-                &msg.id,
-                db::TicketMessageUpdateShape::SetRfcMessageId {
-                    rfc_message_id: &message_id,
-                },
-            )
-            .await?;
-
-        // Best-effort staff notice — only after the customer-facing send
-        // above actually succeeded (this line is unreached otherwise, since
-        // the `?` above returns early on failure), per CLAUDE.md.
-        staff_notify::notify_staff(
-            &*self.app,
-            &ticket,
-            ticket.assignee_user_id.as_deref(),
-            StaffEvent::AgentReply,
-            Actor::User { id: &user_id },
-            Some(body),
-        )
-        .await;
-
-        Ok(TicketMessage::new(db::TicketMessage {
-            rfc_message_id: Some(message_id),
-            attachments: stored_attachments,
-            ..msg
-        }))
+        Ok(TicketMessage::new(row))
     }
 
     /// Add an internal note to a ticket. Member-only, same per-ticket
@@ -2556,54 +1446,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ticket_id: ID,
         body: String,
     ) -> Result<TicketMessage<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let user_id = require_user_id(ctx)?;
-        let body = body.trim();
-        if body.is_empty() {
-            return Err(anyhow!("body cannot be empty"));
-        }
-
-        let msg = self
-            .app
-            .db()
-            .create_ticket_message(
-                &ticket.id,
-                db::TicketMessageKind::Note,
-                Some(&user_id),
-                None,
-                &[],
-                &[],
-                Some(body),
-                None,
-                None,
-                None,
-            )
-            .await?;
-
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::Touch {
-                    now: crate::clock::now_sec(),
-                },
-            )
-            .await?;
-
-        // Best-effort staff notice — an internal note never emails the
-        // customer (see this mutation's own doc comment), but it is still
-        // ticket activity staff members can opt into hearing about.
-        staff_notify::notify_staff(
-            &*self.app,
-            &ticket,
-            ticket.assignee_user_id.as_deref(),
-            StaffEvent::InternalNote,
-            Actor::User { id: &user_id },
-            Some(body),
-        )
-        .await;
-
-        Ok(TicketMessage::new(msg))
+        let row =
+            tickets::add_note(&*self.app, actor(ctx).writer()?, ticket_id.as_str(), &body).await?;
+        Ok(TicketMessage::new(row))
     }
 
     /// Change a ticket's status — `OPEN`/`CLOSED`/`DELETED`. Deleting and
@@ -2635,77 +1480,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         status: TicketStatusType,
         #[graphql(default)] quiet: bool,
     ) -> Result<Ticket<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let user_id = require_user_id(ctx)?;
-        let old_status = ticket.status;
-        let new_status: db::TicketStatus = status.into();
-        if new_status == old_status {
-            return Ok(Ticket::new(ticket));
-        }
-        let now = crate::clock::now_sec();
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::SetStatusAndAssignee {
-                    instance_id: &ticket.instance_id,
-                    status: new_status,
-                    assignee_user_id: ticket.assignee_user_id.as_deref(),
-                    now,
-                },
-            )
-            .await?;
-
-        // Best-effort: a close or reopen mails requesters/CCs a brief
-        // notice; assignment and requester/CC edits do not (see
-        // `outbound::status_notice_body`'s doc comment, and the "Outbound
-        // mail" entry in `CLAUDE.md`, for the reasoning). Failure here is
-        // logged, never surfaced — the status change is this mutation's
-        // primary effect and has already succeeded. `quiet` skips it.
-        if let Some(notice) =
-            outbound::status_notice_body(old_status, new_status).filter(|_| !quiet)
-        {
-            send_system_notification(
-                &*self.app,
-                &ticket,
-                &ticket.requester_emails,
-                &ticket.cc_emails,
-                notice,
-                "set_ticket_status",
-            )
-            .await;
-        }
-
-        // Best-effort staff notice, for any status change except one *into*
-        // `DELETED` — mirrors the customer-mail carve-out above (housekeeping,
-        // not something a member needs to hear about). Passed a ticket
-        // reflecting the *new* status, so `staff_notify`'s own deleted-ticket
-        // skip (rule 4) sees the post-write state.
-        if new_status != db::TicketStatus::Deleted {
-            let ticket_for_notify = db::Ticket {
-                status: new_status,
-                ..ticket.clone()
-            };
-            staff_notify::notify_staff(
-                &*self.app,
-                &ticket_for_notify,
-                ticket.assignee_user_id.as_deref(),
-                StaffEvent::StatusChanged {
-                    old: old_status,
-                    new: new_status,
-                },
-                Actor::User { id: &user_id },
-                None,
-            )
-            .await;
-        }
-
-        Ok(Ticket::new(db::Ticket {
-            status: new_status,
-            updated_at: now,
-            last_activity_at: now,
-            ..ticket
-        }))
+        let row = tickets::set_status(
+            &*self.app,
+            actor(ctx).writer()?,
+            ticket_id.as_str(),
+            status.into(),
+            quiet,
+        )
+        .await?;
+        Ok(Ticket::new(row))
     }
 
     /// Assign (or, with `userId: null`, unassign) a ticket. The target user,
@@ -2727,56 +1510,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ticket_id: ID,
         user_id: Option<ID>,
     ) -> Result<Ticket<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let actor_id = require_user_id(ctx)?;
-        if let Some(uid) = &user_id {
-            let target_memberships = self.app.db().list_memberships_by_user(uid.as_str()).await?;
-            if !target_memberships
-                .iter()
-                .any(|m| m.instance_id == ticket.instance_id)
-            {
-                return Err(
-                    ApiError::forbidden("Assignee must be a member of this instance").into(),
-                );
-            }
-        }
-        let now = crate::clock::now_sec();
-        let old_assignee = ticket.assignee_user_id.clone();
-        let assignee_user_id = user_id.as_ref().map(|id| id.as_str());
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::SetStatusAndAssignee {
-                    instance_id: &ticket.instance_id,
-                    status: ticket.status,
-                    assignee_user_id,
-                    now,
-                },
-            )
-            .await?;
-
-        if old_assignee.as_deref() != assignee_user_id {
-            staff_notify::notify_staff(
-                &*self.app,
-                &ticket,
-                assignee_user_id,
-                StaffEvent::Assigned {
-                    old: old_assignee.as_deref(),
-                    new: assignee_user_id,
-                },
-                Actor::User { id: &actor_id },
-                None,
-            )
-            .await;
-        }
-
-        Ok(Ticket::new(db::Ticket {
-            assignee_user_id: user_id.map(|id| id.to_string()),
-            updated_at: now,
-            last_activity_at: now,
-            ..ticket
-        }))
+        let assignee = user_id.as_ref().map(|id| id.as_str());
+        let row = tickets::assign(
+            &*self.app,
+            actor(ctx).writer()?,
+            ticket_id.as_str(),
+            assignee,
+        )
+        .await?;
+        Ok(Ticket::new(row))
     }
 
     /// Add a requester (a "To" recipient) to a ticket. **Sends no mail at
@@ -2791,26 +1533,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ticket_id: ID,
         email: String,
     ) -> Result<Ticket<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let email = normalize_ticket_email(&email)?;
-        let now = crate::clock::now_sec();
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::AddRequester { email: &email, now },
-            )
-            .await?;
-        let mut requester_emails = ticket.requester_emails.clone();
-        if !requester_emails.contains(&email) {
-            requester_emails.push(email);
-        }
-        Ok(Ticket::new(db::Ticket {
-            requester_emails,
-            updated_at: now,
-            last_activity_at: now,
-            ..ticket
-        }))
+        let row =
+            tickets::add_requester(&*self.app, actor(ctx).writer()?, ticket_id.as_str(), &email)
+                .await?;
+        Ok(Ticket::new(row))
     }
 
     /// Remove a requester from a ticket. Refuses to remove the last one — a
@@ -2823,31 +1549,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ticket_id: ID,
         email: String,
     ) -> Result<Ticket<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let email = normalize_ticket_email(&email)?;
-        if ticket.requester_emails.len() <= 1 && ticket.requester_emails.contains(&email) {
-            return Err(ApiError::conflict("A ticket must keep at least one requester").into());
-        }
-        let now = crate::clock::now_sec();
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::RemoveRequester { email: &email, now },
-            )
-            .await?;
-        let requester_emails = ticket
-            .requester_emails
-            .iter()
-            .filter(|e| **e != email)
-            .cloned()
-            .collect();
-        Ok(Ticket::new(db::Ticket {
-            requester_emails,
-            updated_at: now,
-            last_activity_at: now,
-            ..ticket
-        }))
+        let row =
+            tickets::remove_requester(&*self.app, actor(ctx).writer()?, ticket_id.as_str(), &email)
+                .await?;
+        Ok(Ticket::new(row))
     }
 
     /// Add a CC recipient to a ticket. **Sends no mail at all** — see
@@ -2859,26 +1564,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ticket_id: ID,
         email: String,
     ) -> Result<Ticket<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let email = normalize_ticket_email(&email)?;
-        let now = crate::clock::now_sec();
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::AddCc { email: &email, now },
-            )
-            .await?;
-        let mut cc_emails = ticket.cc_emails.clone();
-        if !cc_emails.contains(&email) {
-            cc_emails.push(email);
-        }
-        Ok(Ticket::new(db::Ticket {
-            cc_emails,
-            updated_at: now,
-            last_activity_at: now,
-            ..ticket
-        }))
+        let row =
+            tickets::add_cc(&*self.app, actor(ctx).writer()?, ticket_id.as_str(), &email).await?;
+        Ok(Ticket::new(row))
     }
 
     /// Remove a CC recipient from a ticket. Unlike requesters, CCs may go to
@@ -2890,28 +1578,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ticket_id: ID,
         email: String,
     ) -> Result<Ticket<A>> {
-        let ticket = require_ticket_member(ctx, &*self.app, ticket_id.as_str()).await?;
-        let email = normalize_ticket_email(&email)?;
-        let now = crate::clock::now_sec();
-        self.app
-            .db()
-            .update_ticket(
-                &ticket.id,
-                db::TicketUpdateShape::RemoveCc { email: &email, now },
-            )
+        let row = tickets::remove_cc(&*self.app, actor(ctx).writer()?, ticket_id.as_str(), &email)
             .await?;
-        let cc_emails = ticket
-            .cc_emails
-            .iter()
-            .filter(|e| **e != email)
-            .cloned()
-            .collect();
-        Ok(Ticket::new(db::Ticket {
-            cc_emails,
-            updated_at: now,
-            last_activity_at: now,
-            ..ticket
-        }))
+        Ok(Ticket::new(row))
     }
 
     /// Update the caller's own staff-notification preferences for
@@ -2933,41 +1602,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         settings: NotificationSettingsInput,
     ) -> Result<MembershipInfo<A>> {
-        let user_id = require_user_id(ctx)?;
-        let membership = self
-            .app
-            .db()
-            .list_memberships_by_user(&user_id)
-            .await?
-            .into_iter()
-            .find(|m| m.instance_id == instance_id.as_str())
-            .ok_or_else(|| ApiError::not_found("Membership", instance_id.as_str()))?;
-
-        let patch: db::NotificationSettingsPatch = settings.into();
-        if !patch.is_empty() {
-            self.app
-                .db()
-                .update_membership_notification_settings(&membership.id, &patch)
-                .await?;
-        }
-        let merged = patch.merged_onto(membership.notification_settings);
-
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-
-        Ok(MembershipInfo::new(
-            user_id,
-            Instance::new(instance),
-            membership.role.into(),
-            merged,
-        ))
+        let (membership, instance) = support_settings::update_notification_settings(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            settings.into(),
+        )
+        .await?;
+        Ok(MembershipInfo::new(membership, Instance::new(instance)))
     }
 
     /// Revoke the calling token, if there is one to revoke (a `Requester`

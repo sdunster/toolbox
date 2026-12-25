@@ -1,7 +1,7 @@
 //! Broadcast email — pure validation and MIME construction, no I/O.
 //!
 //! A broadcast is one announcement sent from a support instance to a list of
-//! addresses, one copy per recipient. `sendBroadcast` in `graphql::mutations`
+//! addresses, one copy per recipient. `support::service::broadcasts`
 //! validates and queues it; the worker sends it in paced batches
 //! (`broadcast_send`). See CLAUDE.md's "Broadcasts" entry for the rules this
 //! module encodes; in short:

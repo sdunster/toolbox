@@ -6,7 +6,7 @@
 # and must never be reachable without a presigned URL. This one is public by
 # design — never put anything private in it.
 #
-# Key layout (api/src/graphql/mutations.rs, createBroadcastAssetUpload):
+# Key layout (api/src/support/service/broadcasts.rs, create_asset_upload):
 #   email-assets/{instance_id}/{nanoid}/{filename}
 #                       one uploaded image, write-once by presigned PUT from
 #                       the browser. No lifecycle rule: mail already sent

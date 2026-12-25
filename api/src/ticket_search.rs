@@ -1,6 +1,6 @@
 //! Ticket search (`searchTickets`): which tickets a few typed words mean.
 //!
-//! DynamoDB can't search text, so the resolver reads an instance's tickets
+//! DynamoDB can't search text, so `support::service::tickets::search` reads an instance's tickets
 //! (newest activity first, at most [`MAX_SEARCHED`]) and this module matches
 //! them. What it can't cover it says: the result reports how many tickets were
 //! searched and whether that was all of them.

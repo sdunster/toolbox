@@ -11,8 +11,8 @@ use crate::auth::AuthInfo;
 use crate::error::ApiError;
 
 /// The caller of a GraphQL request, for a resolver that has to authorise after
-/// fetching a record rather than with a static `#[graphql(guard)]` — see
-/// `graphql::mutations`' `require_ticket_member` doc comment.
+/// fetching a record rather than with a static `#[graphql(guard)]`, or that
+/// calls a service.
 ///
 /// Never read-only: the one kind of connection that can be (MCP) checks each
 /// document before running it (`mcp::tool::allowed_read_only`).

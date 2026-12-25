@@ -745,7 +745,7 @@ pub struct TicketMessage {
     /// SES's rewritten `Message-ID` once this message is actually sent (step
     /// 6) or the id an inbound message arrived with (step 7). Absent until
     /// [`SupportStore::update_ticket_message`]'s `SetRfcMessageId` lands it — the
-    /// row is always created first (see `graphql::mutations::reply_to_ticket`),
+    /// row is always created first (see `support::service::tickets::reply`),
     /// before the send even happens, so this is genuinely absent, not just
     /// unset-by-convention, for a reply that hasn't gone out yet or whose
     /// send failed.
@@ -770,7 +770,7 @@ impl HasID for TicketMessage {
 /// [`SupportStore::create_ticket_message`] time — because it's the one thing
 /// that can't be known until *after* the row exists: a reply is persisted
 /// first, then sent, then (only on success) stamped with the id SES
-/// returned. See `graphql::mutations::reply_to_ticket`'s doc comment for
+/// returned. See `support::service::tickets::reply`'s doc comment for
 /// why the row is never rolled back when the send itself fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TicketMessageUpdateShape<'a> {

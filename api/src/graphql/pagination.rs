@@ -4,7 +4,6 @@
 use async_graphql::connection::{Connection, Edge, EmptyFields};
 
 use crate::page::Page;
-pub use crate::page::pagination_args;
 
 /// A [`Page`] as a Relay connection, each row wrapped as its GraphQL type.
 pub fn connection<T, N>(
@@ -23,59 +22,23 @@ where
     conn
 }
 
-/// Build a Relay connection from rows returned by the DB layer.
-///
-/// The DB layer is expected to have fetched `page_size + 1` rows so that
-/// `hasNextPage`/`hasPreviousPage` can be inferred from the count. `to_edge` maps
-/// each row into its `(cursor, node)` pair.
-pub fn build_connection<T, N, F>(
-    rows: Vec<T>,
-    page_size: usize,
-    is_last_mode: bool,
-    has_after: bool,
-    has_before: bool,
-    to_edge: F,
-) -> Connection<String, N, EmptyFields, EmptyFields>
-where
-    F: Fn(&T) -> (String, N),
-    N: async_graphql::OutputType,
-{
-    let mut rows = rows;
-    let fetched_extra = if rows.len() > page_size {
-        rows.truncate(page_size);
-        true
-    } else {
-        false
-    };
-    if is_last_mode {
-        rows.reverse();
-    }
-
-    let has_previous_page = if is_last_mode {
-        fetched_extra || has_after
-    } else {
-        has_after
-    };
-    let has_next_page = if is_last_mode {
-        has_before
-    } else {
-        fetched_extra
-    };
-
-    let mut conn = Connection::new(has_previous_page, has_next_page);
-    conn.edges = rows
-        .iter()
-        .map(|row| {
-            let (cursor, node) = to_edge(row);
-            Edge::new(cursor, node)
-        })
-        .collect();
-    conn
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page::pagination_args;
+
+    /// The rows of a two-way page, as the connection they become.
+    fn build_connection(
+        rows: Vec<i32>,
+        page_size: usize,
+        is_last_mode: bool,
+        has_after: bool,
+        has_before: bool,
+        cursor: fn(&i32) -> String,
+    ) -> Connection<String, i32, EmptyFields, EmptyFields> {
+        let page = Page::two_way(rows, page_size, is_last_mode, has_after, has_before, cursor);
+        connection(page, |row| row)
+    }
 
     #[test]
     fn pagination_args_rejects_both_first_and_last() {
@@ -117,8 +80,8 @@ mod tests {
         assert_eq!(pagination_args(None, Some(5), 10, 50).unwrap(), (5, true));
     }
 
-    fn edge(row: &i32) -> (String, i32) {
-        (row.to_string(), *row)
+    fn edge(row: &i32) -> String {
+        row.to_string()
     }
 
     #[test]

@@ -63,7 +63,7 @@ use crate::inbound::{attachments, resolution, routing};
 use crate::mail::Handler as _;
 use crate::mailloop::{self, DropReason};
 use crate::outbound;
-use crate::staff_notify::{self, Actor, StaffEvent};
+use crate::staff_notify::{self, Performer, StaffEvent};
 use crate::storage;
 use crate::suppression;
 
@@ -572,7 +572,7 @@ where
         ticket,
         ticket.assignee_user_id.as_deref(),
         staff_event,
-        Actor::Email(from_normalized),
+        Performer::Email(from_normalized),
         Some(body_text.as_deref().unwrap_or("")),
     )
     .await;
@@ -728,7 +728,7 @@ async fn store_attachments(
 /// Best-effort relay of `body` to `recipients` (already filtered to exclude
 /// the sender), stored as a `System` `ticket_message` row so a reply to it
 /// threads back via `rfc_message_id-index` like any other outbound message.
-/// Mirrors `graphql::mutations::send_system_notification`'s
+/// Mirrors `support::service::notices::send`'s
 /// log-and-swallow-on-failure shape: the inbound message itself is already
 /// safely stored by the time this runs, so a delivery failure here must not
 /// turn into a dropped/duplicated inbound message on SQS retry.

@@ -28,7 +28,7 @@
 //! unit-tested here with no I/O. The single impure entry point,
 //! [`notify_staff`], is **best-effort**: every failure (loading members,
 //! building, sending) is `warn!`-logged and swallowed, exactly like
-//! `graphql::mutations::send_system_notification` and
+//! `support::service::notices::send` and
 //! `inbound::pipeline::notify_others` — by the time this runs, the
 //! mutation's/message's primary effect has already happened, so a failure
 //! here must never turn into a duplicate ticket or a failed mutation on
@@ -77,8 +77,8 @@ pub fn app_base_url() -> String {
 /// the actor from their own notification (nobody is mailed about their own
 /// action) and to build a human-readable name for the message body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Actor<'a> {
-    /// A signed-in member — every `graphql::mutations` call site.
+pub enum Performer<'a> {
+    /// A signed-in member — every operation in `support::service::tickets`.
     User { id: &'a str },
     /// The sender of an arriving customer email — already normalized (see
     /// `inbound::routing::normalize_recipient`), matched directly against
@@ -175,7 +175,7 @@ pub fn select_recipients(
     candidates: &[(db::Membership, db::User)],
     ticket_status: db::TicketStatus,
     assignee_user_id: Option<&str>,
-    actor: Actor<'_>,
+    actor: Performer<'_>,
     event: &StaffEvent<'_>,
 ) -> Vec<Recipient> {
     // Rule 4: a deleted ticket mails nobody, regardless of event or
@@ -200,15 +200,15 @@ pub fn select_recipients(
         .collect()
 }
 
-/// Whether `user` is the one who performed the action — see [`Actor`]'s doc
+/// Whether `user` is the one who performed the action — see [`Performer`]'s doc
 /// comment. Both sides of the `Email` comparison are expected already
 /// normalized (trimmed, lowercased), so this is a plain equality check, not
 /// a case-insensitive one — normalizing here too would silently paper over a
 /// caller that forgot to normalize its own side.
-fn is_actor(user: &db::User, actor: Actor<'_>) -> bool {
+fn is_actor(user: &db::User, actor: Performer<'_>) -> bool {
     match actor {
-        Actor::User { id } => user.id == id,
-        Actor::Email(email) => user.email == email,
+        Performer::User { id } => user.id == id,
+        Performer::Email(email) => user.email == email,
     }
 }
 
@@ -229,7 +229,7 @@ fn reason_for(
         // checked against *this event's* old/new, never the ticket's
         // current `assignee_user_id` (which callers pass as the *new*
         // value anyway, since the write already happened by the time this
-        // runs — see `graphql::mutations::assign_ticket`).
+        // runs — see `support::service::tickets::assign`).
         StaffEvent::Assigned { old, new } => {
             if Some(user.id.as_str()) == *new {
                 settings.assigned_to_me.then_some(Reason::AssignedToMe)
@@ -295,7 +295,7 @@ fn excerpt_line(message_body: Option<&str>) -> Option<String> {
 
 /// The notice's one-line headline. `actor_name` is already resolved by the
 /// caller (the member's `name`, falling back to `email`, or the customer's
-/// email for an `Actor::Email` actor) — this function is pure text
+/// email for a `Performer::Email` actor) — this function is pure text
 /// formatting, not a lookup.
 ///
 /// **The assignment case is the one place a single event produces two
@@ -455,15 +455,15 @@ fn build_staff_mime(
 
 /// Resolve a display name for `actor` out of the already-loaded
 /// `candidates` — the member's `name`, falling back to `email` when blank,
-/// or (for `Actor::User { id }` naming someone who isn't in `candidates` —
+/// or (for `Performer::User { id }` naming someone who isn't in `candidates` —
 /// shouldn't happen, since every mutation's actor is a member of this
 /// ticket's instance, but this must not panic if it somehow did) the bare
-/// id. An `Actor::Email` actor (a customer) has no membership row to look
+/// id. A `Performer::Email` actor (a customer) has no membership row to look
 /// up; its address *is* the display name.
-fn actor_display_name(candidates: &[(db::Membership, db::User)], actor: Actor<'_>) -> String {
+fn actor_display_name(candidates: &[(db::Membership, db::User)], actor: Performer<'_>) -> String {
     match actor {
-        Actor::Email(email) => email.to_string(),
-        Actor::User { id } => candidates
+        Performer::Email(email) => email.to_string(),
+        Performer::User { id } => candidates
             .iter()
             .find(|(_, u)| u.id == id)
             .map(|(_, u)| display_name(u))
@@ -496,7 +496,7 @@ pub async fn notify_staff<A: App + HasDb + HasMail + Send + Sync>(
     ticket: &db::Ticket,
     assignee_user_id: Option<&str>,
     event: StaffEvent<'_>,
-    actor: Actor<'_>,
+    actor: Performer<'_>,
     message_body: Option<&str>,
 ) {
     // Cheapest possible short-circuit for rule 4 — skip every DB call
@@ -746,7 +746,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::InternalNote,
         );
         assert_eq!(recipients.len(), 1);
@@ -763,7 +763,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             Some("u2"),
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::AgentReply,
         );
         assert_eq!(recipients.len(), 1);
@@ -780,7 +780,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             Some("u3"),
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::AgentReply,
         );
         assert!(
@@ -803,7 +803,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             Some("u3"),
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::AgentReply,
         );
         assert_eq!(recipients.len(), 1);
@@ -828,7 +828,7 @@ mod tests {
                 &candidates,
                 db::TicketStatus::Open,
                 assignee,
-                Actor::User { id: "u1" },
+                Performer::User { id: "u1" },
                 &StaffEvent::InternalNote,
             );
             assert!(recipients.is_empty(), "assignee={assignee:?}");
@@ -847,7 +847,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::InternalNote,
         );
         assert!(
@@ -866,7 +866,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::Email("agent@example.com"),
+            Performer::Email("agent@example.com"),
             &StaffEvent::CustomerMessage {
                 from_email: "agent@example.com",
                 reopened: false,
@@ -888,7 +888,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::InternalNote,
         );
         assert!(recipients.is_empty());
@@ -906,7 +906,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Deleted,
             None,
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::NewTicket {
                 requester_email: "r@example.com",
             },
@@ -932,7 +932,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::Email("customer@example.com"),
+            Performer::Email("customer@example.com"),
             &StaffEvent::NewTicket {
                 requester_email: "customer@example.com",
             },
@@ -963,7 +963,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::User { id: "u4" },
+            Performer::User { id: "u4" },
             &StaffEvent::Assigned {
                 old: Some("u1"),
                 new: Some("u2"),
@@ -986,7 +986,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::User { id: "u1" },
+            Performer::User { id: "u1" },
             &StaffEvent::Assigned {
                 old: None,
                 new: Some("u1"),
@@ -1008,7 +1008,7 @@ mod tests {
             &candidates,
             db::TicketStatus::Open,
             None,
-            Actor::User { id: "u9" },
+            Performer::User { id: "u9" },
             &StaffEvent::Assigned {
                 old: Some("u1"),
                 new: None,

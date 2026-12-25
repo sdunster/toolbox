@@ -27,14 +27,15 @@ local setup, and `SCHEMA.md` for the data model.
   `poem-local`) starts read-only by default; pass `--enable-mutations` to allow writes. This is a
   deliberate guard against accidentally mutating whatever `DB_PREFIX` you're pointed at.
 - **Business logic lives in a product's `service` module, not in resolvers
-  (`api/src/finance/service/`).** Free async functions, one module per topic: `(app, caller, ids,
-  plain input struct) -> anyhow::Result<db row>`, with no GraphQL types (`src/layering.rs` fails
-  if a listed directory names `graphql`). A resolver gets the caller, converts its input, calls the
+  (`api/src/finance/service/`, `api/src/support/service/`).** Free async functions, one module per
+  topic: `(app, caller, ids, plain input struct) -> anyhow::Result<db row>`, with no GraphQL types
+  (`src/layering.rs` fails if a listed directory names `graphql`). A resolver gets the caller, converts its input, calls the
   service and wraps the row. **Each function authorises its caller itself** and never relies on a
   field guard having run. One that changes something takes an `access::Writer`, which a read-only
   connection can't get; one that reads takes an `Actor`, and so do the PDF and tax-workbook
   downloads, since all they write is a rendering. Lists take a `page::PageRequest` and return a
-  `page::Page`. All of finance works this way; support, household and accounts are still to move.
+  `page::Page`. An operation for someone with no credential (the submit form's code,
+  `publicInstances`) takes no caller and says so. All of finance and support works this way; household and accounts are still to move.
 - **Worker jobs: one queue, one worker (`api/src/queue.rs`, `bin/worker`).** The worker Lambda
   (`toolbox-worker`, formerly the inbound-mail Lambda) does everything in the background. It
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS
@@ -54,7 +55,7 @@ local setup, and `SCHEMA.md` for the data model.
 - **Outbound mail: which ticket updates email.** The build plan says "every ticket update that is
   not an internal note mails requesters + CCs" — read literally that would include assignment and
   requester/CC-list edits, which would mean a customer gets an email every time a ticket changes
-  hands internally. That's noise, not signal, so the actual rule implemented (`graphql/mutations.rs`)
+  hands internally. That's noise, not signal, so the actual rule implemented (`support/service/`)
   is narrower:
   - `replyToTicket` sends the reply itself (`kind: REPLY`) — the agent's own words, always.
   - `submitTicket` sends the requester a brief acknowledgement (`kind: SYSTEM`), so the public
@@ -79,7 +80,7 @@ local setup, and `SCHEMA.md` for the data model.
     message row survives, but the caller is told delivery didn't happen); `submitTicket`'s
     acknowledgement and `setTicketStatus`'s notice are best-effort — logged on failure, never
     surfacing as a mutation error, since the ticket already exists / the status already changed by
-    the time mail is attempted. See `reply_to_ticket`'s doc comment in `graphql/mutations.rs` for
+    the time mail is attempted. See the doc comment of `support::service::tickets::reply` for
     the full reasoning.
 
 - **Staff notifications: a second, separate mail pipeline (`api/src/staff_notify.rs`).** The
@@ -275,7 +276,7 @@ delete-suppressed-destination` command for SES's own list).
 
 - **Ticket mail delivery tracking (`api/src/ticket_delivery.rs`, `{prefix}_message_delivery`).**
   Every customer-facing ticket send — `replyToTicket`, the `submitTicket` acknowledgement, a
-  close/reopen notice (`send_system_notification`), and the inbound relay
+  close/reopen notice (`support::service::notices::send`), and the inbound relay
   (`inbound::pipeline::notify_others`) — goes out via `send_raw_tagged` with the `ticket_id` tag.
   Staff notifications are not tagged (they go to members, not to a ticket's people). Each event is
   stored per recipient under `id = {ses_message_id}#{email}`: SES's message id, not the
@@ -293,7 +294,7 @@ delete-suppressed-destination` command for SES's own list).
   Mail sent before this shipped simply has no rows.
 
 - **Ticket search never returns a silently incomplete answer (`searchTickets`,
-  `api/src/ticket_search.rs`).** DynamoDB can't search text, so the resolver reads the instance's
+  `api/src/ticket_search.rs`).** DynamoDB can't search text, so the search reads the instance's
   tickets (≤ `MAX_SEARCHED`, 5,000, newest activity first) and matches number, subject and
   requester/CC addresses in memory. `complete`/`searchedCount` say whether that was all of them, and
   the web and the MCP tool (`search_tickets`) pass it on, as they do that **message text isn't

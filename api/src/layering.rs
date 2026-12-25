@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// Source directories that must not name `crate::graphql` or `async_graphql`.
 /// Add a product's here once its logic has moved out of the resolvers.
-const GRAPHQL_FREE: &[&str] = &["src/finance"];
+const GRAPHQL_FREE: &[&str] = &["src/finance", "src/support"];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
