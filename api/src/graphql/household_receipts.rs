@@ -14,12 +14,12 @@ use crate::db;
 use crate::db::prelude::*;
 use crate::error::ApiError;
 use crate::finance;
-use crate::household::receipt;
+use crate::household::service::links::SplitInput;
+use crate::household::{receipt, service};
 use crate::storage::Handler as _;
 
-use super::household::{
-    self as hh, HouseholdEnrichmentInput, HouseholdEnrichmentResult, HouseholdSplitInput,
-};
+use super::auth::actor;
+use super::household::{self as hh, HouseholdEnrichmentInput, HouseholdEnrichmentResult};
 
 /// `household_receipt_item.kind`.
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
@@ -274,12 +274,12 @@ fn key_prefix(instance_id: &str) -> String {
 }
 
 /// A transaction of the instance that can still take receipts.
-async fn live_txn<A: App + HasDb>(
+async fn live_txn<A: App + HasDb + Sync>(
     app: &A,
     instance: &db::Instance,
     txn_id: &str,
 ) -> Result<db::HouseholdTxn> {
-    let txn = hh::instance_txn(app, instance, txn_id).await?;
+    let txn = service::instance_txn(app, instance, txn_id).await?;
     if txn.superseded_at.is_some() {
         return Err(anyhow!(
             "transaction {txn_id} was superseded and can't take a receipt"
@@ -289,7 +289,7 @@ async fn live_txn<A: App + HasDb>(
 }
 
 /// A receipt of the instance that hasn't been removed; `NOT_FOUND` otherwise.
-async fn live_receipt<A: App + HasDb>(
+async fn live_receipt<A: App + HasDb + Sync>(
     app: &A,
     instance: &db::Instance,
     receipt_id: &str,
@@ -304,7 +304,7 @@ async fn live_receipt<A: App + HasDb>(
         .ok_or_else(|| ApiError::not_found("HouseholdReceipt", receipt_id).into())
 }
 
-async fn items_of<A: App + HasDb>(
+async fn items_of<A: App + HasDb + Sync>(
     app: &A,
     receipt: &db::HouseholdReceipt,
 ) -> Result<Vec<db::HouseholdReceiptItem>> {
@@ -323,19 +323,22 @@ async fn items_of<A: App + HasDb>(
         .collect())
 }
 
-async fn with_items<A: App + HasDb>(app: &A, r: db::HouseholdReceipt) -> Result<HouseholdReceipt> {
+async fn with_items<A: App + HasDb + Sync>(
+    app: &A,
+    r: db::HouseholdReceipt,
+) -> Result<HouseholdReceipt> {
     let items = items_of(app, &r).await?;
     Ok(receipt_of(r, items))
 }
 
 /// `householdReceipts`: the receipts of these transactions (at most 100),
 /// oldest first within each, with their items.
-pub async fn receipts<A: App + HasDb>(
+pub async fn receipts<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     txn_ids: &[ID],
 ) -> Result<Vec<HouseholdReceipt>> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     if txn_ids.len() > MAX_RECEIPT_TXNS {
         return Err(anyhow!("At most {MAX_RECEIPT_TXNS} transactions at a time"));
     }
@@ -364,11 +367,11 @@ pub struct HouseholdReceiptCount {
 
 /// `householdReceiptCounts`: every transaction of the instance that has a
 /// receipt, with how many.
-pub async fn receipt_counts<A: App + HasDb>(
+pub async fn receipt_counts<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
 ) -> Result<Vec<HouseholdReceiptCount>> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let mut counts: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
     for txn_id in app
         .db()
@@ -388,25 +391,25 @@ pub async fn receipt_counts<A: App + HasDb>(
 
 /// `householdReceipt`: one receipt with its items; `NOT_FOUND` when it is
 /// missing, removed or another instance's.
-pub async fn receipt<A: App + HasDb>(
+pub async fn receipt<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     receipt_id: &str,
 ) -> Result<HouseholdReceipt> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let r = live_receipt(app, &instance, receipt_id).await?;
     with_items(app, r).await
 }
 
 /// `householdReceiptFile`: a download link for a receipt's file and, on
 /// request, the file itself when it is small enough to send inline.
-pub async fn receipt_file<A: App + HasDb + HasStorage>(
+pub async fn receipt_file<A: App + HasDb + HasStorage + Sync>(
     app: &A,
     instance_id: &str,
     receipt_id: &str,
     inline: bool,
 ) -> Result<HouseholdReceiptFile> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let r = live_receipt(app, &instance, receipt_id).await?;
     let file = r
         .file
@@ -452,14 +455,14 @@ fn new_key(instance_id: &str, filename: &str) -> String {
 /// The key is per household, not per transaction, so a file can be uploaded
 /// before the transaction it belongs to exists (`txn_id` is checked only
 /// when given): attaching is what ties it to one.
-pub async fn create_upload<A: App + HasDb + HasStorage>(
+pub async fn create_upload<A: App + HasDb + HasStorage + Sync>(
     app: &A,
     instance_id: &str,
     txn_id: Option<&str>,
     filename: &str,
     content_type: &str,
 ) -> Result<HouseholdReceiptUpload> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     if let Some(txn_id) = txn_id {
         live_txn(app, &instance, txn_id).await?;
     }
@@ -471,7 +474,7 @@ pub async fn create_upload<A: App + HasDb + HasStorage>(
 
 /// Write a receipt for `txn`, after the checks every way of adding one
 /// shares: room for another, and not the same file twice.
-async fn add_receipt<A: App + HasDb>(
+async fn add_receipt<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     txn: &db::HouseholdTxn,
@@ -523,7 +526,7 @@ async fn add_receipt<A: App + HasDb>(
 /// uploaded to a key from `createHouseholdReceiptUpload`, its text, or
 /// both.
 #[allow(clippy::too_many_arguments)]
-pub async fn attach<A: App + HasDb + HasStorage>(
+pub async fn attach<A: App + HasDb + HasStorage + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
@@ -532,7 +535,7 @@ pub async fn attach<A: App + HasDb + HasStorage>(
     content_type: Option<&str>,
     details: Option<&HouseholdReceiptDetailsInput>,
 ) -> Result<HouseholdReceipt> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let txn = live_txn(app, &instance, txn_id).await?;
     let details = details_of(details)?;
     let file = match key {
@@ -571,7 +574,7 @@ pub async fn attach<A: App + HasDb + HasStorage>(
 /// `uploadHouseholdReceipt`: the same in one call, for a file small enough
 /// (1 MiB) to send as base64 — the fallback for a client that can't PUT.
 #[allow(clippy::too_many_arguments)]
-pub async fn upload_inline<A: App + HasDb + HasStorage>(
+pub async fn upload_inline<A: App + HasDb + HasStorage + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
@@ -581,7 +584,7 @@ pub async fn upload_inline<A: App + HasDb + HasStorage>(
     content_base64: &str,
     details: Option<&HouseholdReceiptDetailsInput>,
 ) -> Result<HouseholdReceipt> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let txn = live_txn(app, &instance, txn_id).await?;
     let details = details_of(details)?;
     let content_type = receipt::check_content_type(content_type).map_err(|e| anyhow!(e))?;
@@ -615,13 +618,13 @@ pub async fn upload_inline<A: App + HasDb + HasStorage>(
 
 /// `updateHouseholdReceipt`: replace what a receipt says. The total can't
 /// change while it has items — they add up to it.
-pub async fn update_details<A: App + HasDb>(
+pub async fn update_details<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     receipt_id: &str,
     details: &HouseholdReceiptDetailsInput,
 ) -> Result<HouseholdReceipt> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let mut r = live_receipt(app, &instance, receipt_id).await?;
     let details = details_of(Some(details))?;
     if r.file.is_none() && details.text.is_none() {
@@ -641,8 +644,12 @@ pub async fn update_details<A: App + HasDb>(
 
 /// `removeHouseholdReceipt`: take a receipt off its transaction. The row
 /// and the file are kept.
-pub async fn remove<A: App + HasDb>(app: &A, instance_id: &str, receipt_id: &str) -> Result<bool> {
-    let instance = hh::household_instance(app, instance_id).await?;
+pub async fn remove<A: App + HasDb + Sync>(
+    app: &A,
+    instance_id: &str,
+    receipt_id: &str,
+) -> Result<bool> {
+    let instance = service::household_instance(app, instance_id).await?;
     let r = live_receipt(app, &instance, receipt_id).await?;
     app.db()
         .remove_household_receipt(&r.id, crate::clock::now_sec())
@@ -652,20 +659,20 @@ pub async fn remove<A: App + HasDb>(app: &A, instance_id: &str, receipt_id: &str
 
 /// `setHouseholdReceiptItems`: replace a receipt's item list. The lines
 /// must add up to `total_cents`, which becomes the receipt's total.
-pub async fn set_items<A: App + HasDb>(
+pub async fn set_items<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     receipt_id: &str,
     items: &[HouseholdReceiptItemInput],
     total_cents: i64,
 ) -> Result<HouseholdReceipt> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let mut r = live_receipt(app, &instance, receipt_id).await?;
     // Dated by the receipt, else by its transaction.
     let date = match &r.details.purchased_on {
         Some(d) => d.clone(),
         None => {
-            hh::instance_txn(app, &instance, &r.txn_id)
+            service::instance_txn(app, &instance, &r.txn_id)
                 .await?
                 .posted_date
         }
@@ -694,7 +701,7 @@ pub async fn set_items<A: App + HasDb>(
 /// `householdReceiptItems`: receipt lines whose name contains every word
 /// of `query`, dated `from..=to` (at most two years; by default the two
 /// years to today), newest first.
-pub async fn search_items<A: App + HasDb>(
+pub async fn search_items<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     query: &str,
@@ -702,7 +709,7 @@ pub async fn search_items<A: App + HasDb>(
     to: Option<&str>,
     limit: Option<i32>,
 ) -> Result<HouseholdReceiptItemMatches> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let tokens = receipt::search_tokens(query).map_err(|e| anyhow!(e))?;
     let to = match to {
         Some(t) => finance::validate_item_date(t).map_err(|e| anyhow!(e))?,
@@ -766,7 +773,7 @@ pub async fn search_items<A: App + HasDb>(
 /// arithmetic (`receipt::allocate`); the split itself goes through
 /// `splitHouseholdTransaction`, with everything that checks.
 #[allow(clippy::too_many_arguments)]
-pub async fn split_by_items<A: App + HasDb>(
+pub async fn split_by_items<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
@@ -777,7 +784,7 @@ pub async fn split_by_items<A: App + HasDb>(
     allow_scaling: bool,
     confidence: i32,
 ) -> Result<HouseholdItemSplitResult> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let txn = live_txn(app, &instance, txn_id).await?;
     let r = live_receipt(app, &instance, receipt_id).await?;
     if r.txn_id != txn.id {
@@ -800,20 +807,20 @@ pub async fn split_by_items<A: App + HasDb>(
         .collect::<Result<_>>()?;
     let shares = receipt::allocate(txn.amount_cents, &items, &lines, allow_scaling)
         .map_err(|e| anyhow!(e))?;
-    let mut parts: Vec<HouseholdSplitInput> = groups
+    let mut parts: Vec<SplitInput> = groups
         .iter()
         .zip(&shares.group_cents)
-        .map(|(group, amount_cents)| HouseholdSplitInput {
+        .map(|(group, amount_cents)| SplitInput {
             amount_cents: *amount_cents,
             note: group.note.clone(),
-            values: group.values.clone(),
+            values: group.values.clone().into(),
         })
         .collect();
     if shares.remainder_cents != 0 {
-        parts.push(HouseholdSplitInput {
+        parts.push(SplitInput {
             amount_cents: shares.remainder_cents,
             note: remainder_note.map(str::to_string),
-            values: HouseholdEnrichmentInput::default(),
+            values: Default::default(),
         });
     }
     if parts.len() < 2 {
@@ -822,9 +829,17 @@ pub async fn split_by_items<A: App + HasDb>(
              the transaction itself"
         ));
     }
-    let result = hh::split_transaction(ctx, app, instance_id, txn_id, &parts, confidence).await?;
+    let result = service::links::split(
+        app,
+        actor(ctx).writer()?,
+        instance_id,
+        txn_id,
+        &parts,
+        confidence,
+    )
+    .await?;
     Ok(HouseholdItemSplitResult {
-        result,
+        result: result.into(),
         receipt_total_cents: shares.receipt_total_cents,
         scaled: shares.scaled,
     })

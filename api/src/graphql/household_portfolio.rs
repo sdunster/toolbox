@@ -1,6 +1,6 @@
 //! GraphQL types and resolver bodies for a household's investments: holdings,
 //! their history, and what `household::portfolio` derives from it. Same guards
-//! as the rest of the household API (see `graphql/household.rs`).
+//! as the rest of the household API (see `household::service`).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,11 +12,12 @@ use crate::db::{self, HoldingEventDetail as Detail, HouseholdHolding, prelude::*
 use crate::error::ApiError;
 use crate::finance::{self, tax_year::FinancialYear};
 use crate::household::portfolio::{self as pf, EventKind, Timeline};
+use crate::household::service::household_instance;
 use crate::household::{fx, portfolio_workbook as workbook};
 use crate::storage::Handler as _;
 
 use super::auth::actor;
-use super::household::{caller_user_id, household_instance};
+use super::household::caller_user_id;
 
 /// Most entries one call may add.
 const MAX_NEW_EVENTS: usize = 50;
@@ -505,7 +506,7 @@ pub struct HouseholdInvestmentTaxYear {
 
 /// Every AUD/USD rate of the household, oldest first. Read whole: a holding
 /// can go back decades, and a decade is about 2,500 rows.
-async fn load_rates<A: App + HasDb>(
+async fn load_rates<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     holdings: &[HouseholdHolding],
@@ -524,7 +525,7 @@ async fn load_rates<A: App + HasDb>(
 
 /// Every holding of an instance, read consistently: a write's result and
 /// the version it is checked against must be the rows as they are now.
-async fn load_holdings<A: App + HasDb>(
+async fn load_holdings<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
 ) -> Result<Vec<HouseholdHolding>> {
@@ -546,7 +547,7 @@ async fn load_holdings<A: App + HasDb>(
 }
 
 /// [`load_holdings`], with one the index may not list yet.
-async fn load_holdings_with<A: App + HasDb>(
+async fn load_holdings_with<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     id: &str,
@@ -627,7 +628,7 @@ fn info(
     Ok((info, p.figures))
 }
 
-async fn people_names<A: App + HasDb>(
+async fn people_names<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
 ) -> Result<HashMap<String, String>> {
@@ -641,7 +642,7 @@ async fn people_names<A: App + HasDb>(
 }
 
 /// `householdPortfolio`.
-pub async fn portfolio<A: App + HasDb>(
+pub async fn portfolio<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     person_id: Option<&str>,
@@ -691,7 +692,7 @@ pub async fn portfolio<A: App + HasDb>(
 }
 
 /// `householdHolding`: `None` for one that's missing or not the caller's.
-pub async fn holding<A: App + HasDb>(
+pub async fn holding<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     id: &str,
@@ -714,7 +715,7 @@ pub async fn holding<A: App + HasDb>(
     Ok(Some(info(&all[at], &Timeline::of(&all), &rates)?.0))
 }
 
-async fn year_report<A: App + HasDb>(
+async fn year_report<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     financial_year: i32,
@@ -733,7 +734,7 @@ async fn year_report<A: App + HasDb>(
 }
 
 /// `householdInvestmentTaxYear`.
-pub async fn tax_year<A: App + HasDb>(
+pub async fn tax_year<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     financial_year: i32,
@@ -778,7 +779,7 @@ pub async fn tax_year<A: App + HasDb>(
 }
 
 /// `downloadHouseholdInvestmentWorkbook`.
-pub async fn download_workbook<A: App + HasDb + HasStorage>(
+pub async fn download_workbook<A: App + HasDb + HasStorage + Sync>(
     app: &A,
     instance_id: &str,
     financial_year: i32,
@@ -811,7 +812,7 @@ pub async fn download_workbook<A: App + HasDb + HasStorage>(
 
 // ── Writing ─────────────────────────────────────────────────────────────────
 
-async fn validated_fields<A: App + HasDb>(
+async fn validated_fields<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     input: &HouseholdHoldingInput,
@@ -850,7 +851,7 @@ async fn validated_fields<A: App + HasDb>(
 
 /// Write the holdings at `changed`, refused whole unless every one's history
 /// still works out, and return them as they now stand.
-async fn save<A: App + HasDb>(
+async fn save<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     mut all: Vec<HouseholdHolding>,
@@ -881,7 +882,11 @@ async fn save<A: App + HasDb>(
 }
 
 /// The instance a holding is in, if the caller may see it.
-async fn instance_of<A: App + HasDb>(ctx: &Context<'_>, app: &A, id: &str) -> Result<String> {
+async fn instance_of<A: App + HasDb + Sync>(
+    ctx: &Context<'_>,
+    app: &A,
+    id: &str,
+) -> Result<String> {
     let user = actor(ctx).require_user()?;
     let instance_id = app
         .db()
@@ -897,7 +902,7 @@ async fn instance_of<A: App + HasDb>(ctx: &Context<'_>, app: &A, id: &str) -> Re
     Ok(instance_id)
 }
 
-pub async fn create_holding<A: App + HasDb>(
+pub async fn create_holding<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     input: &HouseholdHoldingInput,
@@ -919,7 +924,7 @@ pub async fn create_holding<A: App + HasDb>(
     Ok(save(app, instance_id, all, &[at]).await?.remove(0))
 }
 
-pub async fn update_holding<A: App + HasDb>(
+pub async fn update_holding<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     id: &str,
@@ -937,7 +942,7 @@ pub async fn update_holding<A: App + HasDb>(
 }
 
 /// Only one with no history: entries are removed one by one, on purpose.
-pub async fn delete_holding<A: App + HasDb>(
+pub async fn delete_holding<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     id: &str,
@@ -967,7 +972,7 @@ fn last_day() -> Result<String> {
 }
 
 /// `addHouseholdHoldingEvents`: all of them or none.
-pub async fn add_events<A: App + HasDb>(
+pub async fn add_events<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
@@ -1033,7 +1038,7 @@ pub async fn add_events<A: App + HasDb>(
     save(app, instance_id, all, &changed).await
 }
 
-pub async fn update_event<A: App + HasDb>(
+pub async fn update_event<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     holding_id: &str,
@@ -1057,7 +1062,7 @@ pub async fn update_event<A: App + HasDb>(
     Ok(save(app, &instance_id, all, &[at]).await?.remove(0))
 }
 
-pub async fn remove_event<A: App + HasDb>(
+pub async fn remove_event<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     holding_id: &str,
@@ -1075,7 +1080,7 @@ pub async fn remove_event<A: App + HasDb>(
 
 /// `setHouseholdPrices`: each goes to every holding of its symbol. One older
 /// than a holding's price is ignored; a symbol nobody holds is refused.
-pub async fn set_prices<A: App + HasDb>(
+pub async fn set_prices<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     prices: &[HouseholdPriceInput],

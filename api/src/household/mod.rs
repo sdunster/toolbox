@@ -1,7 +1,7 @@
 //! Household instances: a family's personal finances — see CLAUDE.md's
-//! "Household" entry. This module holds the pure rules (validation now; the
-//! importers, dedup and reports as they land), so the GraphQL resolvers only
-//! load rows and call in here.
+//! "Household" entry. The modules here hold the pure rules (validation, the
+//! importers, dedup, reports); [`service`] holds the operations, which
+//! authorise the caller, load rows and call them.
 
 pub mod apple;
 pub mod balance;
@@ -25,6 +25,7 @@ pub mod provisional;
 pub mod receipt;
 pub mod rules;
 pub mod search;
+pub mod service;
 pub mod spread;
 pub mod statement;
 pub mod summary;

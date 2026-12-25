@@ -1,32 +1,29 @@
-//! GraphQL types and resolver bodies for household instances (see CLAUDE.md's
-//! "Household" entry). The resolvers themselves sit on `QueryRoot`/
-//! `MutationRoot` like everything else and call into here, which keeps the
-//! already-large `query.rs`/`mutations.rs` from growing by much.
-//!
-//! Every operation is `Member` (owner or agent) of a **household** instance;
-//! another kind is refused with a plain validation error through
-//! `db::require_instance_kind`, like the finance operations. Id-only reads
-//! and writes answer `null`/`NOT_FOUND` alike for a missing row and one in an
-//! instance the caller isn't a member of. Superusers get nothing — no
-//! `Member` — the same boundary as tickets and finance.
+//! GraphQL types for household instances (see CLAUDE.md's "Household" entry)
+//! and their conversions from and to `household::service`, which holds the
+//! operations and authorises the caller. The resolvers themselves sit on
+//! `QueryRoot`/`MutationRoot` like everything else.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
-use crate::access::is_member;
-use crate::app::{App, HasDb, HasStorage};
+use crate::app::{App, HasDb};
 use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::prelude::*;
-use crate::error::ApiError;
-use crate::finance;
-use crate::household::search::{self, Hit, Search};
-use crate::household::{self, fx, summary};
+use crate::household::{self, service};
 
-use super::auth::actor;
+/// Convert every row of a list.
+pub(super) fn into_all<T, U: From<T>>(rows: Vec<T>) -> Vec<U> {
+    rows.into_iter().map(U::from).collect()
+}
+
+/// The ids a caller listed, as the services take them.
+pub(super) fn id_strings(ids: Vec<ID>) -> Vec<String> {
+    ids.into_iter().map(|id| id.0).collect()
+}
 
 /// `household_person.kind`.
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
@@ -136,6 +133,33 @@ pub struct HouseholdAccountInput {
     pub opened_on: Option<String>,
     pub closed_on: Option<String>,
     pub notes: Option<String>,
+}
+
+impl From<HouseholdPersonInput> for service::people::PersonInput {
+    fn from(p: HouseholdPersonInput) -> Self {
+        Self {
+            name: p.name,
+            kind: p.kind.into(),
+        }
+    }
+}
+
+impl From<HouseholdAccountInput> for service::accounts::AccountInput {
+    fn from(a: HouseholdAccountInput) -> Self {
+        Self {
+            name: a.name,
+            institution: a.institution,
+            account_type: a.account_type.into(),
+            currency: a.currency,
+            account_number: a.account_number,
+            card_endings: a.card_endings,
+            holder_person_ids: a.holder_person_ids.into_iter().map(|i| i.0).collect(),
+            offsets_account_id: a.offsets_account_id.map(|i| i.0),
+            opened_on: a.opened_on,
+            closed_on: a.closed_on,
+            notes: a.notes,
+        }
+    }
 }
 
 /// One day's exchange rate (`household_fx_rate`).
@@ -307,311 +331,18 @@ impl<A: App + HasDb + Send + Sync + 'static> HouseholdAccount<A> {
     }
 }
 
-// ── Resolver bodies ─────────────────────────────────────────────────────────
-
-/// The instance, refused unless it's a household one: `NOT_FOUND` when
-/// missing, a validation error for another kind (`require_instance_kind`).
-/// The caller's `Member` guard has already run.
-pub(super) async fn household_instance<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<db::Instance> {
-    let instance = app
-        .db()
-        .get_instances(&[instance_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|i| !i.deleted)
-        .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
-    db::require_instance_kind(&instance, db::InstanceKind::Household).map_err(|e| anyhow!(e))?;
-    Ok(instance)
-}
-
-/// A person by id, `None` unless the caller is a member of its instance.
-pub async fn load_person<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<Option<db::HouseholdPerson>> {
-    let user = actor(ctx).require_user()?;
-    Ok(app
-        .db()
-        .get_household_people(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|p| user.is_member(&p.instance_id)))
-}
-
-/// An account by id, `None` unless the caller is a member of its instance.
-pub async fn load_account<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<Option<db::HouseholdAccount>> {
-    let user = actor(ctx).require_user()?;
-    Ok(app
-        .db()
-        .get_household_accounts(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|a| user.is_member(&a.instance_id)))
-}
-
-/// `householdPeople`: sorted by name, archived ones only on request.
-pub async fn list_people<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    include_archived: bool,
-) -> Result<Vec<db::HouseholdPerson>> {
-    household_instance(app, instance_id).await?;
-    let mut people = app
-        .db()
-        .list_household_people_by_instance(instance_id)
-        .await?;
-    if !include_archived {
-        people.retain(|p| !p.archived);
-    }
-    people.sort_by_key(|p| p.fields.name.to_lowercase());
-    Ok(people)
-}
-
-/// `householdAccounts`: open ones first, each group by name; closed ones
-/// only on request.
-pub async fn list_accounts<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    include_closed: bool,
-    card_ending: Option<&str>,
-) -> Result<Vec<db::HouseholdAccount>> {
-    household_instance(app, instance_id).await?;
-    let mut accounts = app
-        .db()
-        .list_household_accounts_by_instance(instance_id)
-        .await?;
-    if !include_closed {
-        accounts.retain(|a| a.fields.closed_on.is_none());
-    }
-    if let Some(raw) = card_ending {
-        let ending = household::normalize_card_ending(raw).map_err(|e| anyhow!(e))?;
-        accounts.retain(|a| a.fields.card_endings.contains(&ending));
-    }
-    accounts.sort_by_key(|a| (a.fields.closed_on.is_some(), a.fields.name.to_lowercase()));
-    Ok(accounts)
-}
-
-pub async fn create_person<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    input: &HouseholdPersonInput,
-) -> Result<db::HouseholdPerson> {
-    let instance = household_instance(app, instance_id).await?;
-    let fields = household::validate_person_fields(&input.name, input.kind.into())
-        .map_err(|e| anyhow!(e))?;
-    Ok(app
-        .db()
-        .create_household_person(&instance.id, &fields)
-        .await?)
-}
-
-pub async fn update_person<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-    input: &HouseholdPersonInput,
-    archived: bool,
-) -> Result<db::HouseholdPerson> {
-    let current = load_person(ctx, app, id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("HouseholdPerson", id))?;
-    let fields = household::validate_person_fields(&input.name, input.kind.into())
-        .map_err(|e| anyhow!(e))?;
-    app.db()
-        .update_household_person(&current.id, &fields, archived)
-        .await?;
-    Ok(db::HouseholdPerson {
-        fields,
-        archived,
-        updated_at: crate::clock::now_sec(),
-        ..current
-    })
-}
-
-/// Validate `input` against the instance's current accounts and people.
-async fn account_fields<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    self_id: Option<&str>,
-    input: &HouseholdAccountInput,
-) -> Result<db::HouseholdAccountFields> {
-    let accounts = app
-        .db()
-        .list_household_accounts_by_instance(instance_id)
-        .await?;
-    let people = app
-        .db()
-        .list_household_people_by_instance(instance_id)
-        .await?;
-    let holders: Vec<String> = input
-        .holder_person_ids
-        .iter()
-        .map(|i| i.to_string())
-        .collect();
-    household::validate_account_fields(
-        &household::AccountInput {
-            name: &input.name,
-            institution: &input.institution,
-            account_type: Some(input.account_type.into()),
-            currency: input.currency.as_deref(),
-            account_number: input.account_number.as_deref(),
-            card_endings: &input.card_endings,
-            holder_person_ids: &holders,
-            offsets_account_id: input.offsets_account_id.as_ref().map(|i| i.as_str()),
-            opened_on: input.opened_on.as_deref(),
-            closed_on: input.closed_on.as_deref(),
-            notes: input.notes.as_deref(),
-        },
-        self_id,
-        &accounts,
-        &people,
-    )
-    .map_err(|e| anyhow!(e))
-}
-
-pub async fn create_account<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    input: &HouseholdAccountInput,
-) -> Result<db::HouseholdAccount> {
-    let instance = household_instance(app, instance_id).await?;
-    let fields = account_fields(app, &instance.id, None, input).await?;
-    Ok(app
-        .db()
-        .create_household_account(&instance.id, &fields)
-        .await?)
-}
-
-pub async fn update_account<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-    input: &HouseholdAccountInput,
-) -> Result<db::HouseholdAccount> {
-    let current = load_account(ctx, app, id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("HouseholdAccount", id))?;
-    let fields = account_fields(app, &current.instance_id, Some(&current.id), input).await?;
-    app.db()
-        .update_household_account(&current.id, &fields)
-        .await?;
-    Ok(db::HouseholdAccount {
-        fields,
-        updated_at: crate::clock::now_sec(),
-        ..current
-    })
-}
-
 // ── FX rates ────────────────────────────────────────────────────────────────
 
-/// The longest span `householdFxRates` returns, in days (two years, like the
-/// finance reports): ~500 business-day rows.
-const MAX_FX_RANGE_DAYS: i64 = 731;
-
-/// `importHouseholdFxRates`: the caller's `InstanceOwner` guard has run.
-/// Parses RBA table F11.1 (`household::fx::parse_rba_f11`) and upserts every
-/// AUD/USD rate; a file that doesn't parse writes nothing.
-pub async fn import_fx_rates<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    csv: &str,
-) -> Result<FxImportResult> {
-    let instance = household_instance(app, instance_id).await?;
-    if csv.len() > fx::MAX_CSV_BYTES {
-        return Err(anyhow!(
-            "csv is too large ({} bytes; at most {})",
-            csv.len(),
-            fx::MAX_CSV_BYTES
-        ));
+impl From<service::fx::FxImport> for FxImportResult {
+    fn from(r: service::fx::FxImport) -> Self {
+        Self {
+            pair: r.pair,
+            imported: r.imported as i32,
+            skipped: r.skipped as i32,
+            first_date: r.first_date,
+            last_date: r.last_date,
+        }
     }
-    let parsed = fx::parse_rba_f11(csv).map_err(|e| anyhow!(e))?;
-    if parsed.rates.len() > fx::MAX_RATES {
-        return Err(anyhow!(
-            "csv has {} rates; at most {} per import",
-            parsed.rates.len(),
-            fx::MAX_RATES
-        ));
-    }
-    if parsed.rates.is_empty() {
-        return Err(anyhow!("csv contains no AUD/USD rates"));
-    }
-    let imported = app
-        .db()
-        .put_household_fx_rates(
-            &instance.id,
-            fx::PAIR_AUDUSD,
-            fx::SOURCE_RBA_F11,
-            &parsed.rates,
-        )
-        .await?;
-    let first_date = parsed.rates.iter().map(|r| r.date.as_str()).min();
-    let last_date = parsed.rates.iter().map(|r| r.date.as_str()).max();
-    Ok(FxImportResult {
-        pair: fx::PAIR_AUDUSD.to_string(),
-        imported: imported as i32,
-        skipped: parsed.skipped as i32,
-        first_date: first_date.map(str::to_string),
-        last_date: last_date.map(str::to_string),
-    })
-}
-
-/// `householdFxRate`: the nearest rate on or before `date`.
-pub async fn fx_rate_on_or_before<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    date: &str,
-    pair: &str,
-) -> Result<Option<HouseholdFxRate>> {
-    let instance = household_instance(app, instance_id).await?;
-    let pair = fx::validate_pair(pair).map_err(|e| anyhow!(e))?;
-    let date = finance::validate_item_date(date).map_err(|e| anyhow!(e))?;
-    Ok(app
-        .db()
-        .get_household_fx_rate_on_or_before(&instance.id, pair, &date)
-        .await?
-        .map(HouseholdFxRate::from))
-}
-
-/// `householdFxRates`: rates dated `from..=to`, ascending.
-pub async fn fx_rates_in_range<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    from: &str,
-    to: &str,
-    pair: &str,
-) -> Result<Vec<HouseholdFxRate>> {
-    let instance = household_instance(app, instance_id).await?;
-    let pair = fx::validate_pair(pair).map_err(|e| anyhow!(e))?;
-    let from = finance::validate_item_date(from).map_err(|e| anyhow!(e))?;
-    let to = finance::validate_item_date(to).map_err(|e| anyhow!(e))?;
-    let days = finance::report::days_between(&from, &to);
-    if days < 0 {
-        return Err(anyhow!("from must be on or before to"));
-    }
-    if days > MAX_FX_RANGE_DAYS {
-        return Err(anyhow!("A range can cover at most two years"));
-    }
-    Ok(app
-        .db()
-        .list_household_fx_rates(&instance.id, pair, &from, &to)
-        .await?
-        .into_iter()
-        .map(HouseholdFxRate::from)
-        .collect())
 }
 
 // ── Statement imports and transactions ──────────────────────────────────────
@@ -851,78 +582,14 @@ impl From<db::HouseholdTxn> for HouseholdTransaction {
     }
 }
 
-/// The longest span `householdTransactions` returns, in days.
-const MAX_TXN_RANGE_DAYS: i64 = 731;
-
-/// `importHouseholdStatement`: an account the caller can see, in a live
-/// household instance, then `household::import::import_file`.
-pub async fn import_statement<A: App + HasDb + HasStorage>(
-    ctx: &Context<'_>,
-    app: &A,
-    account_id: &str,
-    filename: &str,
-    content: &str,
-) -> Result<HouseholdImportResult> {
-    let account = load_account(ctx, app, account_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("HouseholdAccount", account_id))?;
-    household_instance(app, &account.instance_id).await?;
-    let user_id = match ctx.data_opt::<AuthInfo>() {
-        Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
-        _ => None,
-    };
-    let outcome = household::import::import_file(
-        app.db(),
-        app.storage(),
-        &account,
-        filename,
-        content.as_bytes(),
-        user_id,
-    )
-    .await?;
-    let provisional_suggestions =
-        super::household_provisional::suggestions_for_account(app, &account).await?;
-    Ok(HouseholdImportResult {
-        batch: outcome.batch.into(),
-        already_imported: outcome.already_imported,
-        provisional_suggestions,
-    })
-}
-
-/// An account of `instance_id`, refused (`NOT_FOUND`) if it's another's.
-pub(super) async fn instance_account<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: &str,
-) -> Result<db::HouseholdAccount> {
-    app.db()
-        .get_household_accounts(&[account_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|a| a.instance_id == instance_id)
-        .ok_or_else(|| ApiError::not_found("HouseholdAccount", account_id).into())
-}
-
-/// `householdImportBatches`: newest first, optionally one account's.
-pub async fn list_import_batches<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: Option<&str>,
-) -> Result<Vec<HouseholdImportBatch>> {
-    let instance = household_instance(app, instance_id).await?;
-    if let Some(a) = account_id {
-        instance_account(app, &instance.id, a).await?;
+impl From<service::imports::StatementImport> for HouseholdImportResult {
+    fn from(r: service::imports::StatementImport) -> Self {
+        Self {
+            batch: r.batch.into(),
+            already_imported: r.already_imported,
+            provisional_suggestions: into_all(r.provisional_suggestions),
+        }
     }
-    Ok(app
-        .db()
-        .list_household_import_batches_by_instance(&instance.id)
-        .await?
-        .into_iter()
-        .filter(|b| account_id.is_none_or(|a| b.account_id == a))
-        .map(HouseholdImportBatch::from)
-        .collect())
 }
 
 /// What `householdTransactions` narrows its listing by; every condition
@@ -1061,262 +728,48 @@ pub struct HouseholdTxnIssueCount {
     pub count: i32,
 }
 
-/// The ids of the instance's transactions with a live receipt.
-async fn receipt_txn_ids<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<std::collections::HashSet<String>> {
-    Ok(app
-        .db()
-        .list_household_receipt_txn_ids(instance_id)
-        .await?
-        .into_iter()
-        .collect())
-}
-
-/// The earliest date with an AUD/USD rate on or before it, as far as
-/// `txns` need to know: their earliest unconverted USD date when a rate
-/// covers it, else the first rate after it; `None` when there is none.
-async fn usd_rates_from<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    txns: &[db::HouseholdTxn],
-) -> Result<Option<String>> {
-    let Some(first) = txns
-        .iter()
-        .filter(|t| t.currency == "USD" && t.enrichment.aud_cents.is_none())
-        .map(|t| t.posted_date.as_str())
-        .min()
-    else {
-        return Ok(None);
-    };
-    let last = txns
-        .iter()
-        .map(|t| t.posted_date.as_str())
-        .max()
-        .unwrap_or(first);
-    let db = app.db();
-    if db
-        .get_household_fx_rate_on_or_before(instance_id, fx::PAIR_AUDUSD, first)
-        .await?
-        .is_some()
-    {
-        return Ok(Some(first.to_string()));
-    }
-    Ok(db
-        .list_household_fx_rates(instance_id, fx::PAIR_AUDUSD, first, last)
-        .await?
-        .into_iter()
-        .next()
-        .map(|r| r.date))
-}
-
-/// `householdTransactionIssueCounts`: how many of the transactions dated
-/// `from..=to` (every account's or one's) have each issue, every issue
-/// listed, in a fixed order.
-pub async fn issue_counts<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: Option<&str>,
-    from: &str,
-    to: &str,
-) -> Result<Vec<HouseholdTxnIssueCount>> {
-    use household::issues::{self as iss, Issue};
-    let instance = household_instance(app, instance_id).await?;
-    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
-    let receipts = receipt_txn_ids(app, &instance.id).await?;
-    let rates_from = usd_rates_from(app, &instance.id, &txns).await?;
-    let mut counts = std::collections::HashMap::<Issue, i32>::new();
-    for t in &txns {
-        let ctx = iss::Context {
-            has_receipt: receipts.contains(&t.id),
-            usd_rates_from: rates_from.as_deref(),
-        };
-        for i in iss::issues(t, ctx) {
-            *counts.entry(i).or_default() += 1;
+impl From<(household::issues::Issue, i32)> for HouseholdTxnIssueCount {
+    fn from((issue, count): (household::issues::Issue, i32)) -> Self {
+        Self {
+            issue: issue.into(),
+            count,
         }
     }
-    Ok(Issue::ALL
-        .into_iter()
-        .map(|i| HouseholdTxnIssueCount {
-            issue: i.into(),
-            count: counts.get(&i).copied().unwrap_or(0),
-        })
-        .collect())
 }
 
-/// `householdTransactions`: dated `from..=to` (at most two years), oldest
-/// first, every account's or one's, narrowed by `filter`.
-pub async fn list_transactions<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: Option<&str>,
-    from: &str,
-    to: &str,
-    narrow_by: Option<&HouseholdTransactionFilter>,
-) -> Result<Vec<HouseholdTransaction>> {
-    let instance = household_instance(app, instance_id).await?;
-    let filter = match narrow_by {
-        None => household::filter::TxnFilter::default(),
-        Some(f) => household::filter::TxnFilter::new(
-            f.description_contains.as_deref(),
-            f.min_amount_cents,
-            f.max_amount_cents,
-            f.merchant_id.as_ref().map(|m| m.as_str()),
-            f.has_receipt,
-        )
-        .map(|mut base| {
-            base.kind = f.kind.map(Into::into);
-            base.category = f.category.clone().filter(|c| !c.is_empty());
-            base.event_id = f.event_id.as_ref().map(|i| i.to_string());
-            base.beneficiary_person_id = f.beneficiary_person_id.as_ref().map(|i| i.to_string());
-            base.batch_id = f.batch_id.as_ref().map(|i| i.to_string());
-            base.money_in = f.money_in;
-            base.unconfirmed = f.unconfirmed;
-            base.flagged = f.flagged;
-            base.provisional = f.provisional;
-            base.issue = f.issue.map(Into::into);
-            base
-        })
-        .map_err(|e| anyhow!(e))?,
-    };
-    let mut filter = filter;
-    let search =
-        Search::parse(narrow_by.and_then(|f| f.search.as_deref())).map_err(|e| anyhow!(e))?;
-    let mut txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
-    if let Some(search) = &search {
-        let index = search_index(app, &instance.id).await?;
-        txns.retain(|t| index.hit(search, t).is_some());
-    }
-    // The receipts and rates are read once, and only when the filter asks
-    // about them.
-    let with_receipt = if filter.needs_receipts() {
-        receipt_txn_ids(app, &instance.id).await?
-    } else {
-        Default::default()
-    };
-    if filter.issue == Some(household::issues::Issue::Unconverted) {
-        filter.usd_rates_from = usd_rates_from(app, &instance.id, &txns).await?;
-    }
-    Ok(txns
-        .into_iter()
-        .filter(|t| filter.matches(t, with_receipt.contains(&t.id)))
-        .map(HouseholdTransaction::from)
-        .collect())
-}
-
-/// What a search looks in. The instance's receipts and their lines are read
-/// whole rather than by date: a line is dated by its receipt, which can be
-/// well away from the day the bank posted the payment.
-async fn search_index<A: App + HasDb>(app: &A, instance_id: &str) -> Result<search::Index> {
-    let db = app.db();
-    let merchants = db.list_household_merchants_by_instance(instance_id).await?;
-    let receipts = db.list_household_receipts_by_instance(instance_id).await?;
-    let items = db
-        .search_household_receipt_items(instance_id, "0000-01-01", "9999-12-31", &[])
-        .await?;
-    Ok(search::Index::new(
-        merchants.into_iter().map(|m| (m.id, m.name)),
-        &receipts,
-        items,
-    ))
-}
-
-/// `householdTransactionSearchLines`: the receipt lines that make the
-/// transactions dated `from..=to` match `search`, in the transactions'
-/// order. None for a transaction whose own text already has every word.
-pub async fn search_lines<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: Option<&str>,
-    from: &str,
-    to: &str,
-    search: Option<&str>,
-) -> Result<Vec<HouseholdSearchLine>> {
-    let instance = household_instance(app, instance_id).await?;
-    let Some(search) = Search::parse(search).map_err(|e| anyhow!(e))? else {
-        return Ok(vec![]);
-    };
-    let txns = live_txns_in_range(app, &instance, account_id, from, to).await?;
-    let index = search_index(app, &instance.id).await?;
-    let mut lines = vec![];
-    for t in &txns {
-        if let Some(Hit::Lines(found)) = index.hit(&search, t) {
-            lines.extend(found.into_iter().map(|i| HouseholdSearchLine {
-                txn_id: ID(t.id.clone()),
-                receipt_id: ID(i.receipt_id.clone()),
-                line: i.line as i32,
-                name: i.name.clone(),
-                amount_cents: i.amount_cents,
-            }));
+impl From<HouseholdTransactionFilter> for service::transactions::TransactionFilter {
+    fn from(f: HouseholdTransactionFilter) -> Self {
+        Self {
+            search: f.search,
+            description_contains: f.description_contains,
+            min_amount_cents: f.min_amount_cents,
+            max_amount_cents: f.max_amount_cents,
+            merchant_id: f.merchant_id.map(|i| i.0),
+            has_receipt: f.has_receipt,
+            kind: f.kind.map(Into::into),
+            category: f.category,
+            event_id: f.event_id.map(|i| i.0),
+            beneficiary_person_id: f.beneficiary_person_id.map(|i| i.0),
+            batch_id: f.batch_id.map(|i| i.0),
+            money_in: f.money_in,
+            unconfirmed: f.unconfirmed,
+            flagged: f.flagged,
+            provisional: f.provisional,
+            issue: f.issue.map(Into::into),
         }
     }
-    Ok(lines)
 }
 
-/// An instance's transactions dated `from..=to` (at most two years), oldest
-/// first, without the superseded ones — every account's or one's.
-pub(super) async fn live_txns_in_range<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    account_id: Option<&str>,
-    from: &str,
-    to: &str,
-) -> Result<Vec<db::HouseholdTxn>> {
-    let from = finance::validate_item_date(from).map_err(|e| anyhow!(e))?;
-    let to = finance::validate_item_date(to).map_err(|e| anyhow!(e))?;
-    let days = finance::report::days_between(&from, &to);
-    if days < 0 {
-        return Err(anyhow!("from must be on or before to"));
-    }
-    if days > MAX_TXN_RANGE_DAYS {
-        return Err(anyhow!("A range can cover at most two years"));
-    }
-    let txns = match account_id {
-        Some(a) => {
-            let account = instance_account(app, &instance.id, a).await?;
-            let mut txns = app
-                .db()
-                .list_household_txns_by_account(&account.id, Some(&from), Some(&to))
-                .await?;
-            // A provisional transaction is in no account's index.
-            let provisional = open_provisionals(app, &instance.id, Some(&account.id)).await?;
-            if !provisional.is_empty() {
-                txns.extend(provisional.into_iter().filter(|t| {
-                    t.posted_date.as_str() >= from.as_str() && t.posted_date.as_str() <= to.as_str()
-                }));
-                txns.sort_by(|a, b| a.posted_key.cmp(&b.posted_key));
-            }
-            txns
+impl From<service::transactions::SearchLine> for HouseholdSearchLine {
+    fn from(l: service::transactions::SearchLine) -> Self {
+        Self {
+            txn_id: ID(l.txn_id),
+            receipt_id: ID(l.item.receipt_id),
+            line: l.item.line as i32,
+            name: l.item.name,
+            amount_cents: l.item.amount_cents,
         }
-        None => {
-            app.db()
-                .list_household_txns_by_instance(&instance.id, Some(&from), Some(&to))
-                .await?
-        }
-    };
-    Ok(txns
-        .into_iter()
-        .filter(|t| t.superseded_at.is_none())
-        .collect())
-}
-
-/// The instance's open provisional transactions, every account's or one's.
-/// The index is eventually consistent, so each is checked again.
-pub(super) async fn open_provisionals<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: Option<&str>,
-) -> Result<Vec<db::HouseholdTxn>> {
-    Ok(app
-        .db()
-        .list_household_provisional_txns(instance_id)
-        .await?
-        .into_iter()
-        .filter(|t| {
-            t.is_provisional() && account_id.is_none_or(|a| t.account_id.as_deref() == Some(a))
-        })
-        .collect())
+    }
 }
 
 /// When `householdSpendingSummary` and `householdSpendingLines` count a
@@ -1330,6 +783,15 @@ pub enum HouseholdSpendingBasis {
     Paid,
 }
 
+impl From<household::summary::Basis> for HouseholdSpendingBasis {
+    fn from(b: household::summary::Basis) -> Self {
+        match b {
+            household::summary::Basis::Spread => Self::Spread,
+            household::summary::Basis::Paid => Self::Paid,
+        }
+    }
+}
+
 impl From<HouseholdSpendingBasis> for household::summary::Basis {
     fn from(b: HouseholdSpendingBasis) -> Self {
         match b {
@@ -1337,38 +799,6 @@ impl From<HouseholdSpendingBasis> for household::summary::Basis {
             HouseholdSpendingBasis::Paid => Self::Paid,
         }
     }
-}
-
-/// What a spending report reads: the transactions dated `from..=to` and,
-/// on the spread basis, those dated outside it whose spread reaches into
-/// it (`instance_id-spread_end-index`) — oldest first, none superseded.
-async fn report_txns<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    account_id: Option<&str>,
-    from: &str,
-    to: &str,
-    basis: HouseholdSpendingBasis,
-) -> Result<Vec<db::HouseholdTxn>> {
-    let mut txns = live_txns_in_range(app, instance, account_id, from, to).await?;
-    if basis == HouseholdSpendingBasis::Paid {
-        return Ok(txns);
-    }
-    let have: std::collections::HashSet<String> = txns.iter().map(|t| t.id.clone()).collect();
-    let reaching_in = app
-        .db()
-        .list_household_txns_spread_until(&instance.id, from)
-        .await?
-        .into_iter()
-        .filter(|t| t.superseded_at.is_none() && !have.contains(&t.id))
-        .filter(|t| account_id.is_none_or(|a| t.account_id.as_deref() == Some(a)))
-        // The index says where each ends; this is where it starts.
-        .filter(|t| {
-            household::spread::bounds(&t.enrichment).is_some_and(|(start, _)| start.as_str() <= to)
-        });
-    txns.extend(reaching_in);
-    txns.sort_by(|a, b| a.posted_key.cmp(&b.posted_key));
-    Ok(txns)
 }
 
 // ── Conflicts and coverage ──────────────────────────────────────────────────
@@ -1537,169 +967,21 @@ pub struct HouseholdAccountCoverage {
     pub open_conflicts: i32,
 }
 
-/// `householdConflicts`: newest first, open ones only unless asked.
-pub async fn list_conflicts<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    include_resolved: bool,
-) -> Result<Vec<db::HouseholdConflict>> {
-    let instance = household_instance(app, instance_id).await?;
-    Ok(app
-        .db()
-        .list_household_conflicts_by_instance(&instance.id)
-        .await?
-        .into_iter()
-        .filter(|c| include_resolved || c.resolution.is_none())
-        .collect())
-}
-
-/// `resolveHouseholdConflict`.
-pub async fn resolve_conflict<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-    resolution: db::ConflictResolution,
-) -> Result<db::HouseholdConflict> {
-    let user = actor(ctx).require_user()?;
-    let conflict = app
-        .db()
-        .get_household_conflicts(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    let conflict = user.member_record("HouseholdConflict", id, conflict, |c| &c.instance_id)?;
-    household_instance(app, &conflict.instance_id).await?;
-    if conflict.resolution.is_some() {
-        return Err(ApiError::conflict("This conflict is already resolved").into());
-    }
-    if !household::import::resolution_allowed(conflict.kind, resolution) {
-        return Err(anyhow!(
-            "{} can't resolve a {} conflict",
-            resolution.as_str(),
-            conflict.kind.as_str()
-        ));
-    }
-    let account = app
-        .db()
-        .get_household_accounts(&[conflict.account_id.as_str()])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("HouseholdAccount", &conflict.account_id))?;
-    let mut insert =
-        household::import::held_to_txns(&conflict, resolution, &account.fields.currency);
-    if !insert.is_empty() {
-        let rules = sorted_rules(app, &conflict.instance_id).await?;
-        household::rules::enrich_new(&rules, &mut insert);
-    }
-    let supersede: Vec<String> = if resolution == db::ConflictResolution::Supersede {
-        conflict.existing_txn_ids.clone()
-    } else {
-        Vec::new()
-    };
-    let user_id = match ctx.data_opt::<AuthInfo>() {
-        Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
-        _ => None,
-    };
-    let done = app
-        .db()
-        .resolve_household_conflict(&conflict.id, resolution, user_id, &insert, &supersede)
-        .await?;
-    if !done {
-        return Err(ApiError::conflict(
-            "The conflict changed while resolving it (already resolved, or its transactions \
-             were changed by another resolution) — read it again",
-        )
-        .into());
-    }
-    Ok(db::HouseholdConflict {
-        resolution: Some(resolution),
-        resolved_at: Some(crate::clock::now_sec()),
-        resolved_by_user_id: user_id.map(str::to_string),
-        ..conflict
-    })
-}
-
-/// One account's merged import ranges, gaps and open conflicts.
-struct AccountCoverage {
-    account: db::HouseholdAccount,
-    ranges: Vec<(String, String)>,
-    gaps: Vec<(String, String)>,
-    open_conflicts: i32,
-}
-
-/// Every account of the (already checked) instance, by name, with what its
-/// completed imports cover.
-async fn account_coverage<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<AccountCoverage>> {
-    let mut accounts = app
-        .db()
-        .list_household_accounts_by_instance(instance_id)
-        .await?;
-    accounts.sort_by(|a, b| {
-        a.fields
-            .name
-            .to_lowercase()
-            .cmp(&b.fields.name.to_lowercase())
-    });
-    let batches = app
-        .db()
-        .list_household_import_batches_by_instance(instance_id)
-        .await?;
-    let conflicts = app
-        .db()
-        .list_household_conflicts_by_instance(instance_id)
-        .await?;
-    Ok(accounts
-        .into_iter()
-        .map(|a| {
-            let spans: Vec<(String, String)> = batches
-                .iter()
-                .filter(|b| b.account_id == a.id && b.status == db::ImportBatchStatus::Complete)
-                .map(|b| (b.range_start.clone(), b.range_end.clone()))
-                .collect();
-            let ranges = household::coverage::merge_ranges(&spans);
-            let gaps = household::coverage::gaps(&ranges);
-            let open_conflicts = conflicts
-                .iter()
-                .filter(|c| c.account_id == a.id && c.resolution.is_none())
-                .count() as i32;
-            AccountCoverage {
-                account: a,
-                ranges,
-                gaps,
-                open_conflicts,
-            }
-        })
-        .collect())
-}
-
 fn date_range((start, end): (String, String)) -> HouseholdDateRange {
     HouseholdDateRange { start, end }
 }
 
-/// `householdCoverage`: every account (closed ones included), by name.
-pub async fn coverage<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<HouseholdAccountCoverage>> {
-    let instance = household_instance(app, instance_id).await?;
-    Ok(account_coverage(app, &instance.id)
-        .await?
-        .into_iter()
-        .map(|c| HouseholdAccountCoverage {
-            account_id: ID(c.account.id.clone()),
-            account_name: c.account.fields.name.clone(),
-            last_date: c.ranges.last().map(|r| r.1.clone()),
+impl From<service::imports::AccountCoverage> for HouseholdAccountCoverage {
+    fn from(c: service::imports::AccountCoverage) -> Self {
+        Self {
+            last_date: c.last_date().map(str::to_string),
+            account_id: ID(c.account.id),
+            account_name: c.account.fields.name,
             ranges: c.ranges.into_iter().map(date_range).collect(),
             gaps: c.gaps.into_iter().map(date_range).collect(),
             open_conflicts: c.open_conflicts,
-        })
-        .collect())
+        }
+    }
 }
 
 // ── Import checklist ────────────────────────────────────────────────────────
@@ -1774,74 +1056,40 @@ pub struct HouseholdImportChecklist {
     pub open_conflicts: i32,
 }
 
-/// `householdImportChecklist`: what to export from each bank next.
-pub async fn import_checklist<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    due_after_days: Option<i32>,
-) -> Result<HouseholdImportChecklist> {
-    let due_after = due_after_days
-        .map(i64::from)
-        .unwrap_or(household::checklist::DEFAULT_DUE_AFTER_DAYS);
-    if !(0..=365).contains(&due_after) {
-        return Err(anyhow!("dueAfterDays must be between 0 and 365"));
-    }
-    let instance = household_instance(app, instance_id).await?;
-    let coverage = account_coverage(app, &instance.id).await?;
-    let mut last_check: std::collections::HashMap<String, String> = Default::default();
-    for c in app
-        .db()
-        .list_household_balance_checks_by_instance(&instance.id)
-        .await?
-    {
-        let e = last_check.entry(c.account_id).or_default();
-        if c.date > *e {
-            *e = c.date;
+impl From<service::imports::ChecklistItem> for HouseholdImportChecklistItem {
+    fn from(i: service::imports::ChecklistItem) -> Self {
+        let (c, next) = (i.coverage, i.next);
+        Self {
+            last_date: c.last_date().map(str::to_string),
+            account_id: ID(c.account.id),
+            account_name: c.account.fields.name,
+            institution: c.account.fields.institution,
+            currency: c.account.fields.currency,
+            status: next.status.into(),
+            days_behind: next.days_behind.map(|d| d as i32),
+            export_from: next.export_from,
+            export_to: next.export_to,
+            file_format: next.format.map(|f| f.format.to_string()),
+            running_balance: next.format.is_some_and(|f| f.running_balance),
+            last_balance_check_date: i.last_balance_check_date,
+            balance_check_due: next.balance_check_due,
+            gaps: c.gaps.into_iter().map(date_range).collect(),
+            open_conflicts: c.open_conflicts,
         }
     }
-    let today = crate::finance::today_utc();
-    let items: Vec<HouseholdImportChecklistItem> = coverage
-        .into_iter()
-        .filter_map(|c| {
-            let last_date = c.ranges.last().map(|r| r.1.clone());
-            let last_balance = last_check.get(&c.account.id).cloned();
-            let i = household::checklist::item(
-                &c.account.fields,
-                last_date.as_deref(),
-                last_balance.as_deref(),
-                &today,
-                due_after,
-            )?;
-            Some(HouseholdImportChecklistItem {
-                account_id: ID(c.account.id.clone()),
-                account_name: c.account.fields.name.clone(),
-                institution: c.account.fields.institution.clone(),
-                currency: c.account.fields.currency.clone(),
-                status: i.status.into(),
-                last_date,
-                days_behind: i.days_behind.map(|d| d as i32),
-                export_from: i.export_from,
-                export_to: i.export_to,
-                file_format: i.format.map(|f| f.format.to_string()),
-                running_balance: i.format.is_some_and(|f| f.running_balance),
-                last_balance_check_date: last_balance,
-                balance_check_due: i.balance_check_due,
-                gaps: c.gaps.into_iter().map(date_range).collect(),
-                open_conflicts: c.open_conflicts,
-            })
-        })
-        .collect();
-    Ok(HouseholdImportChecklist {
-        as_of: today,
-        due_after_days: due_after as i32,
-        due_count: items
-            .iter()
-            .filter(|i| i.status != HouseholdImportStatus::UpToDate)
-            .count() as i32,
-        balance_checks_due: items.iter().filter(|i| i.balance_check_due).count() as i32,
-        open_conflicts: items.iter().map(|i| i.open_conflicts).sum(),
-        items,
-    })
+}
+
+impl From<service::imports::ImportChecklist> for HouseholdImportChecklist {
+    fn from(c: service::imports::ImportChecklist) -> Self {
+        Self {
+            as_of: c.as_of,
+            due_after_days: c.due_after_days as i32,
+            due_count: c.due_count as i32,
+            balance_checks_due: c.balance_checks_due as i32,
+            open_conflicts: c.open_conflicts,
+            items: into_all(c.items),
+        }
+    }
 }
 
 // ── Balance checks ──────────────────────────────────────────────────────────
@@ -1868,37 +1116,10 @@ pub struct HouseholdBalanceCheck {
     pub created_at: i64,
 }
 
-/// Evaluate one account's checks (any order) against its transactions and
-/// import coverage; returned oldest first.
-async fn evaluate_checks<A: App + HasDb>(
-    app: &A,
-    account_id: &str,
-    mut checks: Vec<db::HouseholdBalanceCheck>,
-    batches: &[db::HouseholdImportBatch],
-) -> Result<Vec<HouseholdBalanceCheck>> {
-    checks.sort_by(|a, b| a.date.cmp(&b.date));
-    let txns: Vec<db::HouseholdTxn> = app
-        .db()
-        .list_household_txns_by_account(account_id, None, None)
-        .await?
-        .into_iter()
-        .filter(|t| t.superseded_at.is_none())
-        .collect();
-    let spans: Vec<(String, String)> = batches
-        .iter()
-        .filter(|b| b.account_id == account_id && b.status == db::ImportBatchStatus::Complete)
-        .map(|b| (b.range_start.clone(), b.range_end.clone()))
-        .collect();
-    let covered = household::coverage::merge_ranges(&spans);
-    let inputs: Vec<(String, i64)> = checks
-        .iter()
-        .map(|c| (c.date.clone(), c.balance_cents))
-        .collect();
-    let evaluations = household::balance::evaluate(&inputs, &txns, &covered);
-    Ok(checks
-        .into_iter()
-        .zip(evaluations)
-        .map(|(c, e)| HouseholdBalanceCheck {
+impl From<service::balances::EvaluatedCheck> for HouseholdBalanceCheck {
+    fn from(e: service::balances::EvaluatedCheck) -> Self {
+        let (c, e) = (e.check, e.evaluation);
+        Self {
             id: ID(c.id),
             account_id: ID(c.account_id),
             date: c.date,
@@ -1909,120 +1130,8 @@ async fn evaluate_checks<A: App + HasDb>(
             difference_cents: e.expected_cents.map(|x| c.balance_cents - x),
             detail: e.detail,
             created_at: c.created_at as i64,
-        })
-        .collect())
-}
-
-/// `householdBalanceChecks`: every account's (grouped by account, each
-/// oldest first) or one's.
-pub async fn list_balance_checks<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: Option<&str>,
-) -> Result<Vec<HouseholdBalanceCheck>> {
-    let instance = household_instance(app, instance_id).await?;
-    if let Some(a) = account_id {
-        instance_account(app, &instance.id, a).await?;
-    }
-    let mut by_account: std::collections::BTreeMap<String, Vec<db::HouseholdBalanceCheck>> =
-        Default::default();
-    for c in app
-        .db()
-        .list_household_balance_checks_by_instance(&instance.id)
-        .await?
-    {
-        if account_id.is_none_or(|a| c.account_id == a) {
-            by_account.entry(c.account_id.clone()).or_default().push(c);
         }
     }
-    if by_account.is_empty() {
-        return Ok(Vec::new());
-    }
-    let batches = app
-        .db()
-        .list_household_import_batches_by_instance(&instance.id)
-        .await?;
-    let mut out = Vec::new();
-    for (account, checks) in by_account {
-        out.extend(evaluate_checks(app, &account, checks, &batches).await?);
-    }
-    Ok(out)
-}
-
-/// `recordHouseholdBalance`: write (or replace) the account's balance for a
-/// day and report how it compares.
-pub async fn record_balance<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    account_id: &str,
-    date: &str,
-    balance_cents: i64,
-    note: Option<&str>,
-) -> Result<HouseholdBalanceCheck> {
-    let account = load_account(ctx, app, account_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("HouseholdAccount", account_id))?;
-    household_instance(app, &account.instance_id).await?;
-    // Tomorrow in UTC, so "today" is accepted in every timezone.
-    let latest = finance::add_days(&finance::today_utc(), 1).map_err(|e| anyhow!(e))?;
-    let (date, note) = household::balance::validate_check(date, balance_cents, note, &latest)
-        .map_err(|e| anyhow!(e))?;
-    let user_id = match ctx.data_opt::<AuthInfo>() {
-        Some(AuthInfo::User { id, .. }) => Some(id.clone()),
-        _ => None,
-    };
-    let check = db::HouseholdBalanceCheck {
-        id: db::HouseholdBalanceCheck::make_id(&account.id, &date),
-        instance_id: account.instance_id.clone(),
-        account_id: account.id.clone(),
-        date,
-        balance_cents,
-        note,
-        recorded_by_user_id: user_id,
-        created_at: crate::clock::now_sec(),
-    };
-    app.db().put_household_balance_check(&check).await?;
-    // Evaluate against the account's other checks: one without a running
-    // balance is compared with the check before it.
-    let mut checks: Vec<db::HouseholdBalanceCheck> = app
-        .db()
-        .list_household_balance_checks_by_instance(&account.instance_id)
-        .await?
-        .into_iter()
-        .filter(|c| c.account_id == account.id && c.id != check.id)
-        .collect();
-    let id = check.id.clone();
-    checks.push(check);
-    let batches = app
-        .db()
-        .list_household_import_batches_by_instance(&account.instance_id)
-        .await?;
-    evaluate_checks(app, &account.id, checks, &batches)
-        .await?
-        .into_iter()
-        .find(|c| c.id.as_str() == id)
-        .ok_or_else(|| anyhow!("balance check {id} vanished while evaluating it"))
-}
-
-/// `removeHouseholdBalanceCheck`: delete one (a mistyped balance or day).
-/// Returns its id.
-pub async fn remove_balance_check<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<String> {
-    let user = actor(ctx).require_user()?;
-    let check = app
-        .db()
-        .get_household_balance_checks(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    let check = user.member_record("HouseholdBalanceCheck", id, check, |c| &c.instance_id)?;
-    household_instance(app, &check.instance_id).await?;
-    app.db().delete_household_balance_check(&check.id).await?;
-    Ok(check.id)
 }
 
 // ── Enrichment ──────────────────────────────────────────────────────────────
@@ -2268,23 +1377,14 @@ pub struct HouseholdSpreadInput {
     pub backward: Option<bool>,
 }
 
-fn spread_spec(v: &HouseholdSpreadInput) -> std::result::Result<db::SpreadSpec, String> {
-    match (&v.from, &v.to, v.months) {
-        (Some(from), Some(to), None) if v.backward.is_none() => {
-            Ok(db::SpreadSpec::Dates(db::TxnSpread {
-                from: from.clone(),
-                to: to.clone(),
-            }))
+impl From<HouseholdSpreadInput> for service::enrichment::SpreadInput {
+    fn from(s: HouseholdSpreadInput) -> Self {
+        Self {
+            from: s.from,
+            to: s.to,
+            months: s.months,
+            backward: s.backward,
         }
-        (None, None, Some(months)) => Ok(db::SpreadSpec::Months {
-            months: u32::try_from(months)
-                .map_err(|_| "a spread's months can't be negative".to_string())?,
-            backward: v.backward.unwrap_or(false),
-        }),
-        _ => Err(
-            "a spread is either from and to, or months (with backward if it runs back from              the payment)"
-                .into(),
-        ),
     }
 }
 
@@ -2316,6 +1416,15 @@ pub enum HouseholdFinanceLinkKind {
     InvoicePayment,
     /// The payment of an expense.
     Expense,
+}
+
+impl From<HouseholdFinanceLinkKind> for db::FinanceLinkKind {
+    fn from(k: HouseholdFinanceLinkKind) -> Self {
+        match k {
+            HouseholdFinanceLinkKind::InvoicePayment => Self::InvoicePayment,
+            HouseholdFinanceLinkKind::Expense => Self::Expense,
+        }
+    }
 }
 
 /// A transaction's pointer to a record in a finance instance.
@@ -2503,73 +1612,6 @@ impl From<db::HouseholdMerchant> for HouseholdMerchant {
     }
 }
 
-/// `householdMerchants`: by name.
-pub async fn list_merchants<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<HouseholdMerchant>> {
-    let instance = household_instance(app, instance_id).await?;
-    let mut merchants = app
-        .db()
-        .list_household_merchants_by_instance(&instance.id)
-        .await?;
-    merchants.sort_by_key(|m| m.name.to_lowercase());
-    Ok(merchants.into_iter().map(Into::into).collect())
-}
-
-/// `createHouseholdMerchant`: names are unique in a household, ignoring case.
-pub async fn create_merchant<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    name: &str,
-) -> Result<HouseholdMerchant> {
-    let instance = household_instance(app, instance_id).await?;
-    let existing = app
-        .db()
-        .list_household_merchants_by_instance(&instance.id)
-        .await?;
-    let name = household::validate_merchant_name(name, None, &existing).map_err(|e| anyhow!(e))?;
-    Ok(app
-        .db()
-        .create_household_merchant(&instance.id, &name)
-        .await?
-        .into())
-}
-
-/// `updateHouseholdMerchant`: rename.
-pub async fn update_merchant<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-    name: &str,
-) -> Result<HouseholdMerchant> {
-    let user = actor(ctx).require_user()?;
-    let current = app
-        .db()
-        .get_household_merchants(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    let current = user.member_record("HouseholdMerchant", id, current, |m| &m.instance_id)?;
-    household_instance(app, &current.instance_id).await?;
-    let existing = app
-        .db()
-        .list_household_merchants_by_instance(&current.instance_id)
-        .await?;
-    let name = household::validate_merchant_name(name, Some(&current.id), &existing)
-        .map_err(|e| anyhow!(e))?;
-    app.db()
-        .update_household_merchant(&current.id, &name)
-        .await?;
-    Ok(db::HouseholdMerchant {
-        name,
-        updated_at: crate::clock::now_sec(),
-        ..current
-    }
-    .into())
-}
-
 /// A one-off a household's transactions can belong to — a trip, a build
 /// (`householdEvents`). A transaction's `eventId` is one of these.
 #[derive(SimpleObject, Clone, Debug)]
@@ -2599,289 +1641,50 @@ impl From<db::HouseholdEvent> for HouseholdEvent {
     }
 }
 
-/// `householdEvents`: by name, archived ones only when asked for.
-pub async fn list_events<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    include_archived: bool,
-) -> Result<Vec<HouseholdEvent>> {
-    let instance = household_instance(app, instance_id).await?;
-    let mut events: Vec<db::HouseholdEvent> = instance
-        .household_events
-        .into_iter()
-        .filter(|e| include_archived || !e.archived)
-        .collect();
-    events.sort_by_key(|e| e.name.to_lowercase());
-    Ok(events.into_iter().map(Into::into).collect())
-}
-
-/// Write `events` over the list `instance` was read with — `CONFLICT` if it
-/// changed in between.
-async fn save_events<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    events: &[db::HouseholdEvent],
-) -> Result<()> {
-    if !app
-        .db()
-        .set_household_events(&instance.id, &instance.household_events, events)
-        .await?
-    {
-        return Err(ApiError::conflict(
-            "The household's events changed while you were editing them — try again",
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// `createHouseholdEvent`: names are unique in a household, ignoring case.
-pub async fn create_event<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    name: &str,
-    description: Option<&str>,
-) -> Result<HouseholdEvent> {
-    use household::event;
-    let instance = household_instance(app, instance_id).await?;
-    event::check_room(&instance.household_events).map_err(|e| anyhow!(e))?;
-    let name =
-        event::validate_name(name, None, &instance.household_events).map_err(|e| anyhow!(e))?;
-    let description = event::validate_description(description).map_err(|e| anyhow!(e))?;
-    let now = crate::clock::now_sec();
-    let created = db::HouseholdEvent {
-        id: crate::dynamodb::new_id(),
-        name,
-        description,
-        archived: false,
-        created_at: now,
-        updated_at: now,
-    };
-    let mut events = instance.household_events.clone();
-    events.push(created.clone());
-    save_events(app, &instance, &events).await?;
-    Ok(created.into())
-}
-
-/// `updateHouseholdEvent`: only what is given changes — the name, the
-/// description (a blank one removes it) and `archived`. Transactions carry
-/// the event's id, so a rename shows on all of them. `NOT_FOUND` for an id
-/// the household doesn't have.
-pub async fn update_event<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    id: &str,
-    name: Option<&str>,
-    description: Option<&str>,
-    archived: Option<bool>,
-) -> Result<HouseholdEvent> {
-    let instance = household_instance(app, instance_id).await?;
-    let new_name = name
-        .map(|n| household::event::validate_name(n, Some(id), &instance.household_events))
-        .transpose()
-        .map_err(|e| anyhow!(e))?;
-    let mut events = instance.household_events.clone();
-    let event = events
-        .iter_mut()
-        .find(|e| e.id == id)
-        .ok_or_else(|| ApiError::not_found("HouseholdEvent", id))?;
-    let new_name = new_name.unwrap_or_else(|| event.name.clone());
-    let description = match description {
-        Some(d) => household::event::validate_description(Some(d)).map_err(|e| anyhow!(e))?,
-        None => event.description.clone(),
-    };
-    let archived = archived.unwrap_or(event.archived);
-    if event.name == new_name && event.description == description && event.archived == archived {
-        return Ok(event.clone().into());
-    }
-    event.name = new_name;
-    event.description = description;
-    event.archived = archived;
-    event.updated_at = crate::clock::now_sec();
-    let updated = event.clone();
-    save_events(app, &instance, &events).await?;
-    Ok(updated.into())
-}
-
-pub(super) fn raw_patch(
-    v: &HouseholdEnrichmentInput,
-) -> std::result::Result<household::enrich::RawPatch<'_>, String> {
-    Ok(household::enrich::RawPatch {
-        spread: v.spread.as_ref().map(spread_spec).transpose()?,
-        kind: v.kind.map(Into::into),
-        category: v.category.as_deref(),
-        merchant_id: v.merchant_id.as_ref().map(|i| i.as_str()),
-        tags: v.tags.as_deref(),
-        beneficiary_person_id: v.beneficiary_person_id.as_ref().map(|i| i.as_str()),
-        essential: v.essential,
-        business: v.business,
-        event_id: v.event_id.as_ref().map(|i| i.as_str()),
-    })
-}
-
-/// Every merchant, person and event the patches refer to must be this
-/// household's.
-pub(super) async fn check_patch_refs<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    patches: &[&household::enrich::Patch],
-) -> Result<()> {
-    let wanted = |pick: fn(&household::enrich::Patch) -> Option<&String>| -> Vec<String> {
-        let mut v: Vec<String> = patches.iter().filter_map(|p| pick(p).cloned()).collect();
-        v.sort();
-        v.dedup();
-        v
-    };
-    for id in wanted(|p| p.event_id.as_ref()) {
-        household::event::check_assignable(&id, &instance.household_events)
-            .map_err(|e| anyhow!(e))?;
-    }
-    let merchant_ids = wanted(|p| p.merchant_id.as_ref());
-    if !merchant_ids.is_empty() {
-        let found = app.db().get_household_merchants(&merchant_ids).await?;
-        for (id, m) in merchant_ids.iter().zip(found) {
-            if m.is_none_or(|m| m.instance_id != instance.id) {
-                return Err(anyhow!(
-                    "merchantId {id:?} is not a merchant of this household"
-                ));
-            }
+impl From<HouseholdEnrichmentInput> for service::enrichment::EnrichmentInput {
+    fn from(v: HouseholdEnrichmentInput) -> Self {
+        Self {
+            kind: v.kind.map(Into::into),
+            category: v.category,
+            merchant_id: v.merchant_id.map(|i| i.0),
+            tags: v.tags,
+            beneficiary_person_id: v.beneficiary_person_id.map(|i| i.0),
+            essential: v.essential,
+            business: v.business,
+            event_id: v.event_id.map(|i| i.0),
+            spread: v.spread.map(Into::into),
         }
     }
-    let person_ids = wanted(|p| p.beneficiary_person_id.as_ref());
-    if !person_ids.is_empty() {
-        let found = app.db().get_household_people(&person_ids).await?;
-        for (id, p) in person_ids.iter().zip(found) {
-            if p.is_none_or(|p| p.instance_id != instance.id) {
-                return Err(anyhow!(
-                    "beneficiaryPersonId {id:?} is not a person of this household"
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
-/// Validate a batch before anything is written: its size, every patch's own
-/// values, every transaction (in this instance, not superseded, named once)
-/// and every merchant, person and event it refers to. Returns the patches and the
-/// transactions, in the batch's order.
-async fn check_enrichment_batch<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    items: &[(&str, &HouseholdEnrichmentInput)],
-) -> Result<Vec<(household::enrich::Patch, db::HouseholdTxn)>> {
-    use household::enrich;
-    if items.is_empty() {
-        return Err(anyhow!("nothing to do: the list is empty"));
-    }
-    if items.len() > enrich::MAX_BATCH {
-        return Err(anyhow!(
-            "at most {} transactions in one call",
-            enrich::MAX_BATCH
-        ));
-    }
-    let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
-    let mut seen = std::collections::HashSet::new();
-    if let Some(dup) = ids.iter().find(|id| !seen.insert(**id)) {
-        return Err(anyhow!("transaction {dup} is listed twice"));
-    }
-    let patches = items
-        .iter()
-        .map(|(id, v)| {
-            raw_patch(v)
-                .and_then(|raw| enrich::validate_patch(&raw))
-                .map_err(|e| anyhow!("{id}: {e}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let txns = app.db().get_household_txns(&ids).await?;
-    let mut out = Vec::with_capacity(items.len());
-    for ((id, mut patch), txn) in ids.iter().zip(patches).zip(txns) {
-        let txn = txn
-            .filter(|t| t.instance_id == instance.id)
-            .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id))?;
-        // Months become the days they cover from this transaction's date.
-        patch
-            .resolve_spread(&txn.posted_date)
-            .map_err(|e| anyhow!("{id}: {e}"))?;
-        if txn.superseded_at.is_some() {
-            return Err(anyhow!(
-                "transaction {id} was superseded and can't be enriched"
-            ));
+impl From<HouseholdEnrichmentProposal> for service::enrichment::Proposal {
+    fn from(p: HouseholdEnrichmentProposal) -> Self {
+        Self {
+            txn_id: p.txn_id.0,
+            values: p.values.into(),
+            confidence: p.confidence,
         }
-        out.push((patch, txn));
     }
-    let patches: Vec<&enrich::Patch> = out.iter().map(|(p, _)| p).collect();
-    check_patch_refs(app, instance, &patches).await?;
-    Ok(out)
 }
 
-/// What one enrichment write is, for its history row.
-struct EnrichmentWrite<'a> {
-    action: db::EnrichmentAction,
-    source: db::EnrichmentSource,
-    confidence: Option<u8>,
-    user_id: Option<&'a str>,
+impl From<HouseholdEnrichmentConfirmation> for service::enrichment::Confirmation {
+    fn from(c: HouseholdEnrichmentConfirmation) -> Self {
+        Self {
+            txn_id: c.txn_id.0,
+            values: c.values.into(),
+            clear: into_all(c.clear),
+        }
+    }
 }
 
-/// The fields a computed change touched, and those it left alone.
-type FieldChange = (
-    db::TxnEnrichment,
-    Vec<household::enrich::Field>,
-    Vec<household::enrich::Field>,
-);
-
-/// Write one transaction's enrichment with its history row, recomputing
-/// from a fresh read if another write got in first. Nothing is written
-/// (and no history added) when `compute` changes nothing.
-async fn write_enrichment<A: App + HasDb>(
-    app: &A,
-    mut txn: db::HouseholdTxn,
-    write: &EnrichmentWrite<'_>,
-    compute: impl Fn(&db::TxnEnrichment) -> Result<FieldChange>,
-) -> Result<HouseholdEnrichmentResult> {
-    for _ in 0..3 {
-        let (after, applied, skipped) = compute(&txn.enrichment)?;
-        if !applied.is_empty() {
-            let event = db::HouseholdEnrichmentEvent {
-                id: crate::dynamodb::new_id(),
-                instance_id: txn.instance_id.clone(),
-                txn_id: txn.id.clone(),
-                created_at: crate::clock::now_sec(),
-                actor_user_id: write.user_id.map(str::to_string),
-                action: write.action,
-                source: write.source,
-                confidence: write.confidence,
-                fields: applied.iter().map(|f| f.as_str().to_string()).collect(),
-                after: after.clone(),
-            };
-            let done = app
-                .db()
-                .update_household_txn_enrichment(&txn.id, txn.enrichment_version, &after, &event)
-                .await?;
-            if !done {
-                txn = app
-                    .db()
-                    .get_household_txns(&[txn.id.as_str()])
-                    .await?
-                    .into_iter()
-                    .next()
-                    .flatten()
-                    .ok_or_else(|| ApiError::not_found("HouseholdTransaction", &txn.id))?;
-                continue;
-            }
-            txn.enrichment = after;
-            txn.enrichment_version += 1;
+impl From<service::enrichment::Enriched> for HouseholdEnrichmentResult {
+    fn from(e: service::enrichment::Enriched) -> Self {
+        Self {
+            transaction: e.txn.into(),
+            applied: into_all(e.applied),
+            skipped: into_all(e.skipped),
         }
-        return Ok(HouseholdEnrichmentResult {
-            transaction: txn.into(),
-            applied: applied.into_iter().map(Into::into).collect(),
-            skipped: skipped.into_iter().map(Into::into).collect(),
-        });
     }
-    Err(ApiError::conflict(
-        "The transaction's enrichment kept changing while writing it — try again",
-    )
-    .into())
 }
 
 pub(super) fn caller_user_id<'a>(ctx: &'a Context<'_>) -> Option<&'a str> {
@@ -2889,96 +1692,6 @@ pub(super) fn caller_user_id<'a>(ctx: &'a Context<'_>) -> Option<&'a str> {
         Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
         _ => None,
     }
-}
-
-/// `proposeHouseholdEnrichment`: suggestions from an AI client. A field a
-/// person set or confirmed is skipped, never overwritten.
-pub async fn propose_enrichment<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    proposals: &[HouseholdEnrichmentProposal],
-) -> Result<Vec<HouseholdEnrichmentResult>> {
-    use household::enrich;
-    let instance = household_instance(app, instance_id).await?;
-    if let Some(p) = proposals
-        .iter()
-        .find(|p| !(0..=100).contains(&p.confidence))
-    {
-        return Err(anyhow!(
-            "{}: confidence must be 0 to 100",
-            p.txn_id.as_str()
-        ));
-    }
-    let items: Vec<(&str, &HouseholdEnrichmentInput)> = proposals
-        .iter()
-        .map(|p| (p.txn_id.as_str(), &p.values))
-        .collect();
-    let checked = check_enrichment_batch(app, &instance, &items).await?;
-    if let Some((_, t)) = checked.iter().find(|(p, _)| p.fields().is_empty()) {
-        return Err(anyhow!("{}: no fields to propose", t.id));
-    }
-    let mut out = Vec::with_capacity(checked.len());
-    for ((patch, txn), proposal) in checked.into_iter().zip(proposals) {
-        let confidence = proposal.confidence as u8;
-        let write = EnrichmentWrite {
-            action: db::EnrichmentAction::Propose,
-            source: db::EnrichmentSource::Llm,
-            confidence: Some(confidence),
-            user_id: caller_user_id(ctx),
-        };
-        out.push(
-            write_enrichment(app, txn, &write, |current| {
-                let p = enrich::apply_proposal(current, &patch, confidence);
-                Ok((p.enrichment, p.applied, p.skipped))
-            })
-            .await?,
-        );
-    }
-    Ok(out)
-}
-
-/// `confirmHouseholdEnrichment`: a person's decision.
-pub async fn confirm_enrichment<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    confirmations: &[HouseholdEnrichmentConfirmation],
-) -> Result<Vec<HouseholdEnrichmentResult>> {
-    use household::enrich;
-    let instance = household_instance(app, instance_id).await?;
-    let items: Vec<(&str, &HouseholdEnrichmentInput)> = confirmations
-        .iter()
-        .map(|c| (c.txn_id.as_str(), &c.values))
-        .collect();
-    let checked = check_enrichment_batch(app, &instance, &items).await?;
-    // Refuse a set-and-clear of the same field before writing anything.
-    let clears: Vec<Vec<enrich::Field>> = confirmations
-        .iter()
-        .map(|c| c.clear.iter().map(|f| (*f).into()).collect())
-        .collect();
-    for ((patch, txn), clear) in checked.iter().zip(&clears) {
-        enrich::apply_confirmation(&txn.enrichment, patch, clear)
-            .map_err(|e| anyhow!("{}: {e}", txn.id))?;
-    }
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Confirm,
-        source: db::EnrichmentSource::Human,
-        confidence: None,
-        user_id: caller_user_id(ctx),
-    };
-    let mut out = Vec::with_capacity(checked.len());
-    for ((patch, txn), clear) in checked.into_iter().zip(&clears) {
-        out.push(
-            write_enrichment(app, txn, &write, |current| {
-                let (after, changed) =
-                    enrich::apply_confirmation(current, &patch, clear).map_err(|e| anyhow!(e))?;
-                Ok((after, changed, Vec::new()))
-            })
-            .await?,
-        );
-    }
-    Ok(out)
 }
 
 /// Why a transaction needs review.
@@ -3016,248 +1729,28 @@ pub struct HouseholdReviewQueue {
     pub stale_provisional: i32,
 }
 
-/// The most `householdNeedsReview` returns in one call.
-const MAX_REVIEW_LIMIT: i32 = 200;
-
-/// `householdNeedsReview`: transactions with no kind, or with an unconfirmed
-/// field proposed below `below_confidence`, oldest first.
-pub async fn needs_review<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    account_id: Option<&str>,
-    below_confidence: i32,
-    limit: i32,
-) -> Result<HouseholdReviewQueue> {
-    use household::enrich::{self, ReviewReason};
-    let instance = household_instance(app, instance_id).await?;
-    if !(0..=100).contains(&below_confidence) {
-        return Err(anyhow!("belowConfidence must be 0 to 100"));
-    }
-    if !(1..=MAX_REVIEW_LIMIT).contains(&limit) {
-        return Err(anyhow!("limit must be 1 to {MAX_REVIEW_LIMIT}"));
-    }
-    let mut txns = match account_id {
-        Some(a) => {
-            let account = instance_account(app, &instance.id, a).await?;
-            app.db()
-                .list_household_txns_by_account(&account.id, None, None)
-                .await?
-        }
-        None => {
-            app.db()
-                .list_household_txns_by_instance(&instance.id, None, None)
-                .await?
-        }
-    };
-    let waiting = super::household_provisional::waiting(app, &instance, account_id).await?;
-    if account_id.is_some() {
-        // A provisional transaction is in no account's index.
-        txns.extend(waiting.iter().map(|(t, _)| t.clone()));
-        txns.sort_by(|a, b| a.posted_key.cmp(&b.posted_key));
-    }
-    let provisional = waiting.len() as i32;
-    let stale_provisional = waiting.iter().filter(|(_, stale)| *stale).count() as i32;
-    let mut total = 0;
-    let mut follow_ups = 0;
-    let mut items = Vec::new();
-    for t in txns.into_iter().filter(|t| t.superseded_at.is_none()) {
-        if t.enrichment.follow_up.is_some() {
-            follow_ups += 1;
-        }
-        let Some(reason) = enrich::needs_review(&t.enrichment, below_confidence as u8) else {
-            continue;
-        };
-        total += 1;
-        if items.len() < limit as usize {
-            items.push(HouseholdReviewItem {
-                transaction: t.into(),
-                reason: match reason {
-                    ReviewReason::NoKind => HouseholdReviewReason::NoKind,
-                    ReviewReason::LowConfidence => HouseholdReviewReason::LowConfidence,
-                },
-            });
+impl From<service::review::ReviewQueue> for HouseholdReviewQueue {
+    fn from(q: service::review::ReviewQueue) -> Self {
+        use household::enrich::ReviewReason;
+        Self {
+            total: q.total,
+            items: q
+                .items
+                .into_iter()
+                .map(|(t, reason)| HouseholdReviewItem {
+                    transaction: t.into(),
+                    reason: match reason {
+                        ReviewReason::NoKind => HouseholdReviewReason::NoKind,
+                        ReviewReason::LowConfidence => HouseholdReviewReason::LowConfidence,
+                    },
+                })
+                .collect(),
+            open_conflicts: q.open_conflicts,
+            follow_ups: q.follow_ups,
+            provisional: q.provisional,
+            stale_provisional: q.stale_provisional,
         }
     }
-    let open_conflicts = app
-        .db()
-        .list_household_conflicts_by_instance(&instance.id)
-        .await?
-        .iter()
-        .filter(|c| c.resolution.is_none() && account_id.is_none_or(|a| c.account_id == a))
-        .count() as i32;
-    Ok(HouseholdReviewQueue {
-        total,
-        items,
-        open_conflicts,
-        follow_ups,
-        provisional,
-        stale_provisional,
-    })
-}
-
-/// `householdUnconfirmedTransactions`: every transaction with a value
-/// nobody has confirmed yet, oldest first — what the web's review page
-/// works through. Read whole, like the reports.
-pub async fn unconfirmed_transactions<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<HouseholdTransaction>> {
-    let instance = household_instance(app, instance_id).await?;
-    Ok(app
-        .db()
-        .list_household_txns_by_instance(&instance.id, None, None)
-        .await?
-        .into_iter()
-        .filter(|t| t.superseded_at.is_none())
-        .filter(|t| household::enrich::has_unconfirmed(&t.enrichment))
-        .map(Into::into)
-        .collect())
-}
-
-/// `householdFollowUps`: the transactions flagged for follow-up, oldest
-/// first.
-pub async fn follow_ups<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<HouseholdTransaction>> {
-    let instance = household_instance(app, instance_id).await?;
-    Ok(app
-        .db()
-        .list_household_txns_by_instance(&instance.id, None, None)
-        .await?
-        .into_iter()
-        .filter(|t| t.superseded_at.is_none() && t.enrichment.follow_up.is_some())
-        .map(Into::into)
-        .collect())
-}
-
-/// The most transactions `householdTransactionsById` reads in one call.
-pub const MAX_TXNS_BY_ID: usize = 100;
-
-/// `householdTransactionsById`: the instance's transactions with these ids,
-/// in the order asked. An id that is missing, or another instance's, is left
-/// out — the two are not told apart.
-pub async fn transactions_by_id<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    ids: &[ID],
-) -> Result<Vec<HouseholdTransaction>> {
-    let instance = household_instance(app, instance_id).await?;
-    if ids.len() > MAX_TXNS_BY_ID {
-        return Err(anyhow!("at most {MAX_TXNS_BY_ID} transactions in one call"));
-    }
-    let keys: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
-    Ok(app
-        .db()
-        .get_household_txns(&keys)
-        .await?
-        .into_iter()
-        .flatten()
-        .filter(|t| t.instance_id == instance.id)
-        .map(Into::into)
-        .collect())
-}
-
-/// `flagHouseholdFollowUp` (`note` given or not) and
-/// `clearHouseholdFollowUp` (`flag` false): the whole list is checked
-/// before anything is written, then each transaction is its own versioned
-/// write with a history row. One already as asked is left alone.
-pub async fn set_follow_up<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    txn_ids: &[ID],
-    flag: bool,
-    note: Option<&str>,
-) -> Result<Vec<HouseholdTransaction>> {
-    use household::enrich;
-    let instance = household_instance(app, instance_id).await?;
-    let note = enrich::validate_follow_up_note(note).map_err(|e| anyhow!(e))?;
-    if txn_ids.is_empty() {
-        return Err(anyhow!("nothing to do: the list is empty"));
-    }
-    if txn_ids.len() > enrich::MAX_BATCH {
-        return Err(anyhow!(
-            "at most {} transactions in one call",
-            enrich::MAX_BATCH
-        ));
-    }
-    let ids: Vec<&str> = txn_ids.iter().map(|id| id.as_str()).collect();
-    let mut seen = std::collections::HashSet::new();
-    if let Some(dup) = ids.iter().find(|id| !seen.insert(**id)) {
-        return Err(anyhow!("transaction {dup} is listed twice"));
-    }
-    let mut txns = Vec::with_capacity(ids.len());
-    for (id, txn) in ids.iter().zip(app.db().get_household_txns(&ids).await?) {
-        let txn = txn
-            .filter(|t| t.instance_id == instance.id)
-            .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id))?;
-        if flag && txn.superseded_at.is_some() {
-            return Err(anyhow!(
-                "transaction {id} was superseded and can't be flagged"
-            ));
-        }
-        txns.push(txn);
-    }
-    let user_id = caller_user_id(ctx);
-    let mut out = Vec::with_capacity(txns.len());
-    for txn in txns {
-        out.push(write_follow_up(app, txn, flag, note.clone(), user_id).await?);
-    }
-    Ok(out)
-}
-
-/// One transaction's follow-up write, recomputed from a fresh read if
-/// another write got in first.
-async fn write_follow_up<A: App + HasDb>(
-    app: &A,
-    mut txn: db::HouseholdTxn,
-    flag: bool,
-    note: Option<String>,
-    user_id: Option<&str>,
-) -> Result<HouseholdTransaction> {
-    use household::enrich;
-    for _ in 0..3 {
-        let now = crate::clock::now_sec();
-        let after = if flag {
-            enrich::flag_follow_up(&txn.enrichment, note.clone(), now, user_id)
-        } else {
-            enrich::clear_follow_up(&txn.enrichment)
-        };
-        let Some(after) = after else {
-            return Ok(txn.into());
-        };
-        let event = db::HouseholdEnrichmentEvent {
-            id: crate::dynamodb::new_id(),
-            instance_id: txn.instance_id.clone(),
-            txn_id: txn.id.clone(),
-            created_at: now,
-            actor_user_id: user_id.map(str::to_string),
-            action: db::EnrichmentAction::FollowUp,
-            source: db::EnrichmentSource::Human,
-            confidence: None,
-            fields: vec![enrich::FOLLOW_UP_HISTORY_FIELD.to_string()],
-            after: after.clone(),
-        };
-        if app
-            .db()
-            .update_household_txn_enrichment(&txn.id, txn.enrichment_version, &after, &event)
-            .await?
-        {
-            txn.enrichment = after;
-            txn.enrichment_version += 1;
-            return Ok(txn.into());
-        }
-        txn = app
-            .db()
-            .get_household_txns(&[txn.id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("HouseholdTransaction", &txn.id))?;
-    }
-    Err(ApiError::conflict("The transaction kept changing while writing it — try again").into())
 }
 
 /// How an enrichment change was made.
@@ -3296,28 +1789,9 @@ pub struct HouseholdEnrichmentEvent {
     pub links_after: HouseholdTxnLinks,
 }
 
-/// `householdEnrichmentHistory`: a transaction's changes, newest first.
-pub async fn enrichment_history<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    txn_id: &str,
-) -> Result<Vec<HouseholdEnrichmentEvent>> {
-    let user = actor(ctx).require_user()?;
-    let txn = app
-        .db()
-        .get_household_txns(&[txn_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    let txn = user.member_record("HouseholdTransaction", txn_id, txn, |t| &t.instance_id)?;
-    household_instance(app, &txn.instance_id).await?;
-    Ok(app
-        .db()
-        .list_household_enrichment_events(&txn.id)
-        .await?
-        .into_iter()
-        .map(|e| HouseholdEnrichmentEvent {
+impl From<db::HouseholdEnrichmentEvent> for HouseholdEnrichmentEvent {
+    fn from(e: db::HouseholdEnrichmentEvent) -> Self {
+        Self {
             id: ID(e.id),
             created_at: e.created_at as i64,
             action: match e.action {
@@ -3338,8 +1812,8 @@ pub async fn enrichment_history<A: App + HasDb>(
                 .collect(),
             after: (&e.after).into(),
             links_after: (&e.after).into(),
-        })
-        .collect())
+        }
+    }
 }
 
 // ── Links: transfers, refunds, splits ───────────────────────────────────────
@@ -3400,472 +1874,51 @@ pub struct HouseholdTransferSuggestions {
     pub suggestions: Vec<HouseholdTransferSuggestion>,
 }
 
-/// The most `householdTransferSuggestions` returns in one call.
-const MAX_SUGGESTION_LIMIT: i32 = 200;
-
-/// A live (not superseded-checked) transaction of `instance`, `NOT_FOUND`
-/// when it's missing or another instance's.
-pub(super) async fn instance_txn<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    id: &str,
-) -> Result<db::HouseholdTxn> {
-    app.db()
-        .get_household_txns(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|t| t.instance_id == instance.id)
-        .ok_or_else(|| ApiError::not_found("HouseholdTransaction", id).into())
-}
-
-pub(super) fn checked_confidence(confidence: i32) -> Result<u8> {
-    if !(0..=100).contains(&confidence) {
-        return Err(anyhow!("confidence must be 0 to 100"));
-    }
-    Ok(confidence as u8)
-}
-
-/// Write every changed side of a link in one transaction, each with its
-/// history row. `None` when one of them moved on since it was read (the
-/// caller re-reads and tries again); otherwise the transactions as they
-/// are now, and whether anything was written.
-async fn commit_link<A: App + HasDb>(
-    app: &A,
-    write: &EnrichmentWrite<'_>,
-    sides: Vec<(db::HouseholdTxn, Option<household::links::Change>)>,
-) -> Result<Option<HouseholdLinkResult>> {
-    let now = crate::clock::now_sec();
-    let writes: Vec<db::TxnEnrichmentWrite> = sides
-        .iter()
-        .filter_map(|(txn, change)| {
-            let change = change.as_ref().filter(|c| !c.applied.is_empty())?;
-            Some(db::TxnEnrichmentWrite {
-                txn_id: txn.id.clone(),
-                expected_version: txn.enrichment_version,
-                enrichment: change.enrichment.clone(),
-                event: db::HouseholdEnrichmentEvent {
-                    id: crate::dynamodb::new_id(),
-                    instance_id: txn.instance_id.clone(),
-                    txn_id: txn.id.clone(),
-                    created_at: now,
-                    actor_user_id: write.user_id.map(str::to_string),
-                    action: write.action,
-                    source: write.source,
-                    confidence: write.confidence,
-                    fields: change
-                        .applied
-                        .iter()
-                        .map(|f| f.as_str().to_string())
-                        .collect(),
-                    after: change.enrichment.clone(),
-                },
-            })
-        })
-        .collect();
-    let changed = !writes.is_empty();
-    if changed && !app.db().update_household_txn_enrichments(&writes).await? {
-        return Ok(None);
-    }
-    Ok(Some(HouseholdLinkResult {
-        transactions: sides
-            .into_iter()
-            .map(|(mut txn, change)| {
-                if let Some(c) = change.filter(|c| !c.applied.is_empty()) {
-                    txn.enrichment = c.enrichment;
-                    txn.enrichment_version += 1;
-                }
-                txn.into()
-            })
-            .collect(),
-        changed,
-    }))
-}
-
-fn link_kept_changing() -> anyhow::Error {
-    ApiError::conflict("The transactions kept changing while linking them — try again").into()
-}
-
-/// `linkHouseholdTransfer`: the two sides of one transfer.
-pub async fn link_transfer<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    txn_id: &str,
-    other_txn_id: &str,
-    confidence: i32,
-) -> Result<HouseholdLinkResult> {
-    let instance = household_instance(app, instance_id).await?;
-    let confidence = checked_confidence(confidence)?;
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Propose,
-        source: db::EnrichmentSource::Llm,
-        confidence: Some(confidence),
-        user_id: caller_user_id(ctx),
-    };
-    for _ in 0..3 {
-        let a = instance_txn(app, &instance, txn_id).await?;
-        let b = instance_txn(app, &instance, other_txn_id).await?;
-        let sides =
-            match household::links::link_transfer(&a, &b, confidence).map_err(|e| anyhow!(e))? {
-                Some((ca, cb)) => vec![(a, Some(ca)), (b, Some(cb))],
-                None => vec![(a, None), (b, None)],
-            };
-        if let Some(done) = commit_link(app, &write, sides).await? {
-            return Ok(done);
+impl From<HouseholdSplitInput> for service::links::SplitInput {
+    fn from(p: HouseholdSplitInput) -> Self {
+        Self {
+            amount_cents: p.amount_cents,
+            note: p.note,
+            values: p.values.into(),
         }
     }
-    Err(link_kept_changing())
 }
 
-/// `linkHouseholdRefund`: a refund and the purchase it is for.
-pub async fn link_refund<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    refund_txn_id: &str,
-    purchase_txn_id: &str,
-    confidence: i32,
-) -> Result<HouseholdLinkResult> {
-    let instance = household_instance(app, instance_id).await?;
-    let confidence = checked_confidence(confidence)?;
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Propose,
-        source: db::EnrichmentSource::Llm,
-        confidence: Some(confidence),
-        user_id: caller_user_id(ctx),
-    };
-    for _ in 0..3 {
-        let refund = instance_txn(app, &instance, refund_txn_id).await?;
-        let purchase = instance_txn(app, &instance, purchase_txn_id).await?;
-        // What the purchase's other refunds in its own currency already add
-        // up to (one in another currency can't be counted against it).
-        let others: Vec<&str> = purchase
-            .enrichment
-            .refunded_by_txn_ids
-            .iter()
-            .map(String::as_str)
-            .filter(|id| *id != refund.id)
-            .collect();
-        let already: i64 = if others.is_empty() {
-            0
-        } else {
-            app.db()
-                .get_household_txns(&others)
-                .await?
+impl From<HouseholdLinkKind> for service::links::LinkKind {
+    fn from(k: HouseholdLinkKind) -> Self {
+        match k {
+            HouseholdLinkKind::Transfer => Self::Transfer,
+            HouseholdLinkKind::Refund => Self::Refund,
+        }
+    }
+}
+
+impl From<service::links::Linked> for HouseholdLinkResult {
+    fn from(l: service::links::Linked) -> Self {
+        Self {
+            transactions: into_all(l.txns),
+            changed: l.changed,
+        }
+    }
+}
+
+impl From<service::links::TransferSuggestions> for HouseholdTransferSuggestions {
+    fn from(s: service::links::TransferSuggestions) -> Self {
+        Self {
+            total: s.total as i32,
+            suggestions: s
+                .suggestions
                 .into_iter()
-                .flatten()
-                .filter(|t| t.currency == purchase.currency)
-                .map(|t| t.amount_cents)
-                .sum()
-        };
-        let sides = match household::links::link_refund(&refund, &purchase, already, confidence)
-            .map_err(|e| anyhow!(e))?
-        {
-            Some((cr, cp)) => vec![(refund, Some(cr)), (purchase, Some(cp))],
-            None => vec![(refund, None), (purchase, None)],
-        };
-        if let Some(done) = commit_link(app, &write, sides).await? {
-            return Ok(done);
+                .map(|s| HouseholdTransferSuggestion {
+                    from_transaction: s.from.into(),
+                    to_transaction: s.to.into(),
+                    days_apart: s.days_apart as i32,
+                    shared_reference: s.shared_reference,
+                    alternatives: s.alternatives as i32,
+                })
+                .collect(),
         }
     }
-    Err(link_kept_changing())
-}
-
-/// `unlinkHouseholdTransaction`: a person's decision that a link is wrong.
-/// Both sides are cleared together; kinds and categories stay as they are.
-pub async fn unlink<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    txn_id: &str,
-    link: HouseholdLinkKind,
-) -> Result<HouseholdLinkResult> {
-    use household::links;
-    let instance = household_instance(app, instance_id).await?;
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Confirm,
-        source: db::EnrichmentSource::Human,
-        confidence: None,
-        user_id: caller_user_id(ctx),
-    };
-    for _ in 0..3 {
-        let txn = instance_txn(app, &instance, txn_id).await?;
-        let other_id = match link {
-            HouseholdLinkKind::Transfer => txn.enrichment.transfer_txn_id.clone(),
-            HouseholdLinkKind::Refund => {
-                if txn.enrichment.refund_of_txn_id.is_none()
-                    && !txn.enrichment.refunded_by_txn_ids.is_empty()
-                {
-                    return Err(anyhow!(
-                        "{txn_id} is a purchase with refunds linked to it; name the refund to unlink"
-                    ));
-                }
-                txn.enrichment.refund_of_txn_id.clone()
-            }
-        };
-        let other = match &other_id {
-            Some(id) => app
-                .db()
-                .get_household_txns(&[id.as_str()])
-                .await?
-                .into_iter()
-                .next()
-                .flatten()
-                .filter(|t| t.instance_id == instance.id),
-            None => None,
-        };
-        let unlinked = match link {
-            HouseholdLinkKind::Transfer => links::unlink_transfer(&txn, other.as_ref()),
-            HouseholdLinkKind::Refund => links::unlink_refund(&txn, other.as_ref()),
-        };
-        let sides = match unlinked {
-            Some((change, other_change)) => {
-                let mut sides = vec![(txn, Some(change))];
-                if let Some(other) = other {
-                    sides.push((other, other_change));
-                }
-                sides
-            }
-            None => vec![(txn, None)],
-        };
-        if let Some(done) = commit_link(app, &write, sides).await? {
-            return Ok(done);
-        }
-    }
-    Err(link_kept_changing())
-}
-
-/// `splitHouseholdTransaction`: divide one transaction into parts.
-pub async fn split_transaction<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    txn_id: &str,
-    parts: &[HouseholdSplitInput],
-    confidence: i32,
-) -> Result<HouseholdEnrichmentResult> {
-    use household::{enrich, links};
-    let instance = household_instance(app, instance_id).await?;
-    let confidence = checked_confidence(confidence)?;
-    let txn = instance_txn(app, &instance, txn_id).await?;
-    if txn.superseded_at.is_some() {
-        return Err(anyhow!(
-            "transaction {txn_id} was superseded and can't be enriched"
-        ));
-    }
-    let raw: Vec<links::RawSplit<'_>> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            Ok(links::RawSplit {
-                amount_cents: p.amount_cents,
-                note: p.note.as_deref(),
-                values: raw_patch(&p.values).map_err(|e| anyhow!("part {}: {e}", i + 1))?,
-            })
-        })
-        .collect::<Result<_>>()?;
-    let parts = links::validate_splits(&txn, &raw).map_err(|e| anyhow!(e))?;
-    let patches: Vec<&enrich::Patch> = parts.iter().map(|p| &p.values).collect();
-    check_patch_refs(app, &instance, &patches).await?;
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Propose,
-        source: db::EnrichmentSource::Llm,
-        confidence: Some(confidence),
-        user_id: caller_user_id(ctx),
-    };
-    write_enrichment(app, txn, &write, |current| {
-        Ok(
-            match links::split(current, parts.clone(), confidence).map_err(|e| anyhow!(e))? {
-                links::SplitOutcome::Applied(e) => (*e, vec![enrich::Field::Splits], Vec::new()),
-                links::SplitOutcome::Unchanged => (current.clone(), Vec::new(), Vec::new()),
-                links::SplitOutcome::Skipped => {
-                    (current.clone(), Vec::new(), vec![enrich::Field::Splits])
-                }
-            },
-        )
-    })
-    .await
-}
-
-/// `linkHouseholdFinanceRecord`: point one transaction at the invoice it
-/// paid or the expense it was. The record must be in a finance instance
-/// the caller is also a member of — anything else is the same `NOT_FOUND`
-/// as a record that doesn't exist.
-pub async fn link_finance_record<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    txn_id: &str,
-    kind: HouseholdFinanceLinkKind,
-    record_id: &str,
-    confidence: i32,
-) -> Result<HouseholdEnrichmentResult> {
-    use household::{enrich, links};
-    let instance = household_instance(app, instance_id).await?;
-    let confidence = checked_confidence(confidence)?;
-    let txn = instance_txn(app, &instance, txn_id).await?;
-    if txn.superseded_at.is_some() {
-        return Err(anyhow!(
-            "transaction {txn_id} was superseded and can't be enriched"
-        ));
-    }
-    let (kind, type_name) = match kind {
-        HouseholdFinanceLinkKind::InvoicePayment => {
-            (db::FinanceLinkKind::InvoicePayment, "Invoice")
-        }
-        HouseholdFinanceLinkKind::Expense => (db::FinanceLinkKind::Expense, "Expense"),
-    };
-    links::check_finance_link(&txn, kind).map_err(|e| anyhow!(e))?;
-    let not_found = || ApiError::not_found(type_name, record_id);
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(not_found().into());
-    };
-    let finance_instance_id = match kind {
-        db::FinanceLinkKind::InvoicePayment => {
-            let invoice = app
-                .db()
-                .get_invoice_consistent(record_id)
-                .await?
-                .ok_or_else(not_found)?;
-            if !is_member(memberships, &invoice.instance_id) {
-                return Err(not_found().into());
-            }
-            if invoice.status != db::InvoiceStatus::Finalized {
-                return Err(anyhow!("Only a finalized invoice takes payments"));
-            }
-            invoice.instance_id
-        }
-        db::FinanceLinkKind::Expense => {
-            let expense = app
-                .db()
-                .get_expenses(&[record_id])
-                .await?
-                .into_iter()
-                .next()
-                .flatten()
-                .ok_or_else(not_found)?;
-            if !is_member(memberships, &expense.instance_id) {
-                return Err(not_found().into());
-            }
-            expense.instance_id
-        }
-    };
-    let is_finance = app
-        .db()
-        .get_instances(&[finance_instance_id.as_str()])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .is_some_and(|i| i.kind == db::InstanceKind::Finance && !i.deleted);
-    if !is_finance {
-        return Err(not_found().into());
-    }
-    let link = db::TxnFinanceLink {
-        instance_id: finance_instance_id,
-        kind,
-        id: record_id.to_string(),
-    };
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Propose,
-        source: db::EnrichmentSource::Llm,
-        confidence: Some(confidence),
-        user_id: caller_user_id(ctx),
-    };
-    write_enrichment(app, txn, &write, |current| {
-        Ok(
-            match links::link_finance(current, link.clone(), confidence) {
-                links::FinanceOutcome::Applied(e) => (*e, vec![enrich::Field::Finance], Vec::new()),
-                links::FinanceOutcome::Unchanged => (current.clone(), Vec::new(), Vec::new()),
-                links::FinanceOutcome::Skipped => {
-                    (current.clone(), Vec::new(), vec![enrich::Field::Finance])
-                }
-            },
-        )
-    })
-    .await
-}
-
-/// `setHouseholdAudAmount`: what one transaction in another currency came
-/// to in AUD, exactly.
-pub async fn set_aud_amount<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    txn_id: &str,
-    aud_cents: i64,
-    confidence: i32,
-) -> Result<HouseholdEnrichmentResult> {
-    use household::enrich;
-    let instance = household_instance(app, instance_id).await?;
-    let confidence = checked_confidence(confidence)?;
-    let txn = instance_txn(app, &instance, txn_id).await?;
-    if txn.superseded_at.is_some() {
-        return Err(anyhow!(
-            "transaction {txn_id} was superseded and can't be enriched"
-        ));
-    }
-    enrich::check_aud_amount(&txn, aud_cents).map_err(|e| anyhow!(e))?;
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Propose,
-        source: db::EnrichmentSource::Llm,
-        confidence: Some(confidence),
-        user_id: caller_user_id(ctx),
-    };
-    write_enrichment(app, txn, &write, |current| {
-        Ok(
-            match enrich::set_aud_amount(current, aud_cents, confidence) {
-                enrich::AudOutcome::Applied(e) => (*e, vec![enrich::Field::AudAmount], Vec::new()),
-                enrich::AudOutcome::Unchanged => (current.clone(), Vec::new(), Vec::new()),
-                enrich::AudOutcome::Skipped => {
-                    (current.clone(), Vec::new(), vec![enrich::Field::AudAmount])
-                }
-            },
-        )
-    })
-    .await
-}
-
-/// `householdTransferSuggestions`: candidate pairs in a date range, for
-/// someone to accept with `linkHouseholdTransfer`. Links nothing.
-pub async fn transfer_suggestions<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    from: &str,
-    to: &str,
-    max_days_apart: i32,
-    limit: i32,
-) -> Result<HouseholdTransferSuggestions> {
-    use household::links;
-    let instance = household_instance(app, instance_id).await?;
-    if !(0..=links::MAX_TRANSFER_DAYS).contains(&i64::from(max_days_apart)) {
-        return Err(anyhow!(
-            "maxDaysApart must be 0 to {}",
-            links::MAX_TRANSFER_DAYS
-        ));
-    }
-    if !(1..=MAX_SUGGESTION_LIMIT).contains(&limit) {
-        return Err(anyhow!("limit must be 1 to {MAX_SUGGESTION_LIMIT}"));
-    }
-    let txns = live_txns_in_range(app, &instance, None, from, to).await?;
-    let found = links::suggest_transfers(&txns, i64::from(max_days_apart));
-    let total = found.len() as i32;
-    let by_id: std::collections::HashMap<&str, &db::HouseholdTxn> =
-        txns.iter().map(|t| (t.id.as_str(), t)).collect();
-    let suggestions = found
-        .into_iter()
-        .take(limit as usize)
-        .map(|s| HouseholdTransferSuggestion {
-            from_transaction: by_id[s.from_txn_id.as_str()].clone().into(),
-            to_transaction: by_id[s.to_txn_id.as_str()].clone().into(),
-            days_apart: s.days_apart as i32,
-            shared_reference: s.shared_reference,
-            alternatives: s.alternatives as i32,
-        })
-        .collect();
-    Ok(HouseholdTransferSuggestions { total, suggestions })
 }
 
 // ── Spending summary ────────────────────────────────────────────────────────
@@ -4007,248 +2060,76 @@ pub struct HouseholdSpendingFilter {
     pub event_id: Option<ID>,
 }
 
-/// `householdSpendingSummary`: a period's spending, grouped one way.
-pub async fn spending_summary<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    from: &str,
-    to: &str,
-    group_by: HouseholdSpendingGroupBy,
-    filter: &HouseholdSpendingFilter,
-    basis: HouseholdSpendingBasis,
-) -> Result<HouseholdSpendingSummary> {
-    use household::{category, summary};
-    let instance = household_instance(app, instance_id).await?;
-    fn text(v: &Option<String>) -> Option<&str> {
-        v.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    }
-    let category_filter = match text(&filter.category) {
-        None => None,
-        Some(c) => {
-            let c = c.to_lowercase();
-            let known = match category::canonical(&c) {
-                Some(found) => Some(found.id.to_string()),
-                None => category::CATEGORIES
-                    .iter()
-                    .any(|k| k.id.split('.').next() == Some(c.as_str()))
-                    .then(|| c.clone()),
-            };
-            Some(known.ok_or_else(|| anyhow!("{c:?} is not a category or a category group"))?)
+impl From<HouseholdSpendingFilter> for service::spending::SpendingFilter {
+    fn from(f: HouseholdSpendingFilter) -> Self {
+        Self {
+            account_id: f.account_id.map(|i| i.0),
+            category: f.category,
+            merchant_id: f.merchant_id.map(|i| i.0),
+            beneficiary_person_id: f.beneficiary_person_id.map(|i| i.0),
+            event_id: f.event_id.map(|i| i.0),
         }
-    };
-    let pure_filter = summary::Filter {
-        category: category_filter,
-        merchant_id: filter.merchant_id.as_ref().map(|i| i.to_string()),
-        beneficiary_person_id: filter.beneficiary_person_id.as_ref().map(|i| i.to_string()),
-        event_id: filter.event_id.as_ref().map(|i| i.to_string()),
-    };
-    if let Some(id) = &pure_filter.event_id
-        && !instance.household_events.iter().any(|e| &e.id == id)
-    {
-        return Err(anyhow!("eventId {id:?} is not an event of this household"));
     }
-    let txns = report_txns(
-        app,
-        &instance,
-        filter.account_id.as_ref().map(|a| a.as_str()),
-        from,
-        to,
-        basis,
-    )
-    .await?;
-
-    let (purchases, rates) = summary_inputs(app, &instance, &txns, from, to).await?;
-
-    let period = summary::Period {
-        from,
-        to,
-        basis: basis.into(),
-    };
-    let result = summary::summarize(
-        &txns,
-        &purchases,
-        &rates,
-        group_by.into(),
-        &pure_filter,
-        &period,
-    );
-
-    // Names for the keys.
-    let names: std::collections::HashMap<String, String> = match group_by {
-        HouseholdSpendingGroupBy::Merchant => app
-            .db()
-            .list_household_merchants_by_instance(&instance.id)
-            .await?
-            .into_iter()
-            .map(|m| (m.id, m.name))
-            .collect(),
-        HouseholdSpendingGroupBy::Beneficiary => app
-            .db()
-            .list_household_people_by_instance(&instance.id)
-            .await?
-            .into_iter()
-            .map(|p| (p.id, p.fields.name))
-            .collect(),
-        HouseholdSpendingGroupBy::Account => app
-            .db()
-            .list_household_accounts_by_instance(&instance.id)
-            .await?
-            .into_iter()
-            .map(|a| (a.id, a.fields.name))
-            .collect(),
-        HouseholdSpendingGroupBy::Event => instance
-            .household_events
-            .iter()
-            .map(|e| (e.id.clone(), e.name.clone()))
-            .collect(),
-        _ => Default::default(),
-    };
-    let label = |key: &Option<String>| -> String {
-        let Some(k) = key else {
-            return match group_by {
-                HouseholdSpendingGroupBy::Category | HouseholdSpendingGroupBy::CategoryGroup => {
-                    "Uncategorised"
-                }
-                HouseholdSpendingGroupBy::Merchant => "No merchant",
-                HouseholdSpendingGroupBy::Beneficiary => "The household",
-                HouseholdSpendingGroupBy::Event => "No event",
-                HouseholdSpendingGroupBy::Account | HouseholdSpendingGroupBy::Month => "",
-            }
-            .to_string();
-        };
-        match group_by {
-            HouseholdSpendingGroupBy::Category => category::canonical(k)
-                .map(|c| format!("{}: {}", c.group_label, c.label))
-                .unwrap_or_else(|| k.clone()),
-            HouseholdSpendingGroupBy::CategoryGroup => category::CATEGORIES
-                .iter()
-                .find(|c| c.id.split('.').next() == Some(k.as_str()))
-                .map(|c| c.group_label.to_string())
-                .unwrap_or_else(|| k.clone()),
-            HouseholdSpendingGroupBy::Merchant
-            | HouseholdSpendingGroupBy::Beneficiary
-            | HouseholdSpendingGroupBy::Account
-            | HouseholdSpendingGroupBy::Event => names.get(k).cloned().unwrap_or_else(|| k.clone()),
-            HouseholdSpendingGroupBy::Month => k.clone(),
-        }
-    };
-    Ok(HouseholdSpendingSummary {
-        from: from.to_string(),
-        to: to.to_string(),
-        currency: summary::REPORT_CURRENCY.to_string(),
-        spend_cents: result.spend_cents,
-        baseline_spend_cents: result.baseline_spend_cents,
-        business_spend_cents: result.business_spend_cents,
-        uncategorised_spend_cents: result.uncategorised_spend_cents,
-        groups: result
-            .groups
-            .iter()
-            .map(|g| HouseholdSpendingGroup {
-                label: label(&g.key),
-                key: g.key.clone(),
-                spend_cents: g.spend_cents,
-                baseline_spend_cents: g.baseline_spend_cents,
-                count: g.count as i32,
-            })
-            .collect(),
-        kinds: result
-            .kinds
-            .iter()
-            .map(|k| HouseholdKindTotal {
-                kind: k.kind.into(),
-                money_in_cents: k.money_in_cents,
-                money_out_cents: k.money_out_cents,
-                count: k.count as i32,
-            })
-            .collect(),
-        unclassified: HouseholdUnclassified {
-            count: result.unclassified.count as i32,
-            money_in_cents: result.unclassified.money_in_cents,
-            money_out_cents: result.unclassified.money_out_cents,
-        },
-        unconverted: result
-            .unconverted
-            .into_iter()
-            .map(|u| HouseholdUnconverted {
-                currency: u.currency,
-                count: u.count as i32,
-                amount_cents: u.amount_cents,
-            })
-            .collect(),
-        needs_review_count: result.needs_review_count as i32,
-        basis,
-        spread_from_earlier_cents: result.spread_from_earlier_cents,
-        spread_from_later_cents: result.spread_from_later_cents,
-        spread_out_cents: result.spread_out_cents,
-        provisional_spend_cents: result.provisional_spend_cents,
-        provisional_count: result.provisional_count as i32,
-    })
 }
 
-/// What the summary needs beside the period's transactions: the purchase of
-/// every linked refund among them (wherever it is dated) and the AUD/USD
-/// rates, oldest first.
-async fn summary_inputs<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    txns: &[db::HouseholdTxn],
-    from: &str,
-    to: &str,
-) -> Result<(
-    std::collections::HashMap<String, db::HouseholdTxn>,
-    Vec<(String, u64)>,
-)> {
-    // The purchase of every linked refund, wherever it is dated.
-    let mut purchases: std::collections::HashMap<String, db::HouseholdTxn> = txns
-        .iter()
-        .filter(|t| !t.enrichment.refunded_by_txn_ids.is_empty())
-        .map(|t| (t.id.clone(), t.clone()))
-        .collect();
-    let mut missing: Vec<&str> = txns
-        .iter()
-        .filter_map(|t| t.enrichment.refund_of_txn_id.as_deref())
-        .filter(|id| !purchases.contains_key(*id))
-        .collect();
-    missing.sort_unstable();
-    missing.dedup();
-    for chunk in missing.chunks(100) {
-        for p in app
-            .db()
-            .get_household_txns(chunk)
-            .await?
-            .into_iter()
-            .flatten()
-        {
-            if p.instance_id == instance.id {
-                purchases.insert(p.id.clone(), p);
-            }
+impl From<household::summary::Unconverted> for HouseholdUnconverted {
+    fn from(u: household::summary::Unconverted) -> Self {
+        Self {
+            currency: u.currency,
+            count: u.count as i32,
+            amount_cents: u.amount_cents,
         }
     }
+}
 
-    // Rates only when something needs converting, from a little before the
-    // period so its first days have a rate on or before them.
-    // A spread payment posted outside the period converts at its own date.
-    let last = txns.last().map_or(to, |t| t.posted_date.as_str()).max(to);
-    let rates: Vec<(String, u64)> = if txns.iter().any(|t| t.currency != summary::REPORT_CURRENCY) {
-        let first = txns.first().map_or(from, |t| t.posted_date.as_str());
-        let start = chrono::NaiveDate::parse_from_str(first, "%Y-%m-%d")
-            .map(|d| {
-                (d - chrono::Duration::days(14))
-                    .format("%Y-%m-%d")
-                    .to_string()
-            })
-            .unwrap_or_else(|_| first.to_string());
-        app.db()
-            .list_household_fx_rates(&instance.id, fx::PAIR_AUDUSD, &start, last)
-            .await?
-            .into_iter()
-            .map(|r| (r.date, r.rate_micros))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    Ok((purchases, rates))
+impl From<service::spending::SpendingSummary> for HouseholdSpendingSummary {
+    fn from(r: service::spending::SpendingSummary) -> Self {
+        let t = r.totals;
+        Self {
+            from: r.from,
+            to: r.to,
+            currency: household::summary::REPORT_CURRENCY.to_string(),
+            spend_cents: t.spend_cents,
+            baseline_spend_cents: t.baseline_spend_cents,
+            business_spend_cents: t.business_spend_cents,
+            uncategorised_spend_cents: t.uncategorised_spend_cents,
+            groups: t
+                .groups
+                .into_iter()
+                .zip(r.labels)
+                .map(|(g, label)| HouseholdSpendingGroup {
+                    label,
+                    key: g.key,
+                    spend_cents: g.spend_cents,
+                    baseline_spend_cents: g.baseline_spend_cents,
+                    count: g.count as i32,
+                })
+                .collect(),
+            kinds: t
+                .kinds
+                .iter()
+                .map(|k| HouseholdKindTotal {
+                    kind: k.kind.into(),
+                    money_in_cents: k.money_in_cents,
+                    money_out_cents: k.money_out_cents,
+                    count: k.count as i32,
+                })
+                .collect(),
+            unclassified: HouseholdUnclassified {
+                count: t.unclassified.count as i32,
+                money_in_cents: t.unclassified.money_in_cents,
+                money_out_cents: t.unclassified.money_out_cents,
+            },
+            unconverted: into_all(t.unconverted),
+            needs_review_count: t.needs_review_count as i32,
+            basis: r.basis.into(),
+            spread_from_earlier_cents: t.spread_from_earlier_cents,
+            spread_from_later_cents: t.spread_from_later_cents,
+            spread_out_cents: t.spread_out_cents,
+            provisional_spend_cents: t.provisional_spend_cents,
+            provisional_count: t.provisional_count as i32,
+        }
+    }
 }
 
 /// One line the spending figures count: a transaction, or one part of a
@@ -4309,67 +2190,39 @@ pub struct HouseholdSpendingLines {
     pub unconverted: Vec<HouseholdUnconverted>,
 }
 
-/// `householdSpendingLines`: the lines `householdSpendingSummary` adds up,
-/// one by one, from the same pure function — for a client that wants to
-/// group them several ways at once and show what is behind a figure.
-pub async fn spending_lines<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    from: &str,
-    to: &str,
-    account_id: Option<&str>,
-    basis: HouseholdSpendingBasis,
-) -> Result<HouseholdSpendingLines> {
-    let instance = household_instance(app, instance_id).await?;
-    let txns = report_txns(app, &instance, account_id, from, to, basis).await?;
-    let (purchases, rates) = summary_inputs(app, &instance, &txns, from, to).await?;
-    let period = summary::Period {
-        from,
-        to,
-        basis: basis.into(),
-    };
-    let result = summary::spending_lines(&txns, &purchases, &rates, &period);
-    Ok(HouseholdSpendingLines {
-        basis,
-        spread_out_cents: result
-            .outside
-            .iter()
-            .filter(|l| l.is_household_spending())
-            .map(|l| -l.cents)
-            .sum(),
-        lines: result
-            .lines
-            .iter()
-            .map(|l| HouseholdSpendingLine {
-                transaction: l.txn.clone().into(),
-                date: l.date.clone(),
-                spread: l.spread.as_ref().map(|s| HouseholdLineSpread {
-                    from: s.from.clone(),
-                    to: s.to.clone(),
-                    until: s.until.clone(),
-                    whole_amount_cents: s.whole_cents,
-                }),
-                part: l.part.map(|p| p as i32),
-                amount_cents: l.cents,
-                kind: l.kind.map(Into::into),
-                category: l.category.clone(),
-                merchant_id: l.merchant_id.clone().map(ID),
-                beneficiary_person_id: l.beneficiary_person_id.clone().map(ID),
-                event_id: l.event_id.clone().map(ID),
-                business: l.business,
-                spending: l.is_household_spending(),
-            })
-            .collect(),
-        unconverted: result
-            .unconverted
-            .into_iter()
-            .map(|u| HouseholdUnconverted {
-                currency: u.currency,
-                count: u.count as i32,
-                amount_cents: u.amount_cents,
-            })
-            .collect(),
-    })
+impl From<service::spending::SpendingLine> for HouseholdSpendingLine {
+    fn from(l: service::spending::SpendingLine) -> Self {
+        Self {
+            transaction: l.txn.into(),
+            date: l.date,
+            spread: l.spread.map(|s| HouseholdLineSpread {
+                from: s.from,
+                to: s.to,
+                until: s.until,
+                whole_amount_cents: s.whole_cents,
+            }),
+            part: l.part.map(|p| p as i32),
+            amount_cents: l.amount_cents,
+            kind: l.kind.map(Into::into),
+            category: l.category,
+            merchant_id: l.merchant_id.map(ID),
+            beneficiary_person_id: l.beneficiary_person_id.map(ID),
+            event_id: l.event_id.map(ID),
+            business: l.business,
+            spending: l.spending,
+        }
+    }
+}
+
+impl From<service::spending::SpendingLines> for HouseholdSpendingLines {
+    fn from(r: service::spending::SpendingLines) -> Self {
+        Self {
+            lines: into_all(r.lines),
+            basis: r.basis.into(),
+            spread_out_cents: r.spread_out_cents,
+            unconverted: into_all(r.unconverted),
+        }
+    }
 }
 
 // ── Rules ───────────────────────────────────────────────────────────────────
@@ -4495,192 +2348,46 @@ pub struct HouseholdRulesApplied {
     pub more: bool,
 }
 
-/// The most transactions one `applyHouseholdRules` call changes.
-const MAX_RULE_WRITES: usize = 300;
-const MAX_RULE_MATCH_SAMPLES: i32 = 50;
-
-async fn checked_match<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    m: &HouseholdRuleMatchInput,
-) -> Result<db::RuleMatch> {
-    let matcher = household::rules::validate_match(&household::rules::RawMatch {
-        description_contains: m.description_contains.as_deref(),
-        bank_txn_type: m.bank_txn_type.as_deref(),
-        bank_category: m.bank_category.as_deref(),
-        account_id: m.account_id.as_ref().map(|i| i.as_str()),
-        amount_min_cents: m.amount_min_cents,
-        amount_max_cents: m.amount_max_cents,
-    })
-    .map_err(|e| anyhow!(e))?;
-    if let Some(account_id) = &matcher.account_id {
-        instance_account(app, &instance.id, account_id).await?;
-    }
-    Ok(matcher)
-}
-
-async fn checked_rule<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    input: &HouseholdRuleInput,
-) -> Result<db::HouseholdRuleFields> {
-    let matcher = checked_match(app, instance, &input.matcher).await?;
-    let set = raw_patch(&input.set)
-        .and_then(|raw| household::enrich::validate_patch(&raw))
-        .map_err(|e| anyhow!(e))?;
-    check_patch_refs(app, instance, &[&set]).await?;
-    household::rules::validate_rule(&input.name, input.priority, input.disabled, matcher, set)
-        .map_err(|e| anyhow!(e))
-}
-
-async fn sorted_rules<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<db::HouseholdRule>> {
-    let mut rules = app
-        .db()
-        .list_household_rules_by_instance(instance_id)
-        .await?;
-    household::rules::sort(&mut rules);
-    Ok(rules)
-}
-
-/// `householdRules`: in the order they run.
-pub async fn list_rules<A: App + HasDb>(app: &A, instance_id: &str) -> Result<Vec<HouseholdRule>> {
-    let instance = household_instance(app, instance_id).await?;
-    Ok(sorted_rules(app, &instance.id)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect())
-}
-
-/// `householdRuleMatches`: try a matcher before making it a rule.
-pub async fn rule_matches<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    matcher: &HouseholdRuleMatchInput,
-    limit: i32,
-) -> Result<HouseholdRuleMatches> {
-    let instance = household_instance(app, instance_id).await?;
-    let matcher = checked_match(app, &instance, matcher).await?;
-    let limit = limit.clamp(1, MAX_RULE_MATCH_SAMPLES) as usize;
-    let hits: Vec<db::HouseholdTxn> = app
-        .db()
-        .list_household_txns_by_instance(&instance.id, None, None)
-        .await?
-        .into_iter()
-        .filter(|t| t.superseded_at.is_none() && household::rules::matches(&matcher, t))
-        .collect();
-    Ok(HouseholdRuleMatches {
-        total: hits.len() as i32,
-        transactions: hits.into_iter().rev().take(limit).map(Into::into).collect(),
-    })
-}
-
-/// `createHouseholdRule`. Creating a rule changes no transaction:
-/// `applyHouseholdRules` does.
-pub async fn create_rule<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    input: &HouseholdRuleInput,
-) -> Result<HouseholdRule> {
-    let instance = household_instance(app, instance_id).await?;
-    let fields = checked_rule(app, &instance, input).await?;
-    let existing = app
-        .db()
-        .list_household_rules_by_instance(&instance.id)
-        .await?;
-    if existing.len() >= household::rules::MAX_RULES {
-        return Err(anyhow!(
-            "A household has at most {} rules",
-            household::rules::MAX_RULES
-        ));
-    }
-    Ok(app
-        .db()
-        .create_household_rule(&instance.id, &fields)
-        .await?
-        .into())
-}
-
-/// `updateHouseholdRule`: a full replace. Values the rule already set stay.
-pub async fn update_rule<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-    input: &HouseholdRuleInput,
-) -> Result<HouseholdRule> {
-    let user = actor(ctx).require_user()?;
-    let current = app
-        .db()
-        .get_household_rules(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    let current = user.member_record("HouseholdRule", id, current, |r| &r.instance_id)?;
-    let instance = household_instance(app, &current.instance_id).await?;
-    let fields = checked_rule(app, &instance, input).await?;
-    app.db().update_household_rule(&current.id, &fields).await?;
-    Ok(db::HouseholdRule {
-        fields,
-        updated_at: crate::clock::now_sec(),
-        ..current
-    }
-    .into())
-}
-
-/// `applyHouseholdRules`: run the enabled rules over every transaction of
-/// the instance. Safe to repeat — a transaction the rules already agree
-/// with is not written.
-pub async fn apply_rules<A: App + HasDb>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-) -> Result<HouseholdRulesApplied> {
-    let instance = household_instance(app, instance_id).await?;
-    let rules = sorted_rules(app, &instance.id).await?;
-    let write = EnrichmentWrite {
-        action: db::EnrichmentAction::Propose,
-        source: db::EnrichmentSource::Rule,
-        confidence: Some(100),
-        user_id: caller_user_id(ctx),
-    };
-    let mut out = HouseholdRulesApplied {
-        checked: 0,
-        changed: 0,
-        more: false,
-    };
-    if rules.iter().all(|r| r.fields.disabled) {
-        return Ok(out);
-    }
-    let txns = app
-        .db()
-        .list_household_txns_by_instance(&instance.id, None, None)
-        .await?;
-    for txn in txns.into_iter().filter(|t| t.superseded_at.is_none()) {
-        if household::rules::apply(&rules, &txn, &txn.enrichment)
-            .applied
-            .is_empty()
-        {
-            out.checked += 1;
-            continue;
-        }
-        if out.changed as usize >= MAX_RULE_WRITES {
-            out.more = true;
-            break;
-        }
-        out.checked += 1;
-        let facts = txn.clone();
-        let result = write_enrichment(app, txn, &write, |current| {
-            let p = household::rules::apply(&rules, &facts, current);
-            Ok((p.enrichment, p.applied, p.skipped))
-        })
-        .await?;
-        if !result.applied.is_empty() {
-            out.changed += 1;
+impl From<HouseholdRuleMatchInput> for service::rules::RuleMatchInput {
+    fn from(m: HouseholdRuleMatchInput) -> Self {
+        Self {
+            description_contains: m.description_contains,
+            bank_txn_type: m.bank_txn_type,
+            bank_category: m.bank_category,
+            account_id: m.account_id.map(|i| i.0),
+            amount_min_cents: m.amount_min_cents,
+            amount_max_cents: m.amount_max_cents,
         }
     }
-    Ok(out)
+}
+
+impl From<HouseholdRuleInput> for service::rules::RuleInput {
+    fn from(r: HouseholdRuleInput) -> Self {
+        Self {
+            name: r.name,
+            priority: r.priority,
+            disabled: r.disabled,
+            matcher: r.matcher.into(),
+            set: r.set.into(),
+        }
+    }
+}
+
+impl From<service::rules::RuleMatches> for HouseholdRuleMatches {
+    fn from(m: service::rules::RuleMatches) -> Self {
+        Self {
+            total: m.total as i32,
+            transactions: into_all(m.txns),
+        }
+    }
+}
+
+impl From<service::rules::RulesApplied> for HouseholdRulesApplied {
+    fn from(r: service::rules::RulesApplied) -> Self {
+        Self {
+            checked: r.checked,
+            changed: r.changed,
+            more: r.more,
+        }
+    }
 }

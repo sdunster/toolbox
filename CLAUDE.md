@@ -27,7 +27,7 @@ local setup, and `SCHEMA.md` for the data model.
   `poem-local`) starts read-only by default; pass `--enable-mutations` to allow writes. This is a
   deliberate guard against accidentally mutating whatever `DB_PREFIX` you're pointed at.
 - **Business logic lives in a product's `service` module, not in resolvers
-  (`api/src/finance/service/`, `api/src/support/service/`).** Free async functions, one module per
+  (`api/src/{finance,support,household}/service/`).** Free async functions, one module per
   topic: `(app, caller, ids, plain input struct) -> anyhow::Result<db row>`, with no GraphQL types
   (`src/layering.rs` fails if a listed directory names `graphql`). A resolver gets the caller, converts its input, calls the
   service and wraps the row. **Each function authorises its caller itself** and never relies on a
@@ -35,7 +35,9 @@ local setup, and `SCHEMA.md` for the data model.
   connection can't get; one that reads takes an `Actor`, and so do the PDF and tax-workbook
   downloads, since all they write is a rendering. Lists take a `page::PageRequest` and return a
   `page::Page`. An operation for someone with no credential (the submit form's code,
-  `publicInstances`) takes no caller and says so. All of finance and support works this way; household and accounts are still to move.
+  `publicInstances`) takes no caller and says so. All of finance and support works
+  this way, and household except receipts, provisional transactions and investments, which are still
+  to move, as are accounts.
 - **Worker jobs: one queue, one worker (`api/src/queue.rs`, `bin/worker`).** The worker Lambda
   (`toolbox-worker`, formerly the inbound-mail Lambda) does everything in the background. It
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS
@@ -830,8 +832,11 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
   - **Never an LLM call on the server.** Parsing will be deterministic code per bank and format;
     enrichment is proposed by the MCP client and confirmed by a human. Real bank exports never go
     in the repo — tests use synthetic fixtures.
-  - The pure rules (validation now) live in `household/`, the resolver bodies in
-    `graphql/household.rs`, so `query.rs`/`mutations.rs` only gain thin wrappers.
+  - The pure rules live in `household/`, the operations in `household/service/` (which
+    authorise the caller, load the rows, call the rules and write), and
+    `graphql/household.rs` has only the GraphQL types and their conversions, so
+    `query.rs`/`mutations.rs` stay thin wrappers. Receipts, provisional transactions and
+    investments still have their operations in `graphql/household_*.rs`.
   - **FX rates (`household/fx.rs`, `{prefix}_household_fx_rate`): AUD/USD only, per instance,
     from the RBA.** Some accounts are USD while reporting is AUD, so a household instance holds
     historical daily rates, loaded deterministically from the Reserve Bank's table F11.1 CSV
@@ -977,8 +982,8 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       report reads more than the period's own transactions: the sparse
       `instance_id-spread_end-index` (`spread_end`, the last day any spread of the row covers,
       written or removed by every enrichment write — `dynamodb::enrichment_update`) gives the
-      spreads ending on or after `from`, and the resolver keeps those starting on or before
-      `to` (`graphql::household::report_txns`). A GSI is eventually consistent; for a report
+      spreads ending on or after `from`, and the service keeps those starting on or before
+      `to` (`household::service::spending::report_txns`). A GSI is eventually consistent; for a report
       that's fine.
     - **What crosses the period's edges is reported**, like everything else the totals don't
       rest on: `spreadFromEarlierCents`, `spreadFromLaterCents` (a recent month is short until
@@ -1172,8 +1177,8 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       `account_id`, so import overlap, reconciliation neighbours and balance checks — everything
       that reads `account_id-posted_key-index` — can't see it, structurally. A read that wants
       an account's transactions _with_ its provisional ones adds them from the sparse
-      `instance_id-provisional_key-index` (`graphql::household::open_provisionals`), as
-      `live_txns_in_range` and the review queue do. Rules don't match one
+      `instance_id-provisional_key-index` (`household::service::provisional::open_provisionals`),
+      as `live_txns_in_range` and the review queue do. Rules don't match one
       (`rules::matches`: a rule is about how a bank words things), transfer suggestions leave
       it out, and it can't be linked as a transfer or a refund — match it first.
     - **The server never matches by itself.** `provisional::suggest`/`candidates` only list

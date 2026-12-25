@@ -32,7 +32,7 @@ use super::household::{
     HouseholdPerson, HouseholdReviewQueue, HouseholdRule, HouseholdRuleMatchInput,
     HouseholdRuleMatches, HouseholdSpendingBasis, HouseholdSpendingFilter,
     HouseholdSpendingGroupBy, HouseholdSpendingLines, HouseholdSpendingSummary,
-    HouseholdTransaction, HouseholdTransferSuggestions,
+    HouseholdTransaction, HouseholdTransferSuggestions, id_strings, into_all,
 };
 use super::household_portfolio::{
     self as hpf, HouseholdHoldingInfo, HouseholdInvestmentTaxYear, HouseholdPortfolio,
@@ -46,6 +46,7 @@ use crate::finance::service::{
     clients, credit_notes, expenses, invoices, items, projects, reports, settings,
 };
 use crate::finance::{self, money, report, vehicle};
+use crate::household::service as household;
 use crate::page::{PageRequest, TwoWayPageRequest};
 
 /// Metadata for a stored passkey credential — never the credential itself (no
@@ -3419,7 +3420,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     ) -> Result<Vec<HouseholdPerson<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
         Ok(
-            hh::list_people(&**app, instance_id.as_str(), include_archived)
+            household::people::list(&**app, actor(ctx), instance_id.as_str(), include_archived)
                 .await?
                 .into_iter()
                 .map(HouseholdPerson::new)
@@ -3436,7 +3437,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         id: ID,
     ) -> Result<Option<HouseholdPerson<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        Ok(hh::load_person(ctx, &**app, id.as_str())
+        Ok(household::people::get(&**app, actor(ctx), id.as_str())
             .await?
             .map(HouseholdPerson::new))
     }
@@ -3455,8 +3456,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         card_ending: Option<String>,
     ) -> Result<Vec<HouseholdAccount<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        Ok(hh::list_accounts(
+        Ok(household::accounts::list(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
             include_closed,
             card_ending.as_deref(),
@@ -3476,7 +3478,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         id: ID,
     ) -> Result<Option<HouseholdAccount<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        Ok(hh::load_account(ctx, &**app, id.as_str())
+        Ok(household::accounts::get(&**app, actor(ctx), id.as_str())
             .await?
             .map(HouseholdAccount::new))
     }
@@ -3494,7 +3496,17 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = "AUDUSD")] pair: String,
     ) -> Result<Option<HouseholdFxRate>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::fx_rate_on_or_before(&**app, instance_id.as_str(), &date, &pair).await
+        Ok(
+            household::fx::rate_on_or_before(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                &date,
+                &pair,
+            )
+            .await?
+            .map(Into::into),
+        )
     }
 
     /// A household instance's exchange rates dated `from..=to` (`YYYY-MM-DD`,
@@ -3509,7 +3521,17 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = "AUDUSD")] pair: String,
     ) -> Result<Vec<HouseholdFxRate>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::fx_rates_in_range(&**app, instance_id.as_str(), &from, &to, &pair).await
+        Ok(into_all(
+            household::fx::rates_in_range(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                &from,
+                &to,
+                &pair,
+            )
+            .await?,
+        ))
     }
 
     /// A household instance's statement imports, newest first — optionally
@@ -3522,12 +3544,15 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         account_id: Option<ID>,
     ) -> Result<Vec<HouseholdImportBatch>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::list_import_batches(
-            &**app,
-            instance_id.as_str(),
-            account_id.as_ref().map(|a| a.as_str()),
-        )
-        .await
+        Ok(into_all(
+            household::imports::list_batches(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                account_id.as_ref().map(|a| a.as_str()),
+            )
+            .await?,
+        ))
     }
 
     /// A household instance's import conflicts, newest first — open ones
@@ -3540,13 +3565,16 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = false)] include_resolved: bool,
     ) -> Result<Vec<HouseholdConflict<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        Ok(
-            hh::list_conflicts(&**app, instance_id.as_str(), include_resolved)
-                .await?
-                .into_iter()
-                .map(HouseholdConflict::new)
-                .collect(),
+        Ok(household::imports::list_conflicts(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            include_resolved,
         )
+        .await?
+        .into_iter()
+        .map(HouseholdConflict::new)
+        .collect())
     }
 
     /// Which days each account's imports cover, the gaps between, and its
@@ -3558,7 +3586,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
     ) -> Result<Vec<HouseholdAccountCoverage>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::coverage(&**app, instance_id.as_str()).await
+        Ok(into_all(
+            household::imports::coverage(&**app, actor(ctx), instance_id.as_str()).await?,
+        ))
     }
 
     /// The monthly import checklist: for each account, whether a statement
@@ -3574,7 +3604,11 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         due_after_days: Option<i32>,
     ) -> Result<HouseholdImportChecklist> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::import_checklist(&**app, instance_id.as_str(), due_after_days).await
+        Ok(
+            household::imports::checklist(&**app, actor(ctx), instance_id.as_str(), due_after_days)
+                .await?
+                .into(),
+        )
     }
 
     /// The household category list — fixed in code, the same for every
@@ -3593,7 +3627,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
     ) -> Result<Vec<HouseholdMerchant>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::list_merchants(&**app, instance_id.as_str()).await
+        Ok(into_all(
+            household::merchants::list(&**app, actor(ctx), instance_id.as_str()).await?,
+        ))
     }
 
     /// A household instance's events — the one-offs a transaction's `event`
@@ -3607,7 +3643,10 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = false)] include_archived: bool,
     ) -> Result<Vec<HouseholdEvent>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::list_events(&**app, instance_id.as_str(), include_archived).await
+        Ok(into_all(
+            household::events::list(&**app, actor(ctx), instance_id.as_str(), include_archived)
+                .await?,
+        ))
     }
 
     /// A household's investments as they stand: each holding's units, cost
@@ -3673,7 +3712,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
     ) -> Result<Vec<HouseholdRule>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::list_rules(&**app, instance_id.as_str()).await
+        Ok(into_all(
+            household::rules::list(&**app, actor(ctx), instance_id.as_str()).await?,
+        ))
     }
 
     /// What a rule's `match` would catch among the transactions already
@@ -3688,7 +3729,15 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = 20)] limit: i32,
     ) -> Result<HouseholdRuleMatches> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::rule_matches(&**app, instance_id.as_str(), &matcher, limit).await
+        Ok(household::rules::matches(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            &matcher.into(),
+            limit,
+        )
+        .await?
+        .into())
     }
 
     /// Pairs that look like one transfer between two of the household's
@@ -3710,15 +3759,17 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = 50)] limit: i32,
     ) -> Result<HouseholdTransferSuggestions> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::transfer_suggestions(
+        Ok(household::links::transfer_suggestions(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
             &from,
             &to,
             max_days_apart,
             limit,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// What the household spent from `from` to `to` (at most two years),
@@ -3751,16 +3802,20 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default)] basis: HouseholdSpendingBasis,
     ) -> Result<HouseholdSpendingSummary> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::spending_summary(
+        Ok(household::spending::summary(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
-            &from,
-            &to,
-            group_by,
-            &filter,
-            basis,
+            &household::spending::SummaryInput {
+                from,
+                to,
+                group_by: group_by.into(),
+                filter: filter.into(),
+                basis: basis.into(),
+            },
         )
-        .await
+        .await?
+        .into())
     }
 
     /// The lines `householdSpendingSummary` adds up, one by one, for
@@ -3784,15 +3839,17 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default)] basis: HouseholdSpendingBasis,
     ) -> Result<HouseholdSpendingLines> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::spending_lines(
+        Ok(household::spending::lines(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
             &from,
             &to,
             account_id.as_ref().map(|a| a.as_str()),
-            basis,
+            basis.into(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// The review queue: transactions with no kind yet, or with a field
@@ -3809,14 +3866,16 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = 50)] limit: i32,
     ) -> Result<HouseholdReviewQueue> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::needs_review(
+        Ok(household::review::queue(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
             account_id.as_ref().map(|a| a.as_str()),
             below_confidence,
             limit,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Every transaction with a value nobody has confirmed yet, oldest
@@ -3829,7 +3888,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
     ) -> Result<Vec<HouseholdTransaction>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::unconfirmed_transactions(&**app, instance_id.as_str()).await
+        Ok(into_all(
+            household::review::unconfirmed(&**app, actor(ctx), instance_id.as_str()).await?,
+        ))
     }
 
     /// The transactions a person flagged for follow-up
@@ -3842,7 +3903,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
     ) -> Result<Vec<HouseholdTransaction>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::follow_ups(&**app, instance_id.as_str()).await
+        Ok(into_all(
+            household::review::follow_ups(&**app, actor(ctx), instance_id.as_str()).await?,
+        ))
     }
 
     /// The instance's transactions with these ids (at most 100), in the
@@ -3857,7 +3920,15 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         ids: Vec<ID>,
     ) -> Result<Vec<HouseholdTransaction>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::transactions_by_id(&**app, instance_id.as_str(), &ids).await
+        Ok(into_all(
+            household::transactions::by_id(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                &id_strings(ids),
+            )
+            .await?,
+        ))
     }
 
     /// The receipts attached to these transactions (at most 100), each with
@@ -3968,7 +4039,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         txn_id: ID,
     ) -> Result<Vec<HouseholdEnrichmentEvent>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::enrichment_history(ctx, &**app, txn_id.as_str()).await
+        Ok(into_all(
+            household::enrichment::history(&**app, actor(ctx), txn_id.as_str()).await?,
+        ))
     }
 
     /// Balances read off statements, each with what the imported
@@ -3983,12 +4056,15 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         account_id: Option<ID>,
     ) -> Result<Vec<HouseholdBalanceCheck>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::list_balance_checks(
-            &**app,
-            instance_id.as_str(),
-            account_id.as_ref().map(|a| a.as_str()),
-        )
-        .await
+        Ok(into_all(
+            household::balances::list(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                account_id.as_ref().map(|a| a.as_str()),
+            )
+            .await?,
+        ))
     }
 
     /// A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
@@ -4006,15 +4082,18 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         filter: Option<hh::HouseholdTransactionFilter>,
     ) -> Result<Vec<HouseholdTransaction>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::list_transactions(
-            &**app,
-            instance_id.as_str(),
-            account_id.as_ref().map(|a| a.as_str()),
-            &from,
-            &to,
-            filter.as_ref(),
-        )
-        .await
+        Ok(into_all(
+            household::transactions::list(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                account_id.as_ref().map(|a| a.as_str()),
+                &from,
+                &to,
+                &filter.unwrap_or_default().into(),
+            )
+            .await?,
+        ))
     }
 
     /// The receipt lines that make a household instance's transactions
@@ -4033,15 +4112,18 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         search: Option<String>,
     ) -> Result<Vec<hh::HouseholdSearchLine>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::search_lines(
-            &**app,
-            instance_id.as_str(),
-            account_id.as_ref().map(|a| a.as_str()),
-            &from,
-            &to,
-            search.as_deref(),
-        )
-        .await
+        Ok(into_all(
+            household::transactions::search_lines(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                account_id.as_ref().map(|a| a.as_str()),
+                &from,
+                &to,
+                search.as_deref(),
+            )
+            .await?,
+        ))
     }
 
     /// How many of a household instance's transactions dated `from..=to`
@@ -4059,14 +4141,17 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         to: String,
     ) -> Result<Vec<hh::HouseholdTxnIssueCount>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hh::issue_counts(
-            &**app,
-            instance_id.as_str(),
-            account_id.as_ref().map(|a| a.as_str()),
-            &from,
-            &to,
-        )
-        .await
+        Ok(into_all(
+            household::transactions::issue_counts(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                account_id.as_ref().map(|a| a.as_str()),
+                &from,
+                &to,
+            )
+            .await?,
+        ))
     }
 
     /// Every client of a finance instance, sorted by name

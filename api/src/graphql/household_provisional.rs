@@ -9,7 +9,7 @@ use crate::app::{App, HasDb};
 use crate::db::{self, prelude::*};
 use crate::error::ApiError;
 use crate::finance;
-use crate::household::{enrich, provisional};
+use crate::household::{enrich, provisional, service};
 
 use super::household::{
     self as hh, HouseholdEnrichmentField, HouseholdEnrichmentInput, HouseholdTransaction,
@@ -97,6 +97,16 @@ pub struct HouseholdProvisionalSuggestion {
     pub days_apart: i32,
 }
 
+impl From<service::provisional::Suggestion> for HouseholdProvisionalSuggestion {
+    fn from(s: service::provisional::Suggestion) -> Self {
+        Self {
+            provisional: s.provisional.into(),
+            transaction: s.transaction.into(),
+            days_apart: s.days_apart as i32,
+        }
+    }
+}
+
 /// `matchHouseholdProvisionalTransaction`/`unmatch…`'s result.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdProvisionalMatchResult {
@@ -126,104 +136,15 @@ fn conflict() -> anyhow::Error {
     ApiError::conflict("The transactions changed while matching them — try again").into()
 }
 
-/// The day each account's completed imports reach.
-async fn covered_through<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-) -> Result<std::collections::HashMap<String, String>> {
-    let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for b in app
-        .db()
-        .list_household_import_batches_by_instance(instance_id)
-        .await?
-    {
-        if b.status != db::ImportBatchStatus::Complete {
-            continue;
-        }
-        let end = out.entry(b.account_id.clone()).or_default();
-        if b.range_end > *end {
-            *end = b.range_end.clone();
-        }
-    }
-    Ok(out)
-}
-
-/// The instance's open provisional transactions (every account's or
-/// one's), each with whether it is stale.
-pub(super) async fn waiting<A: App + HasDb>(
-    app: &A,
-    instance: &db::Instance,
-    account_id: Option<&str>,
-) -> Result<Vec<(db::HouseholdTxn, bool)>> {
-    let open = hh::open_provisionals(app, &instance.id, account_id).await?;
-    if open.is_empty() {
-        return Ok(Vec::new());
-    }
-    let covered = covered_through(app, &instance.id).await?;
-    let accounts = if open.iter().any(|t| t.account_id.is_none()) {
-        app.db()
-            .list_household_accounts_by_instance(&instance.id)
-            .await?
-    } else {
-        Vec::new()
-    };
-    Ok(open
-        .into_iter()
-        .map(|t| {
-            let through = match &t.account_id {
-                Some(a) => covered.get(a).map(String::as_str),
-                None => provisional::covered_through_any(
-                    &t,
-                    accounts
-                        .iter()
-                        .map(|a| (a, covered.get(&a.id).map(String::as_str))),
-                ),
-            };
-            let stale = provisional::is_stale(&t, through);
-            (t, stale)
-        })
-        .collect())
-}
-
-/// Imported transactions dated within the match window of any of `open`.
-async fn bank_txns_near<A: App + HasDb>(
-    app: &A,
-    instance_id: &str,
-    open: &[db::HouseholdTxn],
-) -> Result<Vec<db::HouseholdTxn>> {
-    let (Some(first), Some(last)) = (
-        open.iter().map(|t| t.posted_date.as_str()).min(),
-        open.iter().map(|t| t.posted_date.as_str()).max(),
-    ) else {
-        return Ok(Vec::new());
-    };
-    let shift = |date: &str, days: i64| -> String {
-        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| d.checked_add_signed(chrono::Duration::days(days)))
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| date.to_string())
-    };
-    let from = shift(first, -provisional::MATCH_WINDOW_DAYS);
-    let to = shift(last, provisional::MATCH_WINDOW_DAYS);
-    Ok(app
-        .db()
-        .list_household_txns_by_instance(instance_id, Some(&from), Some(&to))
-        .await?
-        .into_iter()
-        .filter(provisional::is_matchable)
-        .collect())
-}
-
 /// `householdProvisionalTransactions`: every open one, oldest first.
-pub async fn list<A: App + HasDb>(
+pub async fn list<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
 ) -> Result<Vec<HouseholdProvisionalItem>> {
-    let instance = hh::household_instance(app, instance_id).await?;
-    let waiting = waiting(app, &instance, None).await?;
+    let instance = service::household_instance(app, instance_id).await?;
+    let waiting = service::provisional::waiting(app, &instance, None).await?;
     let open: Vec<db::HouseholdTxn> = waiting.iter().map(|(t, _)| t.clone()).collect();
-    let bank = bank_txns_near(app, &instance.id, &open).await?;
+    let bank = service::provisional::bank_txns_near(app, &instance.id, &open).await?;
     Ok(waiting
         .into_iter()
         .map(|(t, stale)| HouseholdProvisionalItem {
@@ -237,34 +158,8 @@ pub async fn list<A: App + HasDb>(
         .collect())
 }
 
-/// What `importHouseholdStatement` reports: pairs whose imported side is in
-/// `account`.
-pub(super) async fn suggestions_for_account<A: App + HasDb>(
-    app: &A,
-    account: &db::HouseholdAccount,
-) -> Result<Vec<HouseholdProvisionalSuggestion>> {
-    let open = hh::open_provisionals(app, &account.instance_id, None).await?;
-    if open.is_empty() {
-        return Ok(Vec::new());
-    }
-    let bank: Vec<db::HouseholdTxn> = bank_txns_near(app, &account.instance_id, &open)
-        .await?
-        .into_iter()
-        .filter(|t| t.account_id.as_deref() == Some(account.id.as_str()))
-        .collect();
-    Ok(provisional::suggest(&open, &bank)
-        .into_iter()
-        .map(|(p, b)| HouseholdProvisionalSuggestion {
-            days_apart: finance::report::days_between(&open[p].posted_date, &bank[b].posted_date)
-                .unsigned_abs() as i32,
-            provisional: open[p].clone().into(),
-            transaction: bank[b].clone().into(),
-        })
-        .collect())
-}
-
 /// The transaction a manual reservation key points at, if it is taken.
-async fn reserved<A: App + HasDb>(
+async fn reserved<A: App + HasDb + Sync>(
     app: &A,
     instance: &db::Instance,
     key: &str,
@@ -280,11 +175,11 @@ async fn reserved<A: App + HasDb>(
     else {
         return Ok(None);
     };
-    Ok(Some(hh::instance_txn(app, instance, &txn_id).await?))
+    Ok(Some(service::instance_txn(app, instance, &txn_id).await?))
 }
 
 /// `createHouseholdProvisionalTransaction`.
-pub async fn create<A: App + HasDb>(
+pub async fn create<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
@@ -293,9 +188,9 @@ pub async fn create<A: App + HasDb>(
     confidence: Option<i32>,
     create_anyway: bool,
 ) -> Result<HouseholdProvisionalCreateResult> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let account = match &input.account_id {
-        Some(a) => Some(hh::instance_account(app, &instance.id, a.as_str()).await?),
+        Some(a) => Some(service::instance_account(app, &instance.id, a.as_str()).await?),
         None => None,
     };
     let user_id = hh::caller_user_id(ctx);
@@ -321,16 +216,16 @@ pub async fn create<A: App + HasDb>(
     // born that way, like a rule's values at import).
     if let Some(values) = enrichment {
         let confidence = match confidence {
-            Some(c) => hh::checked_confidence(c)?,
+            Some(c) => service::checked_confidence(c)?,
             None => return Err(anyhow!("confidence is required with enrichment")),
         };
-        let mut patch = hh::raw_patch(values)
+        let mut patch = service::enrichment::raw_patch(&values.clone().into())
             .and_then(|raw| enrich::validate_patch(&raw))
             .map_err(|e| anyhow!(e))?;
         patch
             .resolve_spread(&txn.posted_date)
             .map_err(|e| anyhow!(e))?;
-        hh::check_patch_refs(app, &instance, &[&patch]).await?;
+        service::enrichment::check_patch_refs(app, &instance, &[&patch]).await?;
         txn.enrichment = enrich::apply_proposal(&txn.enrichment, &patch, confidence).enrichment;
     }
 
@@ -344,7 +239,8 @@ pub async fn create<A: App + HasDb>(
     if let Some(t) = reserved(app, &instance, &key).await? {
         return Ok(existing(t));
     }
-    let bank = bank_txns_near(app, &instance.id, std::slice::from_ref(&txn)).await?;
+    let bank =
+        service::provisional::bank_txns_near(app, &instance.id, std::slice::from_ref(&txn)).await?;
     let candidates: Vec<HouseholdTransaction> = provisional::candidates(&txn, &bank)
         .into_iter()
         .map(|i| bank[i].clone().into())
@@ -377,12 +273,12 @@ pub async fn create<A: App + HasDb>(
 }
 
 /// A manual transaction of the instance, `NOT_FOUND` otherwise.
-async fn manual_txn<A: App + HasDb>(
+async fn manual_txn<A: App + HasDb + Sync>(
     app: &A,
     instance: &db::Instance,
     id: &str,
 ) -> Result<db::HouseholdTxn> {
-    let txn = hh::instance_txn(app, instance, id).await?;
+    let txn = service::instance_txn(app, instance, id).await?;
     if txn.manual.is_none() {
         return Err(anyhow!(
             "{id} is an imported transaction, not a provisional one"
@@ -393,13 +289,13 @@ async fn manual_txn<A: App + HasDb>(
 
 /// `voidHouseholdProvisionalTransaction`: give up on one. Its receipts stay
 /// with it; nothing is deleted.
-pub async fn void<A: App + HasDb>(
+pub async fn void<A: App + HasDb + Sync>(
     app: &A,
     instance_id: &str,
     txn_id: &str,
     reason: Option<&str>,
 ) -> Result<HouseholdTransaction> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let reason = provisional::validate_void_reason(reason).map_err(|e| anyhow!(e))?;
     let txn = manual_txn(app, &instance, txn_id).await?;
     let m = txn.manual.as_ref().expect("checked manual");
@@ -428,14 +324,14 @@ pub async fn void<A: App + HasDb>(
 /// re-entered under it). Refused for an imported, matched or voided one.
 /// The row's enrichment values, receipts and identity are untouched; one
 /// versioned write also appends an `EDIT` history row.
-pub async fn update<A: App + HasDb>(
+pub async fn update<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
     txn_id: &str,
     input: &HouseholdProvisionalUpdateInput,
 ) -> Result<HouseholdTransaction> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let changes = provisional::ProvisionalEdit {
         date: input.date.as_deref(),
         amount_cents: input.amount_cents,
@@ -455,7 +351,7 @@ pub async fn update<A: App + HasDb>(
             None => current.account_id.clone(),
         };
         let account = match &account_id {
-            Some(a) => Some(hh::instance_account(app, &instance.id, a).await?),
+            Some(a) => Some(service::instance_account(app, &instance.id, a).await?),
             None => None,
         };
         let (next, changed) =
@@ -497,7 +393,7 @@ fn fields(v: Vec<enrich::Field>) -> Vec<HouseholdEnrichmentField> {
 }
 
 /// `matchHouseholdProvisionalTransaction`.
-pub async fn match_txn<A: App + HasDb>(
+pub async fn match_txn<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
@@ -506,12 +402,12 @@ pub async fn match_txn<A: App + HasDb>(
     confidence: i32,
     allow_amount_difference: bool,
 ) -> Result<HouseholdProvisionalMatchResult> {
-    let instance = hh::household_instance(app, instance_id).await?;
-    let confidence = hh::checked_confidence(confidence)?;
+    let instance = service::household_instance(app, instance_id).await?;
+    let confidence = service::checked_confidence(confidence)?;
     let user_id = hh::caller_user_id(ctx);
     for _ in 0..3 {
         let prov = manual_txn(app, &instance, provisional_txn_id).await?;
-        let bank = hh::instance_txn(app, &instance, txn_id).await?;
+        let bank = service::instance_txn(app, &instance, txn_id).await?;
         let already = prov
             .manual
             .as_ref()
@@ -580,8 +476,8 @@ pub async fn match_txn<A: App + HasDb>(
             continue;
         }
         return Ok(HouseholdProvisionalMatchResult {
-            transaction: hh::instance_txn(app, &instance, txn_id).await?.into(),
-            provisional: hh::instance_txn(app, &instance, provisional_txn_id)
+            transaction: service::instance_txn(app, &instance, txn_id).await?.into(),
+            provisional: service::instance_txn(app, &instance, provisional_txn_id)
                 .await?
                 .into(),
             changed: true,
@@ -601,13 +497,13 @@ pub async fn match_txn<A: App + HasDb>(
 /// it since is lost with it — the provisional one still has its own
 /// values), the provisional one is open again, and the receipts that came
 /// with it return to it.
-pub async fn unmatch<A: App + HasDb>(
+pub async fn unmatch<A: App + HasDb + Sync>(
     ctx: &Context<'_>,
     app: &A,
     instance_id: &str,
     provisional_txn_id: &str,
 ) -> Result<HouseholdProvisionalMatchResult> {
-    let instance = hh::household_instance(app, instance_id).await?;
+    let instance = service::household_instance(app, instance_id).await?;
     let user_id = hh::caller_user_id(ctx);
     for _ in 0..3 {
         let prov = manual_txn(app, &instance, provisional_txn_id).await?;
@@ -616,7 +512,7 @@ pub async fn unmatch<A: App + HasDb>(
                 "provisional transaction {provisional_txn_id} isn't matched to anything"
             ));
         };
-        let bank = hh::instance_txn(app, &instance, &bank_id).await?;
+        let bank = service::instance_txn(app, &instance, &bank_id).await?;
         let Some(record) = bank
             .matched
             .as_ref()
@@ -682,8 +578,10 @@ pub async fn unmatch<A: App + HasDb>(
             continue;
         }
         return Ok(HouseholdProvisionalMatchResult {
-            transaction: hh::instance_txn(app, &instance, &bank_id).await?.into(),
-            provisional: hh::instance_txn(app, &instance, provisional_txn_id)
+            transaction: service::instance_txn(app, &instance, &bank_id)
+                .await?
+                .into(),
+            provisional: service::instance_txn(app, &instance, provisional_txn_id)
                 .await?
                 .into(),
             changed: true,

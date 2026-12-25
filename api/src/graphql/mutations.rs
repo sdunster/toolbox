@@ -1,8 +1,10 @@
-//! `MutationRoot`. Finance and support mutations only convert their input and
-//! call their product's `service`; signing in, passkeys, users, instances,
-//! members and OAuth are still implemented here. The sign-in and passkey
-//! blocks were ported from seslogin's `graphql/mutations.rs`, trimmed to
-//! Toolbox's principals — no kiosk sessions.
+//! `MutationRoot`. Finance, support and most household mutations only convert
+//! their input and call their product's `service`. Household receipts,
+//! provisional transactions and investments call their own module here, and
+//! signing in, passkeys, users, instances, members and OAuth are implemented
+//! in this one. The sign-in and passkey blocks were ported from seslogin's
+//! `graphql/mutations.rs`, trimmed to Toolbox's principals — no kiosk
+//! sessions.
 
 use std::sync::Arc;
 
@@ -23,6 +25,7 @@ use crate::finance::service::{
     clients, credit_notes, documents, expenses, invoices, items, payments, projects, reports,
     settings,
 };
+use crate::household::service as household;
 use crate::mail::Handler as _;
 use crate::support::service::{broadcasts, settings as support_settings, submit, tickets};
 
@@ -31,12 +34,12 @@ use super::finance::{
     CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
 };
 use super::household::{
-    self as hh, FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
+    FxImportResult, HouseholdAccount, HouseholdAccountInput, HouseholdBalanceCheck,
     HouseholdConflict, HouseholdConflictResolution, HouseholdEnrichmentConfirmation,
     HouseholdEnrichmentProposal, HouseholdEnrichmentResult, HouseholdEvent,
     HouseholdFinanceLinkKind, HouseholdImportResult, HouseholdLinkKind, HouseholdLinkResult,
     HouseholdMerchant, HouseholdPerson, HouseholdPersonInput, HouseholdRule, HouseholdRuleInput,
-    HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction,
+    HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction, id_strings, into_all,
 };
 use super::household_portfolio::{
     self as hpf, HouseholdHoldingEventInput, HouseholdHoldingInfo, HouseholdHoldingInput,
@@ -2190,11 +2193,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_person(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         input: HouseholdPersonInput,
     ) -> Result<HouseholdPerson<A>> {
         Ok(HouseholdPerson::new(
-            hh::create_person(&*self.app, instance_id.as_str(), &input).await?,
+            household::people::create(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &input.into(),
+            )
+            .await?,
         ))
     }
 
@@ -2209,7 +2219,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         #[graphql(default)] archived: bool,
     ) -> Result<HouseholdPerson<A>> {
         Ok(HouseholdPerson::new(
-            hh::update_person(ctx, &*self.app, id.as_str(), &input, archived).await?,
+            household::people::update(
+                &*self.app,
+                actor(ctx).writer()?,
+                id.as_str(),
+                &input.into(),
+                archived,
+            )
+            .await?,
         ))
     }
 
@@ -2218,11 +2235,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_account(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         input: HouseholdAccountInput,
     ) -> Result<HouseholdAccount<A>> {
         Ok(HouseholdAccount::new(
-            hh::create_account(&*self.app, instance_id.as_str(), &input).await?,
+            household::accounts::create(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &input.into(),
+            )
+            .await?,
         ))
     }
 
@@ -2236,7 +2260,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         input: HouseholdAccountInput,
     ) -> Result<HouseholdAccount<A>> {
         Ok(HouseholdAccount::new(
-            hh::update_account(ctx, &*self.app, id.as_str(), &input).await?,
+            household::accounts::update(
+                &*self.app,
+                actor(ctx).writer()?,
+                id.as_str(),
+                &input.into(),
+            )
+            .await?,
         ))
     }
 
@@ -2248,10 +2278,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::InstanceOwner(instance_id.to_string()))")]
     async fn import_household_fx_rates(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         csv: String,
     ) -> Result<FxImportResult> {
-        hh::import_fx_rates(&*self.app, instance_id.as_str(), &csv).await
+        Ok(
+            household::fx::import(&*self.app, actor(ctx).writer()?, instance_id.as_str(), &csv)
+                .await?
+                .into(),
+        )
     }
 
     /// Import one bank export (`content` is the file's text; only NAB CSV so
@@ -2270,7 +2305,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         filename: String,
         content: String,
     ) -> Result<HouseholdImportResult> {
-        hh::import_statement(ctx, &*self.app, account_id.as_str(), &filename, &content).await
+        Ok(household::imports::import(
+            &*self.app,
+            actor(ctx).writer()?,
+            account_id.as_str(),
+            &filename,
+            &content,
+        )
+        .await?
+        .into())
     }
 
     /// Resolve an import conflict: `IGNORE` keeps the stored transactions
@@ -2287,7 +2330,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         resolution: HouseholdConflictResolution,
     ) -> Result<HouseholdConflict<A>> {
         Ok(HouseholdConflict::new(
-            hh::resolve_conflict(ctx, &*self.app, id.as_str(), resolution.into()).await?,
+            household::imports::resolve_conflict(
+                &*self.app,
+                actor(ctx).writer()?,
+                id.as_str(),
+                resolution.into(),
+            )
+            .await?,
         ))
     }
 
@@ -2296,10 +2345,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_merchant(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         name: String,
     ) -> Result<HouseholdMerchant> {
-        hh::create_merchant(&*self.app, instance_id.as_str(), &name).await
+        Ok(household::merchants::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &name,
+        )
+        .await?
+        .into())
     }
 
     /// Rename a merchant. Any member; `NOT_FOUND` for one that's missing or
@@ -2311,7 +2368,11 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: ID,
         name: String,
     ) -> Result<HouseholdMerchant> {
-        hh::update_merchant(ctx, &*self.app, id.as_str(), &name).await
+        Ok(
+            household::merchants::rename(&*self.app, actor(ctx).writer()?, id.as_str(), &name)
+                .await?
+                .into(),
+        )
     }
 
     /// Add an event — a one-off (a trip, a build) transactions can belong
@@ -2322,17 +2383,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_event(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         name: String,
         description: Option<String>,
     ) -> Result<HouseholdEvent> {
-        hh::create_event(
+        Ok(household::events::create(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             &name,
             description.as_deref(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Change an event's name, description and whether it is archived.
@@ -2343,21 +2407,24 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn update_household_event(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         id: ID,
         name: Option<String>,
         description: Option<String>,
         archived: Option<bool>,
     ) -> Result<HouseholdEvent> {
-        hh::update_event(
+        Ok(household::events::update(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             id.as_str(),
             name.as_deref(),
             description.as_deref(),
             archived,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Add a rule: transactions matching `match` get the values in `set`,
@@ -2367,10 +2434,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_rule(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         input: HouseholdRuleInput,
     ) -> Result<HouseholdRule> {
-        hh::create_rule(&*self.app, instance_id.as_str(), &input).await
+        Ok(household::rules::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &input.into(),
+        )
+        .await?
+        .into())
     }
 
     /// Replace a rule, whole (`disabled: true` switches it off; there is no
@@ -2383,7 +2458,11 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: ID,
         input: HouseholdRuleInput,
     ) -> Result<HouseholdRule> {
-        hh::update_rule(ctx, &*self.app, id.as_str(), &input).await
+        Ok(
+            household::rules::update(&*self.app, actor(ctx).writer()?, id.as_str(), &input.into())
+                .await?
+                .into(),
+        )
     }
 
     /// Run the enabled rules over every transaction of the instance. A rule
@@ -2396,7 +2475,11 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ctx: &Context<'_>,
         instance_id: ID,
     ) -> Result<HouseholdRulesApplied> {
-        hh::apply_rules(ctx, &*self.app, instance_id.as_str()).await
+        Ok(
+            household::rules::apply(&*self.app, actor(ctx).writer()?, instance_id.as_str())
+                .await?
+                .into(),
+        )
     }
 
     /// Propose enrichment for up to 50 transactions (source `LLM`, each with
@@ -2411,7 +2494,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         proposals: Vec<HouseholdEnrichmentProposal>,
     ) -> Result<Vec<HouseholdEnrichmentResult>> {
-        hh::propose_enrichment(ctx, &*self.app, instance_id.as_str(), &proposals).await
+        Ok(into_all(
+            household::enrichment::propose(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &into_all(proposals),
+            )
+            .await?,
+        ))
     }
 
     /// Record a person's decision on up to 50 transactions: the values
@@ -2426,7 +2517,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         confirmations: Vec<HouseholdEnrichmentConfirmation>,
     ) -> Result<Vec<HouseholdEnrichmentResult>> {
-        hh::confirm_enrichment(ctx, &*self.app, instance_id.as_str(), &confirmations).await
+        Ok(into_all(
+            household::enrichment::confirm(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &into_all(confirmations),
+            )
+            .await?,
+        ))
     }
 
     /// Flag up to 50 transactions for follow-up: the caller wants to be
@@ -2443,15 +2542,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         txn_ids: Vec<ID>,
         note: Option<String>,
     ) -> Result<Vec<HouseholdTransaction>> {
-        hh::set_follow_up(
-            ctx,
-            &*self.app,
-            instance_id.as_str(),
-            &txn_ids,
-            true,
-            note.as_deref(),
-        )
-        .await
+        Ok(into_all(
+            household::review::set_follow_up(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &id_strings(txn_ids),
+                true,
+                note.as_deref(),
+            )
+            .await?,
+        ))
     }
 
     /// Take the follow-up flag off up to 50 transactions — the question has
@@ -2464,7 +2565,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         txn_ids: Vec<ID>,
     ) -> Result<Vec<HouseholdTransaction>> {
-        hh::set_follow_up(ctx, &*self.app, instance_id.as_str(), &txn_ids, false, None).await
+        Ok(into_all(
+            household::review::set_follow_up(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &id_strings(txn_ids),
+                false,
+                None,
+            )
+            .await?,
+        ))
     }
 
     /// Link the two sides of one transfer between two of the household's
@@ -2487,15 +2598,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         other_txn_id: ID,
         confidence: i32,
     ) -> Result<HouseholdLinkResult> {
-        hh::link_transfer(
-            ctx,
+        Ok(household::links::transfer(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
             other_txn_id.as_str(),
             confidence,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Link a refund (money in) to the purchase it gives money back for
@@ -2515,15 +2627,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         purchase_txn_id: ID,
         confidence: i32,
     ) -> Result<HouseholdLinkResult> {
-        hh::link_refund(
-            ctx,
+        Ok(household::links::refund(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             refund_txn_id.as_str(),
             purchase_txn_id.as_str(),
             confidence,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Remove a link — a person's decision that it was wrong. `TRANSFER`
@@ -2538,7 +2651,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         txn_id: ID,
         link: HouseholdLinkKind,
     ) -> Result<HouseholdLinkResult> {
-        hh::unlink(ctx, &*self.app, instance_id.as_str(), txn_id.as_str(), link).await
+        Ok(household::links::unlink(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            txn_id.as_str(),
+            link.into(),
+        )
+        .await?
+        .into())
     }
 
     /// Link one transaction to the record it is the bank's side of in one
@@ -2561,16 +2682,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         record_id: ID,
         confidence: i32,
     ) -> Result<HouseholdEnrichmentResult> {
-        hh::link_finance_record(
-            ctx,
+        Ok(household::links::link_finance_record(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
-            kind,
+            kind.into(),
             record_id.as_str(),
             confidence,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Record what one transaction in another currency (a US card used in
@@ -2592,15 +2714,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         aud_cents: i64,
         confidence: i32,
     ) -> Result<HouseholdEnrichmentResult> {
-        hh::set_aud_amount(
-            ctx,
+        Ok(household::links::set_aud_amount(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
             aud_cents,
             confidence,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Split one transaction into 2–20 parts that add up to its amount
@@ -2620,15 +2743,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         parts: Vec<HouseholdSplitInput>,
         confidence: i32,
     ) -> Result<HouseholdEnrichmentResult> {
-        hh::split_transaction(
-            ctx,
+        Ok(household::links::split(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
-            &parts,
+            &into_all(parts),
             confidence,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Mint a presigned PUT for a receipt's file, at
@@ -2948,15 +3072,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         balance_cents: i64,
         note: Option<String>,
     ) -> Result<HouseholdBalanceCheck> {
-        hh::record_balance(
-            ctx,
+        Ok(household::balances::record(
             &*self.app,
+            actor(ctx).writer()?,
             account_id.as_str(),
             &date,
             balance_cents,
             note.as_deref(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Delete a recorded balance (a mistyped amount or day); returns its id.
@@ -2964,9 +3089,12 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// missing or not yours.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn remove_household_balance_check(&self, ctx: &Context<'_>, id: ID) -> Result<ID> {
-        Ok(ID(
-            hh::remove_balance_check(ctx, &*self.app, id.as_str()).await?
-        ))
+        Ok(ID(household::balances::remove(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+        )
+        .await?))
     }
 
     // ── Household investments ─────────────────────────────────────────────────

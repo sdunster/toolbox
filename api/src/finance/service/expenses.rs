@@ -144,6 +144,19 @@ pub async fn delete(app: &(impl HasDb + Sync), who: Writer<'_>, id: &str) -> Res
     Ok(expense.id)
 }
 
+/// One expense by id: `None` for one that's missing and one in an instance
+/// the caller isn't a member of, alike. Only a finance instance has expenses,
+/// so membership is the whole check.
+pub async fn get(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    id: &str,
+) -> Result<Option<db::Expense>> {
+    let user = who.require_user()?;
+    let expense = one(app.db().get_expenses(&[id]).await?);
+    Ok(expense.filter(|e| user.is_member(&e.instance_id)))
+}
+
 /// A finance instance's expenses, or one project's, newest date first. A
 /// project of another instance is `NOT_FOUND`.
 pub async fn list(

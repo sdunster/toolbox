@@ -24,7 +24,12 @@ mod common;
 
 use common::mcp::*;
 use serde_json::{Value, json};
+use toolbox::access::Actor;
+use toolbox::auth::{AuthInfo, Membership};
 use toolbox::db;
+use toolbox::graphql::household::HouseholdSpendingLines;
+use toolbox::household::service::spending;
+use toolbox::household::summary::Basis;
 
 const HEADER: &str = "Date,Amount,Account Number,,Transaction Type,Transaction Details,Balance,\
 Category,Merchant Name,Processed On";
@@ -68,6 +73,25 @@ impl World {
             .unwrap()
             .to_string()
     }
+}
+
+/// The lines behind a period's spending, as the web reads them.
+async fn spending_lines(w: &World, from: &str, to: &str) -> HouseholdSpendingLines {
+    let member = AuthInfo::User {
+        id: "member".into(),
+        memberships: vec![Membership {
+            instance_id: w.instance.clone(),
+            is_owner: false,
+        }],
+        is_superuser: false,
+        token_id: None,
+        grant_id: None,
+    };
+    let who = Actor::new(Some(&member), false);
+    spending::lines(&*w.f.app, who, &w.instance, from, to, None, Basis::Spread)
+        .await
+        .unwrap()
+        .into()
 }
 
 async fn world(slug: &str) -> Option<World> {
@@ -298,16 +322,7 @@ async fn spending_is_summarised_and_the_remainder_reported() {
     // The lines behind those figures, as the web's explore page reads
     // them: a split is its parts, the refund has its purchase's category
     // and merchant, and the spending lines add up to the summary.
-    let lines = toolbox::graphql::household::spending_lines(
-        &*w.f.app,
-        &w.instance,
-        "2026-01-01",
-        "2026-02-28",
-        None,
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let lines = spending_lines(&w, "2026-01-01", "2026-02-28").await;
     assert!(lines.unconverted.is_empty());
     assert_eq!(lines.lines.len(), 9);
     let spent: i64 = lines
@@ -542,16 +557,7 @@ async fn a_spread_payment_is_counted_over_the_days_it_covers() {
     assert_eq!(s["spreadOutCents"], 0);
 
     // The lines behind March, as the web reads them.
-    let lines = toolbox::graphql::household::spending_lines(
-        &*w.f.app,
-        &w.instance,
-        "2026-03-01",
-        "2026-03-31",
-        None,
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let lines = spending_lines(&w, "2026-03-01", "2026-03-31").await;
     assert_eq!(lines.lines.len(), 1);
     let line = &lines.lines[0];
     assert_eq!(line.transaction.id.as_str(), policy);
