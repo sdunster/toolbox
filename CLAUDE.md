@@ -32,9 +32,9 @@ local setup, and `SCHEMA.md` for the data model.
   if a listed directory names `graphql`). A resolver gets the caller, converts its input, calls the
   service and wraps the row. **Each function authorises its caller itself** and never relies on a
   field guard having run. One that changes something takes an `access::Writer`, which a read-only
-  connection can't get; one that reads takes an `Actor`, and so do the PDF downloads, since all they
-  write is a cached rendering. Lists take a `page::PageRequest` and return a `page::Page`.
-  Invoices, payments and credit notes work this way; the rest is being moved.
+  connection can't get; one that reads takes an `Actor`, and so do the PDF and tax-workbook
+  downloads, since all they write is a rendering. Lists take a `page::PageRequest` and return a
+  `page::Page`. All of finance works this way; support, household and accounts are still to move.
 - **Worker jobs: one queue, one worker (`api/src/queue.rs`, `bin/worker`).** The worker Lambda
   (`toolbox-worker`, formerly the inbound-mail Lambda) does everything in the background. It
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS

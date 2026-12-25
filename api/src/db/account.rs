@@ -348,7 +348,7 @@ pub enum InstanceUpdateShape<'a> {
     /// Full-replace of every finance-settings attribute —
     /// `updateFinanceSettings`'s write path. Each `Option<&str>` field is
     /// `Some` to `SET` (after the caller has trimmed and length-checked it)
-    /// or `None` to `REMOVE` — the caller (`graphql::mutations::update_finance_settings`)
+    /// or `None` to `REMOVE` — the caller (`finance::service::settings::update`)
     /// turns an empty/blank input string into `None` before this is built, so
     /// this variant itself does no trimming. `gst_registered` is the one
     /// plain `bool`: `true` `SET`s the attribute, `false` `REMOVE`s it, per

@@ -2,13 +2,17 @@
 //! schema, so no field guard runs — against **DynamoDB Local**. Covers:
 //!
 //!   - every write refuses a non-member (`NOT_FOUND`), and a requester, an
-//!     API token and nobody at all (`FORBIDDEN`), changing nothing;
+//!     API token and nobody at all (`FORBIDDEN`), changing nothing — or, when
+//!     it names an instance, all of them with `UNAUTHENTICATED`;
 //!   - the reads do the same in their own ways;
-//!   - draft → finalize → send → pay → credit, end to end;
-//!   - a read-only caller can't get a `Writer`, but can still download a PDF.
+//!   - settings refuse an agent and accept an owner or a superuser;
+//!   - draft → finalize → send → pay → credit, end to end, and one path
+//!     through each other module;
+//!   - a read-only caller can't get a `Writer`, but can still download a PDF
+//!     or the tax-year workbook.
 //!
-//! What each operation does in detail is covered over GraphQL in
-//! `invoices_dynamodb_local.rs` and `finance_ledger_dynamodb_local.rs`.
+//! What each operation does in detail is covered over GraphQL in the other
+//! finance tests.
 //!
 //! # Running this test
 //!
@@ -33,17 +37,27 @@ use toolbox::db;
 use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::error::{ApiError, ErrorCode};
+use toolbox::finance::csv::Export;
+use toolbox::finance::report::Basis;
+use toolbox::finance::service::clients::{self, ClientInput};
 use toolbox::finance::service::credit_notes::{self, CreditNoteInput, ListCreditNotesInput};
 use toolbox::finance::service::documents::{self, SendDocumentInput};
+use toolbox::finance::service::expenses::{self, ExpenseInput, ListExpensesInput, RebillInput};
 use toolbox::finance::service::invoices::{
     self, CreateInvoiceInput, FinalizeInvoiceInput, InvoiceFilter, ListInvoicesInput,
 };
-use toolbox::finance::service::items::BillableItemInput;
+use toolbox::finance::service::items::{self, BillableItemInput, ListBillableItemsInput};
 use toolbox::finance::service::payments::{self, RecordPaymentInput};
+use toolbox::finance::service::projects::{self, ProjectInput};
+use toolbox::finance::service::reports::{self, ExportInput, GstReportInput};
+use toolbox::finance::service::settings::{
+    self, BrandInput, FinanceSettingsInput, NumberFormatInput,
+};
 use toolbox::mockmail;
 use toolbox::mockqueue;
 use toolbox::mockstorage;
 use toolbox::page::PageRequest;
+use toolbox::storage::Handler as _;
 
 struct World {
     app: TestApp,
@@ -508,4 +522,545 @@ async fn a_read_only_caller_reads_and_downloads_but_never_writes() {
         .await
         .unwrap();
     assert!(url.contains("Credit-Note-"), "{url}");
+}
+
+fn client_input(name: &str) -> ClientInput {
+    ClientInput {
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+fn project_input(client_id: &str, name: &str) -> ProjectInput {
+    ProjectInput {
+        client_id: client_id.into(),
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+/// A $110 purchase with $10 of GST in it.
+fn purchase(project_id: Option<&str>) -> ExpenseInput {
+    ExpenseInput {
+        project_id: project_id.map(Into::into),
+        brand_id: None,
+        date: "2026-08-05".into(),
+        category: db::ExpenseCategory::Materials,
+        description: None,
+        supplier: Some("Fictional Hardware".into()),
+        amount_cents: Some(11_000),
+        gst_cents: Some(1_000),
+        business_use_percent: None,
+        gst_not_claimable: false,
+        asset: false,
+        distance_km: None,
+    }
+}
+
+fn trip(distance_km: &str) -> ExpenseInput {
+    ExpenseInput {
+        category: db::ExpenseCategory::VehicleKm,
+        description: Some("Site visit".into()),
+        supplier: None,
+        amount_cents: None,
+        gst_cents: None,
+        distance_km: Some(distance_km.into()),
+        ..purchase(None)
+    }
+}
+
+fn brand(name: &str) -> BrandInput {
+    BrandInput {
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+fn seller(name: &str) -> FinanceSettingsInput {
+    FinanceSettingsInput {
+        business_name: name.into(),
+        gst_registered: true,
+        ..Default::default()
+    }
+}
+
+fn number_format() -> NumberFormatInput {
+    NumberFormatInput {
+        invoice_prefix: "INV-".into(),
+        credit_note_prefix: "CR-".into(),
+        padding: 4,
+    }
+}
+
+fn gst_period(from: &str, to: &str) -> GstReportInput {
+    GstReportInput {
+        from: from.into(),
+        to: to.into(),
+        basis: Basis::Accrual,
+        brand_id: None,
+    }
+}
+
+fn export_of(kind: Export) -> ExportInput {
+    ExportInput {
+        kind,
+        from: "2026-07-01".into(),
+        to: "2027-06-30".into(),
+        brand_id: None,
+    }
+}
+
+fn items_of(project_id: &str, first: Option<i32>) -> ListBillableItemsInput {
+    ListBillableItemsInput {
+        project_id: Some(project_id.into()),
+        filter: db::BillableItemFilter::All,
+        page: PageRequest { first, after: None },
+    }
+}
+
+/// Upload and attach a receipt to an expense.
+async fn with_receipt(w: &World, who: Writer<'_>, expense_id: &str) -> db::Expense {
+    let upload =
+        expenses::create_receipt_upload(&w.app, who, expense_id, "receipt.pdf", "application/pdf")
+            .await
+            .unwrap();
+    let app = &w.app;
+    app.storage
+        .put_bytes(&upload.key, b"%PDF", "application/pdf")
+        .await
+        .unwrap();
+    expenses::attach_receipt(app, who, expense_id, upload.key, "application/pdf")
+        .await
+        .unwrap()
+}
+
+/// The instance's own row, brands and settings included.
+async fn instance(w: &World) -> db::Instance {
+    let id = w.instance_id.as_str();
+    let rows = w.app.db.get_instances(&[id]).await.unwrap();
+    rows.into_iter().next().flatten().unwrap()
+}
+
+/// `(operation, how it failed)` for each `operation: call`.
+macro_rules! errors {
+    ($($name:literal: $call:expr),* $(,)?) => {
+        vec![$(($name, $call.await.err())),*]
+    };
+}
+
+/// Every settings change, as `who`.
+async fn every_settings_write(
+    w: &World,
+    who: Writer<'_>,
+    brand_id: &str,
+) -> Vec<(&'static str, Option<anyhow::Error>)> {
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    errors![
+        "settings": settings::update(app, who, id, seller("Someone Else")),
+        "add_brand": settings::add_brand(app, who, id, brand(&unique("brand"))),
+        "update_brand": settings::update_brand(app, who, id, brand_id, brand("Renamed"), false),
+        "set_next_invoice_number": settings::set_next_invoice_number(app, who, id, 50),
+        "set_next_credit_note_number": settings::set_next_credit_note_number(app, who, id, 60),
+        "set_number_format": settings::set_number_format(app, who, id, number_format()),
+    ]
+}
+
+#[tokio::test]
+async fn the_other_operations_authorise_their_own_callers() {
+    let Some(w) = setup().await else { return };
+    let app = &w.app;
+    let member = read_write(&w.agent).writer().ok().unwrap();
+    let (id, p) = (w.instance_id.as_str(), w.project_id.as_str());
+    let project = projects::get(app, *member, p).await.unwrap().unwrap();
+    let c = project.client_id.as_str();
+    let client = clients::get(app, *member, c).await.unwrap().unwrap();
+    let item = items::create(app, member, p, line("1")).await.unwrap();
+    let expense = expenses::create(app, member, id, purchase(Some(p)))
+        .await
+        .unwrap();
+    let expense = with_receipt(&w, member, &expense.id).await;
+    let (i, e) = (item.id.as_str(), expense.id.as_str());
+    let receipt = expense.receipts[0].id.as_str();
+    let before = instance(&w).await;
+
+    let elsewhere = user(
+        vec![Membership {
+            instance_id: "another-instance".into(),
+            is_owner: true,
+        }],
+        false,
+    );
+    let superuser = user(vec![], true);
+    let requester = AuthInfo::Requester {
+        email: "r@example.com".into(),
+        instance_id: w.instance_id.clone(),
+    };
+    let api_token = AuthInfo::ApiToken {
+        token_id: "tok".into(),
+        instance_id: w.instance_id.clone(),
+    };
+    for (who, auth, by_id) in [
+        ("a non-member", Some(&elsewhere), ErrorCode::NotFound),
+        ("a superuser", Some(&superuser), ErrorCode::NotFound),
+        ("a requester", Some(&requester), ErrorCode::Forbidden),
+        ("an API token", Some(&api_token), ErrorCode::Forbidden),
+        ("nobody", None, ErrorCode::Forbidden),
+    ] {
+        let actor = Actor::new(auth, false);
+        let writer = actor.writer().ok().unwrap();
+        let naming_a_record = errors![
+            "client": clients::update(app, writer, c, client_input("X"), true),
+            "project": projects::update(app, writer, p, project_input(c, "X"), true),
+            "new item": items::create(app, writer, p, line("1")),
+            "item": items::update(app, writer, i, line("2")),
+            "delete item": items::delete(app, writer, i),
+            "expense": expenses::update(app, writer, e, purchase(None)),
+            "delete expense": expenses::delete(app, writer, e),
+            "rebill": expenses::rebill(app, writer, e, RebillInput::default()),
+            "receipt upload":
+                expenses::create_receipt_upload(app, writer, e, "r.pdf", "application/pdf"),
+            "attach": expenses::attach_receipt(app, writer, e, "key".into(), "application/pdf"),
+            "remove receipt": expenses::remove_receipt(app, writer, e, receipt),
+            "download receipt": expenses::download_receipt(app, actor, e, receipt),
+        ];
+        let naming_the_instance = errors![
+            "new client": clients::create(app, writer, id, client_input("X")),
+            "new project": projects::create(app, writer, id, project_input(c, "X")),
+            "new expense": expenses::create(app, writer, id, purchase(None)),
+            "clients": clients::list(app, actor, id, true),
+            "projects": projects::list(app, actor, id, true),
+            "items": items::list(app, actor, id, items_of(p, None)),
+            "expenses": expenses::list(app, actor, id, ListExpensesInput::default()),
+            "vehicle km": expenses::vehicle_km_summary(app, actor, id, Some(2026)),
+            "gst": reports::gst(app, actor, id, gst_period("2026-07-01", "2026-09-30")),
+            "receivables": reports::receivables(app, actor, id, None),
+            "export": reports::export(app, actor, id, export_of(Export::Expenses)),
+            "workbook": reports::tax_workbook(app, actor, id, 2026, Basis::Cash),
+        ];
+        for (errors, expected) in [
+            (naming_a_record, by_id),
+            (naming_the_instance, ErrorCode::Unauthenticated),
+        ] {
+            for (operation, error) in errors {
+                let error = error.unwrap_or_else(|| panic!("{who} got through {operation}"));
+                assert_eq!(code(&error), expected, "{who}, {operation}: {error}");
+            }
+        }
+
+        let found_client = clients::get(app, actor, c).await;
+        let found_project = projects::get(app, actor, p).await;
+        if by_id == ErrorCode::NotFound {
+            assert_eq!(found_client.unwrap(), None, "{who}");
+            assert_eq!(found_project.unwrap(), None, "{who}");
+        } else {
+            assert_eq!(code(&found_client.unwrap_err()), by_id, "{who}");
+            assert_eq!(code(&found_project.unwrap_err()), by_id, "{who}");
+        }
+    }
+
+    // Settings are for an owner or a superuser: a plain member isn't enough.
+    for (who, auth) in [
+        ("an agent", Some(&w.agent)),
+        ("a non-member", Some(&elsewhere)),
+        ("a requester", Some(&requester)),
+        ("an API token", Some(&api_token)),
+        ("nobody", None),
+    ] {
+        let writer = Actor::new(auth, false).writer().ok().unwrap();
+        for (operation, error) in every_settings_write(&w, writer, "some-brand").await {
+            let error = error.unwrap_or_else(|| panic!("{who} got through {operation}"));
+            let expected = ErrorCode::Unauthenticated;
+            assert_eq!(code(&error), expected, "{who}, {operation}: {error}");
+        }
+    }
+
+    // None of that changed anything.
+    assert_eq!(instance(&w).await, before);
+    assert_eq!(
+        settings::next_invoice_number(app, &before).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        clients::list(app, *member, id, true).await.unwrap(),
+        [client]
+    );
+    assert_eq!(
+        projects::list(app, *member, id, true).await.unwrap(),
+        [project]
+    );
+    let items = items::list(app, *member, id, items_of(p, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        items.rows.into_iter().map(|r| r.1).collect::<Vec<_>>(),
+        [item]
+    );
+    let expenses = expenses::list(app, *member, id, ListExpensesInput::default())
+        .await
+        .unwrap();
+    let expenses: Vec<_> = expenses.rows.into_iter().map(|r| r.1).collect();
+    assert_eq!(expenses, [expense]);
+}
+
+#[tokio::test]
+async fn an_owner_and_a_superuser_change_the_settings() {
+    for is_superuser in [false, true] {
+        let Some(w) = setup().await else { return };
+        let memberships = if is_superuser {
+            vec![]
+        } else {
+            vec![Membership {
+                instance_id: w.instance_id.clone(),
+                is_owner: true,
+            }]
+        };
+        let auth = user(memberships, is_superuser);
+        let who = read_write(&auth).writer().ok().unwrap();
+        let added = settings::add_brand(&w.app, who, &w.instance_id, brand("Second Name"))
+            .await
+            .unwrap();
+        let brand_id = added.brands[0].id.clone();
+        for (operation, error) in every_settings_write(&w, who, &brand_id).await {
+            assert!(error.is_none(), "{operation}: {error:?}");
+        }
+
+        let now = instance(&w).await;
+        assert_eq!(now.business_name.as_deref(), Some("Someone Else"));
+        // Blank clears it.
+        assert_eq!(now.business_email, None);
+        assert_eq!(now.number_format.invoice(7), "INV-0007");
+        assert_eq!(
+            settings::next_invoice_number(&w.app, &now).await.unwrap(),
+            50
+        );
+        let next = settings::next_credit_note_number(&w.app, &now).await;
+        assert_eq!(next.unwrap(), 60);
+        let backward = settings::set_next_invoice_number(&w.app, who, &now.id, 49).await;
+        assert_eq!(code(&backward.unwrap_err()), ErrorCode::Conflict);
+
+        let brands = settings::brands(&now);
+        assert_eq!(brands.len(), 3);
+        assert_eq!(brands[0].id, db::DEFAULT_BRAND_ID);
+        assert_eq!(brands[0].name, "Someone Else");
+        assert_eq!(settings::brand(&now, Some(&brand_id)).name, "Renamed");
+        assert_eq!(settings::brand(&now, None), brands[0]);
+    }
+}
+
+#[tokio::test]
+async fn a_client_and_its_project_are_edited_and_archived() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let who = read_write(&w.agent).writer().ok().unwrap();
+    let client = clients::create(app, who, id, client_input(" New Client "))
+        .await
+        .unwrap();
+    assert_eq!(client.fields.name, "New Client");
+    let project = projects::create(app, who, id, project_input(&client.id, "New Job"))
+        .await
+        .unwrap();
+    let of_client = projects::of_client(app, &client).await.unwrap();
+    assert_eq!(of_client.len(), 1);
+    assert_eq!(of_client[0], project);
+
+    // Moving it to another brand re-stamps its drafts.
+    let owner = user(
+        vec![Membership {
+            instance_id: id.into(),
+            is_owner: true,
+        }],
+        false,
+    );
+    let owner = read_write(&owner).writer().ok().unwrap();
+    let branded = settings::add_brand(app, owner, id, brand("Second Name"))
+        .await
+        .unwrap();
+    let brand_id = Some(branded.brands[0].id.clone());
+    let mut new_line = line("1");
+    new_line.unit_price_cents = Some(5_000);
+    let draft = invoices::create(app, who, &project.id, draft_of(vec![new_line]))
+        .await
+        .unwrap();
+    assert_eq!(draft.brand_id, None);
+    let mut input = project_input(&client.id, "New Job");
+    input.brand_id = brand_id.clone();
+    let project = projects::update(app, who, &project.id, input, false)
+        .await
+        .unwrap();
+    assert_eq!(project.brand_id, brand_id);
+    let draft = invoices::get(app, *who, &draft.id).await.unwrap().unwrap();
+    assert_eq!(draft.brand_id, brand_id);
+
+    invoices::finalize(app, who, &draft.id, finalize_on("2026-08-01"))
+        .await
+        .unwrap();
+    expenses::create(app, who, id, purchase(Some(&project.id)))
+        .await
+        .unwrap();
+    let figures = projects::financials(app, &project).await.unwrap();
+    assert_eq!(figures.invoiced_cents, 5_000);
+    assert_eq!(figures.outstanding_cents, 5_500);
+    // Registered for GST, so its cost is what was paid less that.
+    assert_eq!(figures.expenses_cents, 10_000);
+    assert_eq!(figures.profit_cents, -5_000);
+
+    // An archived client is hidden, and takes no new project.
+    let archived = clients::update(app, who, &client.id, client_input("New Client"), true)
+        .await
+        .unwrap();
+    assert!(archived.archived);
+    assert_eq!(clients::list(app, *who, id, false).await.unwrap().len(), 1);
+    assert_eq!(clients::list(app, *who, id, true).await.unwrap().len(), 2);
+    let refused = projects::create(app, who, id, project_input(&client.id, "Another")).await;
+    assert!(refused.unwrap_err().to_string().contains("archived"));
+}
+
+#[tokio::test]
+async fn billable_items_are_edited_listed_and_deleted() {
+    let Some(w) = setup().await else { return };
+    let (app, p) = (&w.app, w.project_id.as_str());
+    let who = read_write(&w.agent).writer().ok().unwrap();
+    let item = items::create(app, who, p, line("1")).await.unwrap();
+    // The project's default rate.
+    assert_eq!(item.unit_price_cents, 10_000);
+    let (updated, invoice) = items::update(app, who, &item.id, line("1.5"))
+        .await
+        .unwrap();
+    assert_eq!((updated.amount_cents(), invoice), (15_000, None));
+
+    // On a draft it stays editable, and comes back with that draft.
+    let draft = invoices::create(app, who, p, draft_of(vec![line("1")]))
+        .await
+        .unwrap();
+    let billed = draft.item_ids[0].as_str();
+    let (_, invoice) = items::update(app, who, billed, line("3")).await.unwrap();
+    assert_eq!(invoice.unwrap().id, draft.id);
+    let refused = items::delete(app, who, billed).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Conflict);
+    let now = invoices::get(app, *who, &draft.id).await.unwrap().unwrap();
+    assert_eq!(now.version, draft.version + 1);
+    let on_it = invoices::items(app, &now).await.unwrap();
+    assert_eq!(on_it[0].quantity_hundredths, 300);
+
+    let first = items::list(app, *who, &w.instance_id, items_of(p, Some(1)))
+        .await
+        .unwrap();
+    assert!(first.has_next_page);
+    let mut rest = items_of(p, Some(1));
+    rest.page.after = Some(first.rows[0].0.clone());
+    let second = items::list(app, *who, &w.instance_id, rest).await.unwrap();
+    assert!(!second.has_next_page && second.has_previous_page);
+    assert_ne!(first.rows[0].1.id, second.rows[0].1.id);
+
+    assert_eq!(items::delete(app, who, &item.id).await.unwrap(), item.id);
+}
+
+#[tokio::test]
+async fn an_expense_keeps_receipts_and_is_rebilled_once() {
+    let Some(w) = setup().await else { return };
+    let (app, id, p) = (&w.app, w.instance_id.as_str(), w.project_id.as_str());
+    let who = read_write(&w.agent).writer().ok().unwrap();
+    let created = expenses::create(app, who, id, purchase(None))
+        .await
+        .unwrap();
+    let e = created.id.as_str();
+    let updated = expenses::update(app, who, e, purchase(Some(p)))
+        .await
+        .unwrap();
+    assert_eq!(updated.fields.project_id.as_deref(), Some(p));
+
+    let kept = with_receipt(&w, who, e).await;
+    let receipt = &kept.receipts[0];
+    assert_eq!(
+        (receipt.filename.as_str(), receipt.size),
+        ("receipt.pdf", 4)
+    );
+    let url = expenses::download_receipt(app, *who, e, &receipt.id).await;
+    assert!(url.unwrap().ends_with("/receipt.pdf"));
+    let foreign = expenses::attach_receipt(app, who, e, "receipts/x/y/z/r.pdf".into(), "").await;
+    assert_eq!(code(&foreign.unwrap_err()), ErrorCode::Forbidden);
+    let removed = expenses::remove_receipt(app, who, e, &receipt.id).await;
+    assert!(removed.unwrap().receipts.is_empty());
+
+    // Its cost, ex-GST, plus 10%.
+    let rebill = || RebillInput {
+        markup_percent: Some("10".into()),
+        ..Default::default()
+    };
+    let item = expenses::rebill(app, who, e, rebill()).await.unwrap();
+    assert_eq!(item.amount_cents(), 11_000);
+    assert_eq!(item.source_expense_id.as_deref(), Some(e));
+    for refused in [
+        expenses::rebill(app, who, e, rebill()).await.err(),
+        expenses::delete(app, who, e).await.err(),
+    ] {
+        assert_eq!(code(&refused.unwrap()), ErrorCode::Conflict);
+    }
+    items::delete(app, who, &item.id).await.unwrap();
+    assert_eq!(expenses::delete(app, who, e).await.unwrap(), e);
+
+    // The cap is per person: a colleague's trips aren't in it.
+    let colleague = user(
+        vec![Membership {
+            instance_id: id.into(),
+            is_owner: false,
+        }],
+        false,
+    );
+    let colleague = read_write(&colleague).writer().ok().unwrap();
+    for (driver, km) in [(who, "12.5"), (colleague, "100")] {
+        expenses::create(app, driver, id, trip(km)).await.unwrap();
+    }
+    let summary = expenses::vehicle_km_summary(app, *who, id, Some(2026)).await;
+    assert_eq!(summary.unwrap().distance_tenths_km, 125);
+}
+
+#[tokio::test]
+async fn reports_read_the_period_even_on_a_read_only_connection() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let who = read_write(&w.agent).writer().ok().unwrap();
+    let (issued, _) = issued_invoice(&w).await;
+    expenses::create(app, who, id, purchase(None))
+        .await
+        .unwrap();
+
+    let read_only = Actor::new(Some(&w.agent), true);
+    let gst = reports::gst(app, read_only, id, gst_period("2026-07-01", "2026-09-30"))
+        .await
+        .unwrap();
+    // $220 invoiced less $11 credited; $110 spent.
+    assert_eq!(gst.summary.sales_cents, 20_900);
+    assert_eq!(gst.summary.net_gst_cents(), 900);
+    for (from, to) in [("2026-09-30", "2026-07-01"), ("2020-01-01", "2026-01-01")] {
+        let refused = reports::gst(app, read_only, id, gst_period(from, to)).await;
+        assert!(refused.is_err(), "{from} to {to}");
+    }
+
+    let owing = reports::receivables(app, read_only, id, None)
+        .await
+        .unwrap();
+    assert_eq!(owing.aging.total_cents(), 8_900);
+    assert_eq!(owing.invoices[0].id, issued.id);
+    assert_eq!(owing.by_client[0].1.fields.name, "Fictional Client");
+    let unknown = reports::receivables(app, read_only, id, Some("no-such-brand")).await;
+    assert!(unknown.is_err());
+
+    for (kind, contains) in [
+        (Export::Invoices, "Fictional Client"),
+        (Export::CreditNotes, "CN-001"),
+        (Export::Payments, "120.00"),
+        (Export::Expenses, "Fictional Hardware"),
+    ] {
+        let csv = reports::export(app, read_only, id, export_of(kind))
+            .await
+            .unwrap();
+        assert!(csv.contains(contains), "{kind:?}: {csv}");
+    }
+
+    // A download, so it needs no `Writer`.
+    let url = reports::tax_workbook(app, read_only, id, 2026, Basis::Cash)
+        .await
+        .unwrap();
+    assert!(url.ends_with(".xlsx"), "{url}");
 }

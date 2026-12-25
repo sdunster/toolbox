@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 use super::items::{
     BillableItemInput, ValidBillableItem, new_billable_item, validate_new_billable_item,
 };
-use super::projects::require_project_member;
+use super::projects::{check_project_filter, require_project_member};
 use super::{
     DEFAULT_PAGE_SIZE, MAX_FIELD_LEN, MAX_PAGE_SIZE, brand_filter, explicit_number,
     invoice_changed, normalize_field, one, require_finance_instance, require_instance,
@@ -521,11 +521,7 @@ pub async fn list(
     who.require_member(instance_id)?;
     let instance = require_finance_instance(app, instance_id).await?;
     let project_id = input.project_id.as_deref();
-    if let Some(project_id) = project_id {
-        one(app.db().get_projects(&[project_id]).await?)
-            .filter(|p| p.instance_id == instance.id)
-            .ok_or_else(|| ApiError::not_found("Project", project_id))?;
-    }
+    check_project_filter(app, &instance, project_id).await?;
 
     let after = input.page.after.as_deref().map(decode_cursor).transpose()?;
     let has_after = after.is_some();
@@ -555,6 +551,24 @@ fn encode_cursor(i: &db::Invoice) -> String {
 fn decode_cursor(cursor: &str) -> Result<db::InvoiceCursor> {
     let (list_key, id) = split_list_cursor(cursor)?;
     Ok(db::InvoiceCursor { list_key, id })
+}
+
+/// An invoice's items as they are now — live rows, for a draft and a
+/// finalized invoice alike, never the frozen lines. Strongly consistent, so
+/// items an operation just attached are there. For an invoice the caller has
+/// already been allowed to read.
+pub async fn items(
+    app: &(impl HasDb + Sync),
+    invoice: &db::Invoice,
+) -> Result<Vec<db::BillableItem>> {
+    if invoice.item_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let items = app
+        .db()
+        .get_billable_items_consistent(&invoice.item_ids)
+        .await?;
+    Ok(items.into_iter().flatten().collect())
 }
 
 /// What an invoice prints: the frozen snapshot of a finalized one (a JSON

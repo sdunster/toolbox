@@ -44,7 +44,7 @@ use super::household_receipts::{
 use super::pagination::{build_connection, connection, pagination_args};
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
 use crate::finance::service::{
-    brand_filter, credit_notes, invoices, items, require_finance_instance,
+    clients, credit_notes, expenses, invoices, items, projects, reports, settings,
 };
 use crate::finance::{self, money, report, vehicle};
 use crate::page::PageRequest;
@@ -302,14 +302,12 @@ impl<A: App + HasDb + Send + Sync + 'static> FinanceSettingsInfo<A> {
     /// fetch that doesn't ask for this field costs nothing extra.
     async fn next_invoice_number(&self, ctx: &Context<'_>) -> Result<i32> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let counter = app.db().get_invoice_counter(&self.rec.id).await?;
-        Ok(i32::try_from(counter.saturating_add(1)).unwrap_or(i32::MAX))
+        settings::next_invoice_number(&**app, &self.rec).await
     }
     /// The credit-note counterpart of `nextInvoiceNumber`.
     async fn next_credit_note_number(&self, ctx: &Context<'_>) -> Result<i32> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let counter = app.db().get_credit_note_counter(&self.rec.id).await?;
-        Ok(i32::try_from(counter.saturating_add(1)).unwrap_or(i32::MAX))
+        settings::next_credit_note_number(&**app, &self.rec).await
     }
     /// Printed before every invoice number; `""` for none.
     async fn invoice_number_prefix(&self) -> &str {
@@ -345,6 +343,22 @@ pub struct FinanceSettingsInput {
     pub payment_terms_days: Option<i32>,
 }
 
+impl From<FinanceSettingsInput> for settings::FinanceSettingsInput {
+    fn from(i: FinanceSettingsInput) -> Self {
+        Self {
+            business_name: i.business_name,
+            business_abn: i.business_abn,
+            business_address: i.business_address,
+            business_phone: i.business_phone,
+            business_email: i.business_email,
+            payment_details: i.payment_details,
+            gst_registered: i.gst_registered,
+            currency: i.currency,
+            payment_terms_days: i.payment_terms_days,
+        }
+    }
+}
+
 /// `addBrand`/`updateBrand`'s argument — full replace. `name` is required;
 /// every other field is optional, blank meaning "use the default brand's"
 /// (the instance's finance settings) when an invoice is printed.
@@ -355,6 +369,18 @@ pub struct BrandInput {
     pub phone: Option<String>,
     pub address: Option<String>,
     pub payment_details: Option<String>,
+}
+
+impl From<BrandInput> for settings::BrandInput {
+    fn from(i: BrandInput) -> Self {
+        Self {
+            name: i.name,
+            email: i.email,
+            phone: i.phone,
+            address: i.address,
+            payment_details: i.payment_details,
+        }
+    }
 }
 
 /// `createClient`/`updateClient`'s argument (update is a full replace).
@@ -370,6 +396,18 @@ pub struct ClientInput {
     pub address: Option<String>,
     pub email: Option<String>,
     pub payment_terms_days: Option<i32>,
+}
+
+impl From<ClientInput> for clients::ClientInput {
+    fn from(i: ClientInput) -> Self {
+        Self {
+            name: i.name,
+            abn: i.abn,
+            address: i.address,
+            email: i.email,
+            payment_terms_days: i.payment_terms_days,
+        }
+    }
 }
 
 /// `createProject`'s argument.
@@ -390,6 +428,18 @@ pub struct CreateProjectInput {
     pub default_unit_price_cents: Option<i64>,
 }
 
+impl From<CreateProjectInput> for projects::ProjectInput {
+    fn from(i: CreateProjectInput) -> Self {
+        Self {
+            client_id: i.client_id.0,
+            brand_id: i.brand_id.map(|id| id.0),
+            name: i.name,
+            reference: i.reference,
+            default_unit_price_cents: i.default_unit_price_cents,
+        }
+    }
+}
+
 /// `updateProject`'s argument — full-replace, including `archived`: an
 /// omitted optional field is cleared.
 #[derive(InputObject, Clone, Debug)]
@@ -404,6 +454,19 @@ pub struct UpdateProjectInput {
     pub reference: Option<String>,
     pub default_unit_price_cents: Option<i64>,
     pub archived: bool,
+}
+
+/// Everything but `archived`, which `projects::update` takes apart.
+impl From<UpdateProjectInput> for projects::ProjectInput {
+    fn from(i: UpdateProjectInput) -> Self {
+        Self {
+            client_id: i.client_id.0,
+            brand_id: i.brand_id.map(|id| id.0),
+            name: i.name,
+            reference: i.reference,
+            default_unit_price_cents: i.default_unit_price_cents,
+        }
+    }
 }
 
 /// An `instance` row, exposed over GraphQL to its members. Generic over `A`
@@ -460,10 +523,10 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
     /// other brand in the order they were added, archived ones included.
     /// Empty for a support instance. See CLAUDE.md's "Brands" entry.
     async fn brands(&self) -> Vec<Brand> {
-        if self.rec.kind != db::InstanceKind::Finance {
-            return Vec::new();
-        }
-        all_brands(&self.rec)
+        settings::brands(&self.rec)
+            .into_iter()
+            .map(Brand::from)
+            .collect()
     }
     async fn public_submission_enabled(&self) -> bool {
         self.rec.public_submission_enabled
@@ -658,6 +721,7 @@ pub struct Brand {
 impl From<db::Brand> for Brand {
     fn from(b: db::Brand) -> Self {
         Self {
+            is_default: b.id == db::DEFAULT_BRAND_ID,
             brand_id: ID(b.id),
             name: b.name,
             email: b.email,
@@ -665,39 +729,8 @@ impl From<db::Brand> for Brand {
             address: b.address,
             payment_details: b.payment_details,
             archived: b.archived,
-            is_default: false,
         }
     }
-}
-
-/// The default brand, built from the instance's finance settings.
-pub(crate) fn default_brand(instance: &db::Instance) -> Brand {
-    Brand {
-        brand_id: ID(db::DEFAULT_BRAND_ID.to_string()),
-        name: instance.business_name.clone().unwrap_or_default(),
-        email: instance.business_email.clone(),
-        phone: instance.business_phone.clone(),
-        address: instance.business_address.clone(),
-        payment_details: instance.payment_details.clone(),
-        archived: false,
-        is_default: true,
-    }
-}
-
-/// The default brand, then every stored one.
-pub(crate) fn all_brands(instance: &db::Instance) -> Vec<Brand> {
-    std::iter::once(default_brand(instance))
-        .chain(instance.brands.iter().cloned().map(Brand::from))
-        .collect()
-}
-
-/// The brand `brand_id` names on `instance` — the default brand for `None`
-/// (and for an id the instance doesn't have).
-pub(crate) fn brand_for(instance: &db::Instance, brand_id: Option<&str>) -> Brand {
-    finance::brand::find(instance, brand_id)
-        .cloned()
-        .map(Brand::from)
-        .unwrap_or_else(|| default_brand(instance))
 }
 
 /// Resolve a row's brand through the dataloaded instance.
@@ -712,7 +745,7 @@ pub(crate) async fn load_brand<A: App + HasDb + Send + Sync + 'static>(
         .await
         .map_err(|e| anyhow!("Failed to load instance via DataLoader: {}", e))?
         .ok_or_else(|| anyhow!("Instance with ID {instance_id} missing"))?;
-    Ok(brand_for(&instance, brand_id))
+    Ok(settings::brand(&instance, brand_id).into())
 }
 
 /// Whether the instance is registered for GST — what decides whether an
@@ -2021,24 +2054,7 @@ impl<A: App + HasDb + Send + Sync + 'static> Project<A> {
     /// of them, so ask for it on one project at a time, not on a list.
     async fn financials(&self, ctx: &Context<'_>) -> Result<ProjectFinancialsInfo> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let invoices = app
-            .db()
-            .list_all_finalized_invoices(db::InvoiceScope::Project(&self.rec.id))
-            .await?;
-        let expenses = app.db().list_all_expenses_by_project(&self.rec.id).await?;
-        let unbilled = app
-            .db()
-            .list_billable_items(
-                db::BillableItemScope::Project(&self.rec.id),
-                db::BillableItemFilter::Unbilled,
-                db::ListBillableItemsPage {
-                    after: None,
-                    limit: i32::MAX,
-                },
-            )
-            .await?;
-        let registered = instance_gst_registered::<A>(ctx, &self.rec.instance_id).await?;
-        Ok(report::project_financials(&invoices, &expenses, &unbilled, registered).into())
+        Ok(projects::financials(&**app, &self.rec).await?.into())
     }
     async fn archived(&self) -> bool {
         self.rec.archived
@@ -2114,14 +2130,7 @@ impl<A: App + HasDb + Send + Sync + 'static> Client<A> {
     /// The client's projects, archived ones included, by name.
     async fn projects(&self, ctx: &Context<'_>) -> Result<Vec<Project<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let mut projects: Vec<db::Project> = app
-            .db()
-            .list_projects_by_instance(&self.rec.instance_id)
-            .await?
-            .into_iter()
-            .filter(|p| p.client_id == self.rec.id)
-            .collect();
-        projects.sort_by_key(|p| p.name.to_lowercase());
+        let projects = projects::of_client(&**app, &self.rec).await?;
         Ok(projects.into_iter().map(Project::new).collect())
     }
     async fn archived(&self) -> bool {
@@ -2650,15 +2659,8 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
     }
     /// Credit notes issued against it, newest (highest number) first.
     async fn credit_notes(&self, ctx: &Context<'_>) -> Result<Vec<CreditNote<A>>> {
-        if self.rec.status != db::InvoiceStatus::Finalized {
-            return Ok(vec![]);
-        }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let mut notes = app
-            .db()
-            .list_all_credit_notes(db::CreditNoteScope::Invoice(&self.rec.id))
-            .await?;
-        notes.sort_by_key(|n| std::cmp::Reverse(n.number));
+        let notes = credit_notes::of_invoice(&**app, &self.rec).await?;
         Ok(notes.into_iter().map(CreditNote::new).collect())
     }
     /// When `sendInvoice` last mailed it (Unix seconds); `null` if never.
@@ -2689,17 +2691,10 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
     /// its known parent, so `status`/`invoice` resolve from it directly
     /// rather than the (also eventually consistent) dataloader path.
     async fn items(&self, ctx: &Context<'_>) -> Result<Vec<BillableItem<A>>> {
-        if self.rec.item_ids.is_empty() {
-            return Ok(vec![]);
-        }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let items = app
-            .db()
-            .get_billable_items_consistent(&self.rec.item_ids)
-            .await?;
+        let items = invoices::items(&**app, &self.rec).await?;
         Ok(items
             .into_iter()
-            .flatten()
             .map(|item| BillableItem::with_parent_invoice(item, self.rec.clone()))
             .collect())
     }
@@ -2769,49 +2764,6 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
     async fn finalized_at(&self) -> Option<i64> {
         self.rec.finalized_at.map(|t| t as i64)
     }
-}
-
-/// The longest period a report or export covers, in days — enough for two
-/// financial years side by side, small enough to keep one request bounded.
-const MAX_REPORT_RANGE_DAYS: i64 = 731;
-
-/// Validate a report's `from..=to` (`YYYY-MM-DD`, `from ≤ to`, at most
-/// [`MAX_REPORT_RANGE_DAYS`] apart).
-fn validate_report_range(from: &str, to: &str) -> Result<(String, String)> {
-    let from = finance::validate_item_date(from).map_err(|e| anyhow!(e))?;
-    let to = finance::validate_item_date(to).map_err(|e| anyhow!(e))?;
-    let days = report::days_between(&from, &to);
-    if days < 0 {
-        return Err(anyhow!("from must be on or before to"));
-    }
-    if days > MAX_REPORT_RANGE_DAYS {
-        return Err(anyhow!("A report can cover at most two years"));
-    }
-    Ok((from, to))
-}
-
-/// Default/max page size for `billableItems` — the same numbers as
-/// `tickets`.
-const DEFAULT_BILLABLE_ITEM_PAGE_SIZE: usize = 25;
-const MAX_BILLABLE_ITEM_PAGE_SIZE: usize = 100;
-
-/// `{date}:{id}` — see `db::BillableItemCursor`'s doc comment.
-fn encode_billable_item_cursor(i: &db::BillableItem) -> String {
-    format!("{}:{}", i.date, i.id)
-}
-
-fn decode_billable_item_cursor(cursor: &str) -> Result<db::BillableItemCursor> {
-    let (date, id) = cursor
-        .split_once(':')
-        .ok_or_else(|| anyhow!("Invalid cursor"))?;
-    let date = finance::validate_item_date(date).map_err(|_| anyhow!("Invalid cursor"))?;
-    if id.is_empty() {
-        return Err(anyhow!("Invalid cursor"));
-    }
-    Ok(db::BillableItemCursor {
-        date,
-        id: id.to_string(),
-    })
 }
 
 /// `expense.category` — the fixed list (CLAUDE.md's "Expenses" house rule),
@@ -2976,6 +2928,25 @@ pub struct ExpenseInput {
     #[graphql(default)]
     pub asset: bool,
     pub distance_km: Option<String>,
+}
+
+impl From<ExpenseInput> for expenses::ExpenseInput {
+    fn from(i: ExpenseInput) -> Self {
+        Self {
+            project_id: i.project_id.map(|id| id.0),
+            brand_id: i.brand_id.map(|id| id.0),
+            date: i.date,
+            category: i.category.into(),
+            description: i.description,
+            supplier: i.supplier,
+            amount_cents: i.amount_cents,
+            gst_cents: i.gst_cents,
+            business_use_percent: i.business_use_percent,
+            gst_not_claimable: i.gst_not_claimable,
+            asset: i.asset,
+            distance_km: i.distance_km,
+        }
+    }
 }
 
 /// An `expense` row, exposed to its finance instance's members. See
@@ -3182,22 +3153,16 @@ pub struct VehicleKmSummary {
     pub rate_cents_per_km: Option<i64>,
 }
 
-/// Default/max page size for `expenses` — the same numbers as
-/// `billableItems`.
-const DEFAULT_EXPENSE_PAGE_SIZE: usize = 25;
-const MAX_EXPENSE_PAGE_SIZE: usize = 100;
-
-/// `{date}:{id}` — see `db::ExpenseCursor`'s doc comment.
-fn encode_expense_cursor(e: &db::Expense) -> String {
-    format!("{}:{}", e.fields.date, e.id)
-}
-
-fn decode_expense_cursor(cursor: &str) -> Result<db::ExpenseCursor> {
-    let c = decode_billable_item_cursor(cursor)?;
-    Ok(db::ExpenseCursor {
-        date: c.date,
-        id: c.id,
-    })
+impl From<expenses::VehicleKmSummary> for VehicleKmSummary {
+    fn from(s: expenses::VehicleKmSummary) -> Self {
+        Self {
+            financial_year: s.financial_year,
+            financial_year_label: vehicle::format_financial_year(s.financial_year),
+            total_km: vehicle::format_distance_km(s.distance_tenths_km),
+            cap_km: vehicle::ANNUAL_CAP_KM,
+            rate_cents_per_km: s.rate_cents_per_km,
+        }
+    }
 }
 
 /// Default/max page size for `tickets`, matching seslogin's periods
@@ -3615,24 +3580,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = false)] include_archived: bool,
     ) -> Result<Vec<Project<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        let mut projects = app
-            .db()
-            .list_projects_by_instance(instance_id.as_str())
-            .await?;
-        if !include_archived {
-            projects.retain(|p| !p.archived);
-        }
-        projects.sort_by_key(|p| p.name.to_lowercase());
-        Ok(projects.into_iter().map(Project::new).collect())
+        let rows =
+            projects::list(&**app, actor(ctx), instance_id.as_str(), include_archived).await?;
+        Ok(rows.into_iter().map(Project::new).collect())
     }
 
     /// Fetch a single project by id. Reachable only by a member of its
@@ -3642,33 +3592,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// [`Self::ticket`]'s no-probing posture.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn project(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Project<A>>> {
-        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
-        let Some(rec) = app
-            .db()
-            .get_projects(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        if !user.is_member(&rec.instance_id) {
-            return Ok(None);
-        }
-        let is_finance = app
-            .db()
-            .get_instances(&[rec.instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .is_some_and(|i| i.kind == db::InstanceKind::Finance);
-        if !is_finance {
-            return Ok(None);
-        }
-        Ok(Some(Project::new(rec)))
+        let row = projects::get(&**app, actor(ctx), id.as_str()).await?;
+        Ok(row.map(Project::new))
     }
 
     /// The people of a household instance (account holders and who
@@ -4344,48 +4270,18 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = false)] include_archived: bool,
     ) -> Result<Vec<Client<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        let mut clients = app
-            .db()
-            .list_clients_by_instance(instance_id.as_str())
-            .await?;
-        if !include_archived {
-            clients.retain(|c| !c.archived);
-        }
-        clients.sort_by_key(|c| c.fields.name.to_lowercase());
-        Ok(clients.into_iter().map(Client::new).collect())
+        let rows =
+            clients::list(&**app, actor(ctx), instance_id.as_str(), include_archived).await?;
+        Ok(rows.into_iter().map(Client::new).collect())
     }
 
     /// Fetch a single client by id — `null` for one that doesn't exist or
     /// that the caller can't see, exactly like `project`.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn client(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Client<A>>> {
-        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
-        let Some(rec) = app
-            .db()
-            .get_clients(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        // Only a finance instance has clients, so membership is the whole
-        // check.
-        if !user.is_member(&rec.instance_id) {
-            return Ok(None);
-        }
-        Ok(Some(Client::new(rec)))
+        let row = clients::get(&**app, actor(ctx), id.as_str()).await?;
+        Ok(row.map(Client::new))
     }
 
     /// Billable items in a finance instance — every project's, or one
@@ -4407,63 +4303,18 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         after: Option<String>,
     ) -> Result<Connection<String, BillableItem<A>, EmptyFields, EmptyFields>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        if let Some(project_id) = &project_id {
-            app.db()
-                .get_projects(&[project_id.as_str()])
-                .await?
-                .into_iter()
-                .next()
-                .flatten()
-                .filter(|p| p.instance_id == instance.id)
-                .ok_or_else(|| ApiError::not_found("Project", project_id.as_str()))?;
-        }
-
-        let after_cursor = after
-            .as_deref()
-            .map(decode_billable_item_cursor)
-            .transpose()?;
-        let has_after = after_cursor.is_some();
-        let (page_size, _) = pagination_args(
-            first,
-            None,
-            DEFAULT_BILLABLE_ITEM_PAGE_SIZE,
-            MAX_BILLABLE_ITEM_PAGE_SIZE,
-        )?;
-        let fetch_limit = i32::try_from(page_size.saturating_add(1))
-            .map_err(|_| anyhow!("Requested page is too large"))?;
-        let scope = match &project_id {
-            Some(p) => db::BillableItemScope::Project(p.as_str()),
-            None => db::BillableItemScope::Instance(instance_id.as_str()),
-        };
-        let items = app
-            .db()
-            .list_billable_items(
-                scope,
-                filter.into(),
-                db::ListBillableItemsPage {
-                    after: after_cursor,
-                    limit: fetch_limit,
-                },
-            )
-            .await?;
-
-        Ok(build_connection(
-            items,
-            page_size,
-            false,
-            has_after,
-            false,
-            |i| (encode_billable_item_cursor(i), BillableItem::new(i.clone())),
-        ))
+        let page = items::list(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            items::ListBillableItemsInput {
+                project_id: project_id.map(|id| id.0),
+                filter: filter.into(),
+                page: PageRequest { first, after },
+            },
+        )
+        .await?;
+        Ok(connection(page, BillableItem::new))
     }
 
     /// Expenses in a finance instance — all of them, or one project's
@@ -4486,61 +4337,19 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         after: Option<String>,
     ) -> Result<Connection<String, Expense<A>, EmptyFields, EmptyFields>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        if let Some(project_id) = &project_id {
-            app.db()
-                .get_projects(&[project_id.as_str()])
-                .await?
-                .into_iter()
-                .next()
-                .flatten()
-                .filter(|p| p.instance_id == instance.id)
-                .ok_or_else(|| ApiError::not_found("Project", project_id.as_str()))?;
-        }
-
-        let after_cursor = after.as_deref().map(decode_expense_cursor).transpose()?;
-        let has_after = after_cursor.is_some();
-        let (page_size, _) = pagination_args(
-            first,
-            None,
-            DEFAULT_EXPENSE_PAGE_SIZE,
-            MAX_EXPENSE_PAGE_SIZE,
-        )?;
-        let fetch_limit = i32::try_from(page_size.saturating_add(1))
-            .map_err(|_| anyhow!("Requested page is too large"))?;
-        let scope = match &project_id {
-            Some(p) => db::ExpenseScope::Project(p.as_str()),
-            None => db::ExpenseScope::Instance(instance_id.as_str()),
-        };
-        let expenses = app
-            .db()
-            .list_expenses(
-                scope,
-                category.map(Into::into),
-                brand_filter(&instance, brand_id.as_deref().map(String::as_str))?,
-                db::ListExpensesPage {
-                    after: after_cursor,
-                    limit: fetch_limit,
-                },
-            )
-            .await?;
-
-        Ok(build_connection(
-            expenses,
-            page_size,
-            false,
-            has_after,
-            false,
-            |e| (encode_expense_cursor(e), Expense::new(e.clone())),
-        ))
+        let page = expenses::list(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            expenses::ListExpensesInput {
+                project_id: project_id.map(|id| id.0),
+                category: category.map(Into::into),
+                brand_id: brand_id.map(|id| id.0),
+                page: PageRequest { first, after },
+            },
+        )
+        .await?;
+        Ok(connection(page, Expense::new))
     }
 
     /// The caller's own cents-per-km trips in `instanceId` for one
@@ -4556,39 +4365,11 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
         financial_year: Option<i32>,
     ) -> Result<VehicleKmSummary> {
-        let user_id = actor(ctx).require_user()?.id;
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        let financial_year = match financial_year {
-            Some(y) if (2000..=9998).contains(&y) => y,
-            Some(_) => return Err(anyhow!("financialYear is out of range")),
-            None => {
-                let today = chrono::DateTime::from_timestamp(crate::clock::now_sec() as i64, 0)
-                    .ok_or_else(|| anyhow!("System clock is out of range"))?
-                    .date_naive();
-                vehicle::financial_year_of(today)
-            }
-        };
-        let (from, to) = vehicle::financial_year_bounds(financial_year);
-        let tenths = app
-            .db()
-            .sum_vehicle_km_tenths(&instance.id, user_id, &from, &to)
-            .await?;
-        Ok(VehicleKmSummary {
-            financial_year,
-            financial_year_label: vehicle::format_financial_year(financial_year),
-            total_km: vehicle::format_distance_km(tenths),
-            cap_km: vehicle::ANNUAL_CAP_KM,
-            rate_cents_per_km: vehicle::rate_for_financial_year(financial_year).ok(),
-        })
+        let summary =
+            expenses::vehicle_km_summary(&**app, actor(ctx), instance_id.as_str(), financial_year)
+                .await?;
+        Ok(summary.into())
     }
 
     /// Invoices in a finance instance — every project's, or one
@@ -4697,52 +4478,19 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         brand_id: Option<ID>,
     ) -> Result<GstReport> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = require_finance_instance(&**app, instance_id.as_str()).await?;
-        let (from, to) = validate_report_range(&from, &to)?;
-        let brand = brand_filter(&instance, brand_id.as_deref().map(String::as_str))?;
-        let mut invoices = app
-            .db()
-            .list_all_finalized_invoices(db::InvoiceScope::Instance(&instance.id))
-            .await?;
-        let mut credit_notes = app
-            .db()
-            .list_all_credit_notes(db::CreditNoteScope::Instance(&instance.id))
-            .await?;
-        let mut expenses = app
-            .db()
-            .list_expenses_in_range(&instance.id, &from, &to)
-            .await?;
-        if let Some(brand) = brand {
-            invoices.retain(|i| brand.matches(i.brand_id.as_deref()));
-            credit_notes.retain(|n| brand.matches(n.brand_id.as_deref()));
-            expenses.retain(|e| brand.matches(e.fields.brand_id.as_deref()));
-        }
-        let summary = report::gst_summary(
-            basis.into(),
-            &from,
-            &to,
-            &invoices,
-            &credit_notes,
-            &expenses,
-            instance.gst_registered,
-        );
-        Ok(GstReport {
-            net_gst_cents: summary.net_gst_cents(),
-            from,
-            to,
-            basis,
-            gst_registered: instance.gst_registered,
-            currency: instance.currency_or_default().to_string(),
-            sales_cents: summary.sales_cents,
-            gst_on_sales_cents: summary.gst_on_sales_cents,
-            purchases_cents: summary.purchases_cents,
-            capital_purchases_cents: summary.capital_purchases_cents,
-            gst_on_purchases_cents: summary.gst_on_purchases_cents,
-            invoice_count: summary.invoice_count as i32,
-            credit_note_count: summary.credit_note_count as i32,
-            payment_count: summary.payment_count as i32,
-            expense_count: summary.expense_count as i32,
-        })
+        let report = reports::gst(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            reports::GstReportInput {
+                from,
+                to,
+                basis: basis.into(),
+                brand_id: brand_id.map(|id| id.0),
+            },
+        )
+        .await?;
+        Ok(GstReport::new(report, basis))
     }
 
     /// Aged receivables: every finalized invoice with a balance owing,
@@ -4757,46 +4505,14 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         brand_id: Option<ID>,
     ) -> Result<ReceivablesReport<A>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = require_finance_instance(&**app, instance_id.as_str()).await?;
-        let brand = brand_filter(&instance, brand_id.as_deref().map(String::as_str))?;
-        let mut invoices = app
-            .db()
-            .list_all_finalized_invoices(db::InvoiceScope::Instance(&instance.id))
-            .await?;
-        if let Some(brand) = brand {
-            invoices.retain(|i| brand.matches(i.brand_id.as_deref()));
-        }
-        let today = finance::today_utc();
-        let (aging, outstanding) = report::aging(&invoices, &today);
-        let client_of: std::collections::HashMap<String, String> = app
-            .db()
-            .list_projects_by_instance(&instance.id)
-            .await?
-            .into_iter()
-            .map(|p| (p.id, p.client_id))
-            .collect();
-        let clients: std::collections::HashMap<String, db::Client> = app
-            .db()
-            .list_clients_by_instance(&instance.id)
-            .await?
-            .into_iter()
-            .map(|c| (c.id.clone(), c))
-            .collect();
-        let by_client = report::balances_by_client(&outstanding, &client_of, &today)
-            .into_iter()
-            .filter_map(|b| {
-                let client = clients.get(&b.client_id)?.clone();
-                Some((b, client))
-            })
-            .collect();
-        Ok(ReceivablesReport {
-            invoices: outstanding.into_iter().cloned().collect(),
-            as_of: today,
-            currency: instance.currency_or_default().to_string(),
-            aging,
-            by_client,
-            _marker: PhantomData,
-        })
+        let report = reports::receivables(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            brand_id.as_deref().map(String::as_str),
+        )
+        .await?;
+        Ok(ReceivablesReport::new(report))
     }
 
     /// A CSV export for `from..=to` (`YYYY-MM-DD`, at most 2 years apart):
@@ -4816,67 +4532,18 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         brand_id: Option<ID>,
     ) -> Result<String> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let instance = require_finance_instance(&**app, instance_id.as_str()).await?;
-        let (from, to) = validate_report_range(&from, &to)?;
-        let brand = brand_filter(&instance, brand_id.as_deref().map(String::as_str))?;
-        let in_brand = |row_brand: Option<&str>| brand.is_none_or(|b| b.matches(row_brand));
-        let directory = finance::csv::Directory {
-            projects: app
-                .db()
-                .list_projects_by_instance(&instance.id)
-                .await?
-                .into_iter()
-                .map(|p| (p.id.clone(), p))
-                .collect(),
-            clients: app
-                .db()
-                .list_clients_by_instance(&instance.id)
-                .await?
-                .into_iter()
-                .map(|c| (c.id.clone(), c))
-                .collect(),
-        };
-        Ok(match finance::csv::Export::from(kind) {
-            finance::csv::Export::Expenses => {
-                let mut expenses = app
-                    .db()
-                    .list_expenses_in_range(&instance.id, &from, &to)
-                    .await?;
-                expenses.retain(|e| in_brand(e.fields.brand_id.as_deref()));
-                finance::csv::expenses(&expenses, &directory, &from, &to, instance.gst_registered)
-            }
-            export => {
-                let invoices = app
-                    .db()
-                    .list_all_finalized_invoices(db::InvoiceScope::Instance(&instance.id))
-                    .await?;
-                let branded: Vec<db::Invoice> = invoices
-                    .iter()
-                    .filter(|i| in_brand(i.brand_id.as_deref()))
-                    .cloned()
-                    .collect();
-                match export {
-                    finance::csv::Export::Invoices => {
-                        finance::csv::invoices(&branded, &directory, &from, &to)
-                    }
-                    finance::csv::Export::Payments => {
-                        finance::csv::payments(&branded, &directory, &from, &to)
-                    }
-                    _ => {
-                        let mut notes = app
-                            .db()
-                            .list_all_credit_notes(db::CreditNoteScope::Instance(&instance.id))
-                            .await?;
-                        notes.retain(|n| in_brand(n.brand_id.as_deref()));
-                        let numbers = invoices
-                            .iter()
-                            .filter_map(|i| Some((i.id.clone(), i.display_number.clone()?)))
-                            .collect();
-                        finance::csv::credit_notes(&notes, &numbers, &directory, &from, &to)
-                    }
-                }
-            }
-        })
+        reports::export(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            reports::ExportInput {
+                kind: kind.into(),
+                from,
+                to,
+                brand_id: brand_id.map(|id| id.0),
+            },
+        )
+        .await
     }
 
     // ── Admin (superuser-only) ──────────────────────────────────────────────

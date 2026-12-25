@@ -13,7 +13,7 @@ use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 use crate::app::{App, HasDb};
 use crate::db;
 use crate::db::prelude::*;
-use crate::finance::service::{credit_notes, documents, payments};
+use crate::finance::service::{credit_notes, documents, payments, reports};
 use crate::finance::{self, report};
 
 use super::ProjectId;
@@ -302,53 +302,86 @@ pub struct GstReport {
     pub expense_count: i32,
 }
 
+impl GstReport {
+    pub fn new(r: reports::GstReport, basis: ReportBasisType) -> Self {
+        let summary = r.summary;
+        Self {
+            net_gst_cents: summary.net_gst_cents(),
+            from: r.from,
+            to: r.to,
+            basis,
+            gst_registered: r.gst_registered,
+            currency: r.currency,
+            sales_cents: summary.sales_cents,
+            gst_on_sales_cents: summary.gst_on_sales_cents,
+            purchases_cents: summary.purchases_cents,
+            capital_purchases_cents: summary.capital_purchases_cents,
+            gst_on_purchases_cents: summary.gst_on_purchases_cents,
+            invoice_count: summary.invoice_count as i32,
+            credit_note_count: summary.credit_note_count as i32,
+            payment_count: summary.payment_count as i32,
+            expense_count: summary.expense_count as i32,
+        }
+    }
+}
+
 /// `receivables`: what clients owe, by how overdue it is.
 #[derive(Debug)]
 pub struct ReceivablesReport<A: App + HasDb + Send + Sync> {
-    pub as_of: String,
-    pub currency: String,
-    pub aging: report::Aging,
-    pub invoices: Vec<db::Invoice>,
-    /// Outstanding balances per client, with each client's row.
-    pub by_client: Vec<(report::ClientBalance, db::Client)>,
-    pub _marker: PhantomData<A>,
+    _marker: PhantomData<A>,
+    rec: reports::Receivables,
+}
+
+impl<A: App + HasDb + Send + Sync> ReceivablesReport<A> {
+    pub fn new(rec: reports::Receivables) -> Self {
+        Self {
+            _marker: PhantomData,
+            rec,
+        }
+    }
 }
 
 #[Object]
 impl<A: App + HasDb + Send + Sync + 'static> ReceivablesReport<A> {
     /// `YYYY-MM-DD` — the (UTC) date the buckets are measured from.
     async fn as_of(&self) -> &str {
-        &self.as_of
+        &self.rec.as_of
     }
     async fn currency(&self) -> &str {
-        &self.currency
+        &self.rec.currency
     }
     async fn total_cents(&self) -> i64 {
-        self.aging.total_cents()
+        self.rec.aging.total_cents()
     }
     /// Not yet due.
     async fn current_cents(&self) -> i64 {
-        self.aging.current_cents
+        self.rec.aging.current_cents
     }
     async fn days_1_to_30_cents(&self) -> i64 {
-        self.aging.days_1_to_30_cents
+        self.rec.aging.days_1_to_30_cents
     }
     async fn days_31_to_60_cents(&self) -> i64 {
-        self.aging.days_31_to_60_cents
+        self.rec.aging.days_31_to_60_cents
     }
     async fn days_61_to_90_cents(&self) -> i64 {
-        self.aging.days_61_to_90_cents
+        self.rec.aging.days_61_to_90_cents
     }
     async fn days_over_90_cents(&self) -> i64 {
-        self.aging.days_over_90_cents
+        self.rec.aging.days_over_90_cents
     }
     /// Every invoice with a balance owing, most overdue first.
     async fn invoices(&self) -> Vec<Invoice<A>> {
-        self.invoices.iter().cloned().map(Invoice::new).collect()
+        self.rec
+            .invoices
+            .iter()
+            .cloned()
+            .map(Invoice::new)
+            .collect()
     }
     /// What each client owes across all their projects, largest first.
     async fn by_client(&self) -> Vec<ClientReceivable<A>> {
-        self.by_client
+        self.rec
+            .by_client
             .iter()
             .cloned()
             .map(|(balance, client)| ClientReceivable {

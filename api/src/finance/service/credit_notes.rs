@@ -272,6 +272,23 @@ pub async fn list(
     Ok(Page::new(notes, page_size, has_after, encode_cursor))
 }
 
+/// The credit notes issued against an invoice, highest number first; none for
+/// a draft. For an invoice the caller has already been allowed to read.
+pub async fn of_invoice(
+    app: &(impl HasDb + Sync),
+    invoice: &db::Invoice,
+) -> Result<Vec<db::CreditNote>> {
+    if invoice.status != db::InvoiceStatus::Finalized {
+        return Ok(vec![]);
+    }
+    let mut notes = app
+        .db()
+        .list_all_credit_notes(db::CreditNoteScope::Invoice(&invoice.id))
+        .await?;
+    notes.sort_by_key(|n| std::cmp::Reverse(n.number));
+    Ok(notes)
+}
+
 /// `{list_key}:{id}`, the position in the index the list is read from.
 fn encode_cursor(n: &db::CreditNote) -> String {
     format!("{}:{}", n.list_key, n.id)

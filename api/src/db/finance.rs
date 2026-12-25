@@ -1501,7 +1501,7 @@ pub trait FinanceStore: Sync {
     /// already points at this invoice from the moment it was attached.)
     /// Every other step of the algorithm (reading the draft and its items,
     /// allocating `number`, building the snapshot) happens in the caller
-    /// (`graphql::mutations::finalize_invoice`) before this is called — a
+    /// (`finance::service::invoices::finalize`) before this is called — a
     /// counter-allocated `number` having already been taken by the time this
     /// runs is exactly why a failed condition here leaves a *gap* in the
     /// numbering, never a duplicate (see `SCHEMA.md`'s "Known issues").
@@ -1622,7 +1622,7 @@ pub trait FinanceStore: Sync {
         to: &[String],
     ) -> impl Future<Output = Result<bool>> + Send;
     /// Cache a finalized invoice's rendered PDF key
-    /// (`graphql::mutations::download_invoice_pdf`'s first render).
+    /// (`finance::service::documents::download_invoice_pdf`'s first render).
     /// Conditioned on `attribute_exists(id) AND status = finalized` — a
     /// draft has no PDF to cache a key for. `Ok(false)` if the row is
     /// missing or not finalized (shouldn't happen: the caller already read

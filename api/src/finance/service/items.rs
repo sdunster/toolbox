@@ -1,10 +1,21 @@
-//! What a valid billable item is — shared by the item operations and by the
-//! lines entered directly on a draft invoice.
+//! Billable items: a project's charges and discounts, on an invoice or not
+//! yet. What makes one valid is shared with the lines entered directly on a
+//! draft invoice ([`super::invoices`]).
 
 use anyhow::{Result, anyhow};
 
+use super::projects::{check_project_filter, require_project_member};
+use super::{
+    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, encode_date_cursor, one, require_finance_instance,
+    split_date_cursor,
+};
+use crate::access::{Actor, Writer};
+use crate::app::HasDb;
 use crate::db;
+use crate::db::prelude::*;
+use crate::error::ApiError;
 use crate::finance;
+use crate::page::{Page, PageRequest, fetch_limit, pagination_args};
 
 /// A billable item as a caller gives it, before validation.
 #[derive(Clone, Debug)]
@@ -34,6 +45,184 @@ pub struct ValidBillableItem {
     pub unit: Option<String>,
     pub discount: bool,
     pub gst_free: bool,
+}
+
+/// What [`list`] is narrowed to.
+#[derive(Clone, Debug)]
+pub struct ListBillableItemsInput {
+    pub project_id: Option<String>,
+    pub filter: db::BillableItemFilter,
+    pub page: PageRequest,
+}
+
+/// Record a billable item against a project. Authorised through the project;
+/// an archived one takes no new items.
+pub async fn create(
+    app: &(impl HasDb + Sync),
+    who: Writer<'_>,
+    project_id: &str,
+    input: BillableItemInput,
+) -> Result<db::BillableItem> {
+    let project = require_project_member(app, *who, project_id).await?;
+    let user_id = who.require_user()?.id;
+    let fields = validate_new_billable_item(&project, &input)?;
+    Ok(app
+        .db()
+        .create_billable_item(&new_billable_item(&project, user_id, &fields))
+        .await?)
+}
+
+/// Full-replace a billable item; an omitted price keeps its current one.
+/// An item on a draft invoice stays editable — the write also bumps that
+/// invoice's `version`, conditioned on it still being a draft. One on a
+/// finalized invoice is refused, here for a clear message and again in the
+/// write's condition.
+///
+/// Returns the draft invoice it is on too, as strongly read before the
+/// write, so a caller needn't read it again.
+pub async fn update(
+    app: &(impl HasDb + Sync),
+    who: Writer<'_>,
+    id: &str,
+    input: BillableItemInput,
+) -> Result<(db::BillableItem, Option<db::Invoice>)> {
+    let item = require_billable_item_member(app, *who, id).await?;
+    let invoice = if let Some(invoice_id) = &item.invoice_id {
+        let invoice = app
+            .db()
+            .get_invoice_consistent(invoice_id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::conflict("Billable item's invoice is missing — reload and try again")
+            })?;
+        if invoice.status != db::InvoiceStatus::Draft {
+            return Err(ApiError::conflict(
+                "Billable item is on a finalized invoice and can no longer be edited",
+            )
+            .into());
+        }
+        Some(invoice)
+    } else {
+        None
+    };
+    let fields = validate_billable_item_input(
+        &input,
+        input.unit_price_cents.unwrap_or(item.unit_price_cents),
+    )?;
+    if fields.discount && item.source_expense_id.is_some() {
+        return Err(anyhow!("A re-billed expense can't be made a discount"));
+    }
+    let written = app
+        .db()
+        .update_billable_item(
+            &item.id,
+            item.invoice_id.as_deref(),
+            db::BillableItemUpdateShape::Fields {
+                date: &fields.date,
+                description: &fields.description,
+                quantity_hundredths: fields.quantity_hundredths,
+                unit_price_cents: fields.unit_price_cents,
+                unit: fields.unit.as_deref(),
+                discount: fields.discount,
+                gst_free: fields.gst_free,
+            },
+        )
+        .await?;
+    if !written {
+        // Covers both write shapes' condition failures — the item was
+        // deleted, attached to an invoice (unbilled path), or its
+        // invoice was finalized concurrently (draft-item path) — so
+        // this can't claim a specific cause it hasn't actually checked.
+        return Err(ApiError::conflict(
+            "Billable item changed concurrently — reload and try again",
+        )
+        .into());
+    }
+    let updated = db::BillableItem {
+        date: fields.date,
+        description: fields.description,
+        quantity_hundredths: fields.quantity_hundredths,
+        unit_price_cents: fields.unit_price_cents,
+        unit: fields.unit,
+        discount: fields.discount,
+        gst_free: fields.gst_free,
+        updated_at: crate::clock::now_sec(),
+        ..item
+    };
+    Ok((updated, invoice))
+}
+
+/// Delete an unbilled item, returning its id. Refused while it is on any
+/// invoice, a draft included. One that re-bills an expense frees it to be
+/// re-billed again, in the same transaction.
+pub async fn delete(app: &(impl HasDb + Sync), who: Writer<'_>, id: &str) -> Result<String> {
+    let item = require_billable_item_member(app, *who, id).await?;
+    if item.invoice_id.is_some() {
+        return Err(ApiError::conflict("Billable item is already on an invoice").into());
+    }
+    if !app
+        .db()
+        .delete_billable_item(&item.id, item.source_expense_id.as_deref())
+        .await?
+    {
+        return Err(ApiError::conflict(
+            "Billable item changed (deleted or put on an invoice) — reload and try again",
+        )
+        .into());
+    }
+    Ok(item.id)
+}
+
+/// A finance instance's billable items, or one project's, newest date first.
+/// A project of another instance is `NOT_FOUND`.
+pub async fn list(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    instance_id: &str,
+    input: ListBillableItemsInput,
+) -> Result<Page<db::BillableItem>> {
+    who.require_member(instance_id)?;
+    let instance = require_finance_instance(app, instance_id).await?;
+    let project_id = input.project_id.as_deref();
+    check_project_filter(app, &instance, project_id).await?;
+
+    let after = input.page.after.as_deref().map(decode_cursor).transpose()?;
+    let has_after = after.is_some();
+    let (page_size, _) = pagination_args(input.page.first, None, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)?;
+    let limit = fetch_limit(page_size)?;
+    let scope = match project_id {
+        Some(p) => db::BillableItemScope::Project(p),
+        None => db::BillableItemScope::Instance(&instance.id),
+    };
+    let items = app
+        .db()
+        .list_billable_items(
+            scope,
+            input.filter,
+            db::ListBillableItemsPage { after, limit },
+        )
+        .await?;
+    Ok(Page::new(items, page_size, has_after, |i| {
+        encode_date_cursor(&i.date, &i.id)
+    }))
+}
+
+fn decode_cursor(cursor: &str) -> Result<db::BillableItemCursor> {
+    let (date, id) = split_date_cursor(cursor)?;
+    Ok(db::BillableItemCursor { date, id })
+}
+
+/// The per-record authorization of an operation on one item, like
+/// [`require_project_member`]: `NOT_FOUND` for a missing item and for one in
+/// an instance the caller isn't a member of alike. Superusers get no access.
+async fn require_billable_item_member(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    id: &str,
+) -> Result<db::BillableItem> {
+    let user = who.require_user()?;
+    let item = one(app.db().get_billable_items(&[id]).await?);
+    Ok(user.member_record("BillableItem", id, item, |r| &r.instance_id)?)
 }
 
 /// `unit_price_cents` is the price the caller resolved — the input's own,

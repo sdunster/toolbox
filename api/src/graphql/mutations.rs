@@ -22,14 +22,9 @@ use crate::broadcast_send;
 use crate::db;
 use crate::db::prelude::*;
 use crate::error::ApiError;
-use crate::finance;
-use crate::finance::service::items::{
-    self, new_billable_item, validate_billable_item_input, validate_new_billable_item,
-};
-use crate::finance::service::projects::require_project_member;
 use crate::finance::service::{
-    MAX_FIELD_LEN, MAX_LONG_FIELD_LEN, credit_notes, documents, invoices, normalize_field,
-    payments, require_finance_instance,
+    clients, credit_notes, documents, expenses, invoices, items, payments, projects, reports,
+    settings,
 };
 use crate::inbound::{attachments, routing};
 use crate::mail::Handler as _;
@@ -152,261 +147,6 @@ async fn require_api_token_manager<A: App + HasDb + Send + Sync>(
     let user = actor(ctx).require_user()?;
     let token = app.db().get_api_token(id).await?;
     Ok(user.owner_or_superuser_record("ApiToken", id, token, |t| &t.instance_id)?)
-}
-
-/// Trim and length-check a project's or client's `name` — the one required
-/// string field of each. Matches [`MAX_FIELD_LEN`].
-fn require_project_name(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("name cannot be empty"));
-    }
-    if trimmed.chars().count() > MAX_FIELD_LEN {
-        return Err(anyhow!(
-            "name cannot be longer than {MAX_FIELD_LEN} characters"
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
-/// Trim a finance-settings string field; a blank result is `None` (the
-/// caller `REMOVE`s the attribute), matching the omit-optional-attributes
-/// house rule — `updateFinanceSettings` is a full replace, so a field the
-/// caller leaves blank is explicitly cleared, not left alone. Capped at
-/// [`MAX_FIELD_LEN`].
-fn normalize_finance_field(raw: &str, field_name: &str) -> Result<Option<String>> {
-    normalize_field(Some(raw), field_name, MAX_FIELD_LEN)
-}
-
-/// Same as [`normalize_finance_field`], for the two long/multi-line fields
-/// (`businessAddress`/`paymentDetails`), capped at
-/// [`MAX_LONG_FIELD_LEN`].
-fn normalize_finance_long_field(raw: &str, field_name: &str) -> Result<Option<String>> {
-    normalize_field(Some(raw), field_name, MAX_LONG_FIELD_LEN)
-}
-
-/// `updateBillableItem`/`deleteBillableItem`'s per-record authorization —
-/// the same shape as [`require_project_member`]: user check before the
-/// fetch, then `NOT_FOUND` for a missing item and for one in an instance the
-/// caller isn't a member of alike. Superusers get no access (they don't
-/// pass a membership check).
-async fn require_billable_item_member<A: App + HasDb + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<db::BillableItem> {
-    let user = actor(ctx).require_user()?;
-    let item = app
-        .db()
-        .get_billable_items(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    Ok(user.member_record("BillableItem", id, item, |r| &r.instance_id)?)
-}
-
-/// `updateExpense`/`deleteExpense`'s per-record authorization — the same
-/// shape as [`require_billable_item_member`]: `NOT_FOUND` for a missing
-/// expense and for one in an instance the caller isn't a member of alike.
-/// Superusers get no access.
-async fn require_expense_member<A: App + HasDb + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<db::Expense> {
-    let user = actor(ctx).require_user()?;
-    let expense = app
-        .db()
-        .get_expenses(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    Ok(user.member_record("Expense", id, expense, |r| &r.instance_id)?)
-}
-
-/// Validate an [`ExpenseInput`] for `instance`. A `projectId` must be a
-/// project in the same instance (`NOT_FOUND` otherwise, like
-/// `billableItems`' filter), and an archived project takes no new expenses
-/// — unless `current` (the expense before this update) is on that same
-/// project, so editing an expense on a since-archived job still works. The
-/// same goes for an archived brand.
-async fn validate_expense<A: App + HasDb + Send + Sync>(
-    app: &A,
-    instance: &db::Instance,
-    input: &ExpenseInput,
-    current: Option<&db::ExpenseFields>,
-) -> Result<db::ExpenseFields> {
-    let instance_id = instance.id.as_str();
-    let current_project_id = current.and_then(|c| c.project_id.as_deref());
-    let brand_id = finance::brand::validate_choice(
-        instance,
-        input.brand_id.as_ref().map(|b| b.as_str()),
-        current.and_then(|c| c.brand_id.as_deref()),
-    )
-    .map_err(|e| anyhow!(e))?;
-    if let Some(project_id) = &input.project_id {
-        let project = app
-            .db()
-            .get_projects(&[project_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .filter(|p| p.instance_id == instance_id)
-            .ok_or_else(|| ApiError::not_found("Project", project_id.as_str()))?;
-        if project.archived && current_project_id != Some(project.id.as_str()) {
-            return Err(anyhow!(
-                "Project is archived — un-archive it to add expenses"
-            ));
-        }
-    }
-    finance::expense::validate_expense_input(finance::expense::ExpenseInput {
-        project_id: input.project_id.as_ref().map(|p| p.to_string()),
-        brand_id,
-        date: &input.date,
-        category: Some(input.category.into()),
-        description: input.description.as_deref(),
-        supplier: input.supplier.as_deref(),
-        amount_cents: input.amount_cents,
-        gst_cents: input.gst_cents,
-        business_use_percent: input.business_use_percent,
-        gst_not_claimable: input.gst_not_claimable,
-        asset: input.asset,
-        distance_km: input.distance_km.as_deref(),
-    })
-    .map_err(|e| anyhow!(e))
-}
-
-/// `createProject`/`updateProject`'s raw fields, before validation. The
-/// client is checked separately ([`require_project_client`]), since that
-/// needs a read.
-struct ProjectFieldsInput<'a> {
-    instance: &'a db::Instance,
-    /// The project's brand before this update, which stays choosable even
-    /// once archived.
-    current_brand_id: Option<&'a str>,
-    brand_id: Option<&'a ID>,
-    client_id: &'a str,
-    name: &'a str,
-    reference: Option<&'a str>,
-    default_unit_price_cents: Option<i64>,
-}
-
-/// Trim and validate every project field; blank optional strings become
-/// `None` (absent / `REMOVE`d).
-fn validate_project_fields(input: ProjectFieldsInput<'_>) -> Result<db::ProjectFields> {
-    Ok(db::ProjectFields {
-        client_id: input.client_id.to_string(),
-        name: require_project_name(input.name)?,
-        reference: normalize_field(input.reference, "reference", MAX_FIELD_LEN)?,
-        default_unit_price_cents: input
-            .default_unit_price_cents
-            .map(finance::validate_unit_price_cents)
-            .transpose()
-            .map_err(|e| anyhow!(e))?,
-        brand_id: finance::brand::validate_choice(
-            input.instance,
-            input.brand_id.map(|b| b.as_str()),
-            input.current_brand_id,
-        )
-        .map_err(|e| anyhow!(e))?,
-    })
-}
-
-/// The client a project is being pointed at: one of the instance's
-/// (`NOT_FOUND` otherwise, missing and not-yours alike), and not archived —
-/// unless it's the client the project already has (`current`), so editing a
-/// project of a since-archived client still works.
-async fn require_project_client<A: App + HasDb + Send + Sync>(
-    app: &A,
-    instance_id: &str,
-    client_id: &str,
-    current: Option<&str>,
-) -> Result<db::Client> {
-    let client = app
-        .db()
-        .get_clients(&[client_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|c| c.instance_id == instance_id)
-        .ok_or_else(|| ApiError::not_found("Client", client_id))?;
-    if client.archived && current != Some(client.id.as_str()) {
-        return Err(anyhow!(
-            "Client is archived — un-archive it to give it new projects"
-        ));
-    }
-    Ok(client)
-}
-
-/// Trim and validate every client field; blank optional strings become
-/// `None` (absent / `REMOVE`d).
-fn validate_client_fields(input: &ClientInput) -> Result<db::ClientFields> {
-    let email = normalize_field(input.email.as_deref(), "email", MAX_FIELD_LEN)?
-        .map(|e| db::normalize_user_email(&e).map_err(|e| anyhow!(e)))
-        .transpose()?;
-    Ok(db::ClientFields {
-        name: require_project_name(&input.name)?,
-        abn: normalize_field(input.abn.as_deref(), "abn", MAX_FIELD_LEN)?,
-        address: normalize_field(input.address.as_deref(), "address", MAX_LONG_FIELD_LEN)?,
-        email,
-        payment_terms_days: input
-            .payment_terms_days
-            .map(finance::validate_payment_terms_days)
-            .transpose()
-            .map_err(|e| anyhow!(e))?,
-    })
-}
-
-/// The per-record authorization check for a client — the shape of
-/// [`require_project_member`]: `NOT_FOUND` for a missing client and for one
-/// the caller isn't a member of, alike.
-async fn require_client_member<A: App + HasDb + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<db::Client> {
-    let user = actor(ctx).require_user()?;
-    let client = app
-        .db()
-        .get_clients(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    Ok(user.member_record("Client", id, client, |r| &r.instance_id)?)
-}
-
-/// Largest receipt `attachExpenseReceipt` accepts.
-const MAX_RECEIPT_BYTES: u64 = 20 * 1024 * 1024;
-
-/// What a re-billed expense's line says by default: the category and
-/// supplier (or a trip's distance), then its own description.
-fn rebill_description(expense: &db::Expense) -> String {
-    let head = match &expense.fields.detail {
-        db::ExpenseDetail::Purchase { supplier, .. } => {
-            format!("{}: {supplier}", expense.fields.category.label())
-        }
-        db::ExpenseDetail::VehicleKm {
-            distance_tenths_km, ..
-        } => format!(
-            "Vehicle travel: {} km",
-            finance::vehicle::format_distance_km(*distance_tenths_km)
-        ),
-    };
-    match expense.fields.description.as_deref() {
-        Some(d) if !d.is_empty() => format!("{head}\n{d}"),
-        _ => head,
-    }
-}
-
-/// `receipts/{instance_id}/{expense_id}/` — every receipt key for an
-/// expense starts with this, which is what `attachExpenseReceipt` checks.
-fn receipt_key_prefix(expense: &db::Expense) -> String {
-    format!("receipts/{}/{}/", expense.instance_id, expense.id)
 }
 
 /// Move every validated `pending/…` key in `keys` into
@@ -704,81 +444,6 @@ async fn save_broadcast_senders<A: App + HasDb + Send + Sync>(
         .into());
     }
     instance.broadcast_senders = senders;
-    Ok(Instance::new(instance))
-}
-
-/// Trim and validate a [`BrandInput`] into a brand with the given `id` and
-/// `archived` flag. Names must be unique (case-insensitively) among the
-/// instance's other brands.
-fn validate_brand(
-    instance: &db::Instance,
-    id: String,
-    input: &BrandInput,
-    archived: bool,
-) -> Result<db::Brand> {
-    let name = normalize_finance_field(&input.name, "name")?
-        .ok_or_else(|| anyhow!("Brand name is required"))?;
-    if instance
-        .brands
-        .iter()
-        .any(|b| b.id != id && b.name.to_lowercase() == name.to_lowercase())
-    {
-        return Err(anyhow!("There is already a brand called {name:?}"));
-    }
-    let opt = |v: &Option<String>, field: &str| {
-        normalize_finance_field(v.as_deref().unwrap_or(""), field)
-    };
-    let opt_long = |v: &Option<String>, field: &str| {
-        normalize_finance_long_field(v.as_deref().unwrap_or(""), field)
-    };
-    Ok(db::Brand {
-        id,
-        name,
-        email: opt(&input.email, "email")?,
-        phone: opt(&input.phone, "phone")?,
-        address: opt_long(&input.address, "address")?,
-        payment_details: opt_long(&input.payment_details, "paymentDetails")?,
-        archived,
-    })
-}
-
-/// Fetch a finance instance for brand management — `NOT_FOUND` when
-/// missing, a validation error for a support instance (like
-/// `updateFinanceSettings`).
-async fn brand_instance<A: App + HasDb + Send + Sync>(
-    app: &A,
-    instance_id: &ID,
-) -> Result<db::Instance> {
-    let instance = app
-        .db()
-        .get_instances(&[instance_id.as_str()])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-    db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-    Ok(instance)
-}
-
-/// Write `brands` over the list `instance` was read with — `CONFLICT` if it
-/// changed in between — and return the instance as it now stands.
-async fn save_brands<A: App + HasDb + Send + Sync>(
-    app: &A,
-    mut instance: db::Instance,
-    brands: Vec<db::Brand>,
-) -> Result<Instance<A>> {
-    if !app
-        .db()
-        .set_brands(&instance.id, &instance.brands, &brands)
-        .await?
-    {
-        return Err(ApiError::conflict(
-            "Brands changed while you were editing them — reload and try again",
-        )
-        .into());
-    }
-    instance.brands = brands;
     Ok(Instance::new(instance))
 }
 
@@ -3808,73 +3473,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     )]
     async fn update_finance_settings(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         input: FinanceSettingsInput,
     ) -> Result<Instance<A>> {
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-
-        let business_name = normalize_finance_field(&input.business_name, "businessName")?;
-        let business_abn = normalize_finance_field(&input.business_abn, "businessAbn")?;
-        let business_address =
-            normalize_finance_long_field(&input.business_address, "businessAddress")?;
-        let business_phone = normalize_finance_field(&input.business_phone, "businessPhone")?;
-        let business_email = normalize_finance_field(&input.business_email, "businessEmail")?;
-        let payment_details =
-            normalize_finance_long_field(&input.payment_details, "paymentDetails")?;
-        let currency = {
-            let trimmed = input.currency.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                db::validate_currency_code(trimmed).map_err(|e| anyhow!(e))?;
-                Some(trimmed.to_string())
-            }
-        };
-        let payment_terms_days = input
-            .payment_terms_days
-            .map(finance::validate_payment_terms_days)
-            .transpose()
-            .map_err(|e| anyhow!(e))?;
-
-        self.app
-            .db()
-            .update_instance(
-                instance_id.as_str(),
-                db::InstanceUpdateShape::SetFinanceSettings {
-                    business_name: business_name.as_deref(),
-                    business_abn: business_abn.as_deref(),
-                    business_address: business_address.as_deref(),
-                    business_phone: business_phone.as_deref(),
-                    business_email: business_email.as_deref(),
-                    payment_details: payment_details.as_deref(),
-                    gst_registered: input.gst_registered,
-                    currency: currency.as_deref(),
-                    payment_terms_days,
-                },
-            )
-            .await?;
-
-        Ok(Instance::new(db::Instance {
-            business_name,
-            business_abn,
-            business_address,
-            business_phone,
-            business_email,
-            payment_details,
-            gst_registered: input.gst_registered,
-            currency,
-            payment_terms_days,
-            ..instance
-        }))
+        let row = settings::update(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Add a brand — another name this finance instance issues under
@@ -3886,18 +3496,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(
         guard = "AuthGuard::new(AuthRequirement::InstanceOwnerOrSuperuser(instance_id.to_string()))"
     )]
-    async fn add_brand(&self, instance_id: ID, input: BrandInput) -> Result<Instance<A>> {
-        let instance = brand_instance(&*self.app, &instance_id).await?;
-        if instance.brands.len() >= db::MAX_BRANDS {
-            return Err(anyhow!(
-                "An instance can have at most {} brands",
-                db::MAX_BRANDS
-            ));
-        }
-        let brand = validate_brand(&instance, crate::dynamodb::new_id(), &input, false)?;
-        let mut brands = instance.brands.clone();
-        brands.push(brand);
-        save_brands(&*self.app, instance, brands).await
+    async fn add_brand(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        input: BrandInput,
+    ) -> Result<Instance<A>> {
+        let row = settings::add_brand(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Full-replace a brand, including `archived` (default `false`). An
@@ -3911,28 +3523,22 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     )]
     async fn update_brand(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         brand_id: ID,
         input: BrandInput,
         #[graphql(default)] archived: bool,
     ) -> Result<Instance<A>> {
-        let instance = brand_instance(&*self.app, &instance_id).await?;
-        if brand_id.as_str() == db::DEFAULT_BRAND_ID {
-            return Err(anyhow!(
-                "The default brand is the finance settings — edit those instead"
-            ));
-        }
-        let Some(index) = instance
-            .brands
-            .iter()
-            .position(|b| b.id == brand_id.as_str())
-        else {
-            return Err(ApiError::not_found("Brand", brand_id.as_str()).into());
-        };
-        let brand = validate_brand(&instance, brand_id.to_string(), &input, archived)?;
-        let mut brands = instance.brands.clone();
-        brands[index] = brand;
-        save_brands(&*self.app, instance, brands).await
+        let row = settings::update_brand(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            brand_id.as_str(),
+            input.into(),
+            archived,
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     // ── Household ─────────────────────────────────────────────────────────────
@@ -4847,20 +4453,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// Create a client in a finance instance. Member, like `createProject`;
     /// rejects a support instance. See `ClientInput`.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
-    async fn create_client(&self, instance_id: ID, input: ClientInput) -> Result<Client<A>> {
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        let fields = validate_client_fields(&input)?;
-        let created = self.app.db().create_client(&instance.id, &fields).await?;
-        Ok(Client::new(created))
+    async fn create_client(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        input: ClientInput,
+    ) -> Result<Client<A>> {
+        let row = clients::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Client::new(row))
     }
 
     /// Update a client — full replace, including `archived`. Id-only,
@@ -4874,18 +4480,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         input: ClientInput,
         #[graphql(default)] archived: bool,
     ) -> Result<Client<A>> {
-        let client = require_client_member(ctx, &*self.app, id.as_str()).await?;
-        let fields = validate_client_fields(&input)?;
-        self.app
-            .db()
-            .update_client(&client.id, &fields, archived)
-            .await?;
-        Ok(Client::new(db::Client {
-            fields,
+        let row = clients::update(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+            input.into(),
             archived,
-            updated_at: crate::clock::now_sec(),
-            ..client
-        }))
+        )
+        .await?;
+        Ok(Client::new(row))
     }
 
     // ── Projects ──────────────────────────────────────────────────────────────
@@ -4897,36 +4500,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_project(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         input: CreateProjectInput,
     ) -> Result<Project<A>> {
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        require_project_client(&*self.app, &instance.id, input.client_id.as_str(), None).await?;
-
-        let fields = validate_project_fields(ProjectFieldsInput {
-            instance: &instance,
-            current_brand_id: None,
-            brand_id: input.brand_id.as_ref(),
-            client_id: input.client_id.as_str(),
-            name: &input.name,
-            reference: input.reference.as_deref(),
-            default_unit_price_cents: input.default_unit_price_cents,
-        })?;
-        let created = self
-            .app
-            .db()
-            .create_project(instance_id.as_str(), &fields)
-            .await?;
-        Ok(Project::new(created))
+        let row = projects::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Project::new(row))
     }
 
     /// Update a project — full replace, including `archived`. Takes only
@@ -4941,76 +4526,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: ID,
         input: UpdateProjectInput,
     ) -> Result<Project<A>> {
-        let project = require_project_member(&*self.app, actor(ctx), id.as_str()).await?;
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[project.instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Project", id.as_str()))?;
-        require_project_client(
+        let archived = input.archived;
+        let row = projects::update(
             &*self.app,
-            &instance.id,
-            input.client_id.as_str(),
-            Some(&project.client_id),
+            actor(ctx).writer()?,
+            id.as_str(),
+            input.into(),
+            archived,
         )
         .await?;
-        let fields = validate_project_fields(ProjectFieldsInput {
-            instance: &instance,
-            current_brand_id: project.brand_id.as_deref(),
-            brand_id: input.brand_id.as_ref(),
-            client_id: input.client_id.as_str(),
-            name: &input.name,
-            reference: input.reference.as_deref(),
-            default_unit_price_cents: input.default_unit_price_cents,
-        })?;
-        self.app
-            .db()
-            .update_project(
-                &project.id,
-                db::ProjectUpdateShape::Fields {
-                    fields: &fields,
-                    archived: input.archived,
-                },
-            )
-            .await?;
-        // A draft shows its project's brand; re-stamp the stored copy that
-        // `invoices(brandId:)` filters on to match.
-        if fields.brand_id != project.brand_id {
-            let drafts = self
-                .app
-                .db()
-                .list_invoices(
-                    db::InvoiceScope::Project(&project.id),
-                    db::InvoiceListFilter::Draft,
-                    None,
-                    db::ListInvoicesPage {
-                        after: None,
-                        limit: i32::MAX,
-                    },
-                )
-                .await?;
-            for draft in drafts {
-                self.app
-                    .db()
-                    .set_draft_invoice_brand(&draft.id, fields.brand_id.as_deref())
-                    .await?;
-            }
-        }
-
-        Ok(Project::new(db::Project {
-            client_id: fields.client_id,
-            name: fields.name,
-            reference: fields.reference,
-            default_unit_price_cents: fields.default_unit_price_cents,
-            brand_id: fields.brand_id,
-            archived: input.archived,
-            updated_at: crate::clock::now_sec(),
-            ..project
-        }))
+        Ok(Project::new(row))
     }
 
     // ── Billable items ────────────────────────────────────────────────────────
@@ -5027,15 +4552,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         project_id: ID,
         input: BillableItemInput,
     ) -> Result<BillableItem<A>> {
-        let project = require_project_member(&*self.app, actor(ctx), project_id.as_str()).await?;
-        let user_id = actor(ctx).require_user()?.id;
-        let fields = validate_new_billable_item(&project, &input.into())?;
-        let created = self
-            .app
-            .db()
-            .create_billable_item(&new_billable_item(&project, user_id, &fields))
-            .await?;
-        Ok(BillableItem::new(created))
+        let row = items::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            project_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(BillableItem::new(row))
     }
 
     /// Full-replace a billable item's date/description/quantity/unit price.
@@ -5054,78 +4578,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: ID,
         input: BillableItemInput,
     ) -> Result<BillableItem<A>> {
-        let item = require_billable_item_member(ctx, &*self.app, id.as_str()).await?;
-        // Kept (not just checked) when present, so the returned item below
-        // can use it as its known parent invoice — see `BillableItem`'s
-        // `parent_invoice` doc comment.
-        let invoice = if let Some(invoice_id) = &item.invoice_id {
-            let invoice = self
-                .app
-                .db()
-                .get_invoice_consistent(invoice_id)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::conflict("Billable item's invoice is missing — reload and try again")
-                })?;
-            if invoice.status != db::InvoiceStatus::Draft {
-                return Err(ApiError::conflict(
-                    "Billable item is on a finalized invoice and can no longer be edited",
-                )
-                .into());
-            }
-            Some(invoice)
-        } else {
-            None
-        };
-        let input = items::BillableItemInput::from(input);
-        let fields = validate_billable_item_input(
-            &input,
-            input.unit_price_cents.unwrap_or(item.unit_price_cents),
-        )?;
-        if fields.discount && item.source_expense_id.is_some() {
-            return Err(anyhow!("A re-billed expense can't be made a discount"));
-        }
-        let written = self
-            .app
-            .db()
-            .update_billable_item(
-                &item.id,
-                item.invoice_id.as_deref(),
-                db::BillableItemUpdateShape::Fields {
-                    date: &fields.date,
-                    description: &fields.description,
-                    quantity_hundredths: fields.quantity_hundredths,
-                    unit_price_cents: fields.unit_price_cents,
-                    unit: fields.unit.as_deref(),
-                    discount: fields.discount,
-                    gst_free: input.gst_free,
-                },
-            )
-            .await?;
-        if !written {
-            // Covers both write shapes' condition failures — the item was
-            // deleted, attached to an invoice (unbilled path), or its
-            // invoice was finalized concurrently (draft-item path) — so
-            // this can't claim a specific cause it hasn't actually checked.
-            return Err(ApiError::conflict(
-                "Billable item changed concurrently — reload and try again",
-            )
-            .into());
-        }
-        let updated = db::BillableItem {
-            date: fields.date,
-            description: fields.description,
-            quantity_hundredths: fields.quantity_hundredths,
-            unit_price_cents: fields.unit_price_cents,
-            unit: fields.unit,
-            discount: fields.discount,
-            gst_free: input.gst_free,
-            updated_at: crate::clock::now_sec(),
-            ..item
-        };
+        let (item, invoice) =
+            items::update(&*self.app, actor(ctx).writer()?, id.as_str(), input.into()).await?;
         Ok(match invoice {
-            Some(invoice) => BillableItem::with_parent_invoice(updated, invoice),
-            None => BillableItem::new(updated),
+            // Its known parent invoice — see `BillableItem`'s
+            // `parent_invoice` doc comment.
+            Some(invoice) => BillableItem::with_parent_invoice(item, invoice),
+            None => BillableItem::new(item),
         })
     }
 
@@ -5134,22 +4593,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// CLAUDE.md's "Finance" house rule. Deleting an item `rebillExpense`
     /// made frees its expense to be re-billed again (same transaction).
     async fn delete_billable_item(&self, ctx: &Context<'_>, id: ID) -> Result<ID> {
-        let item = require_billable_item_member(ctx, &*self.app, id.as_str()).await?;
-        if item.invoice_id.is_some() {
-            return Err(ApiError::conflict("Billable item is already on an invoice").into());
-        }
-        if !self
-            .app
-            .db()
-            .delete_billable_item(&item.id, item.source_expense_id.as_deref())
-            .await?
-        {
-            return Err(ApiError::conflict(
-                "Billable item changed (deleted or put on an invoice) — reload and try again",
-            )
-            .into());
-        }
-        Ok(ID(item.id))
+        let id = items::delete(&*self.app, actor(ctx).writer()?, id.as_str()).await?;
+        Ok(ID(id))
     }
 
     // ── Expenses ──────────────────────────────────────────────────────────────
@@ -5165,24 +4610,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         input: ExpenseInput,
     ) -> Result<Expense<A>> {
-        let user_id = actor(ctx).require_user()?.id;
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        let fields = validate_expense(&*self.app, &instance, &input, None).await?;
-        let created = self
-            .app
-            .db()
-            .create_expense(&instance.id, &fields, user_id)
-            .await?;
-        Ok(Expense::new(created))
+        let row = expenses::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Expense::new(row))
     }
 
     /// Full-replace an expense — including its category (a purchase can
@@ -5195,44 +4630,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: ID,
         input: ExpenseInput,
     ) -> Result<Expense<A>> {
-        let expense = require_expense_member(ctx, &*self.app, id.as_str()).await?;
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[expense.instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Expense", id.as_str()))?;
-        let fields = validate_expense(&*self.app, &instance, &input, Some(&expense.fields)).await?;
-        if !self.app.db().update_expense(&expense.id, &fields).await? {
-            return Err(ApiError::not_found("Expense", id.as_str()).into());
-        }
-        Ok(Expense::new(db::Expense {
-            fields,
-            updated_at: crate::clock::now_sec(),
-            ..expense
-        }))
+        let row =
+            expenses::update(&*self.app, actor(ctx).writer()?, id.as_str(), input.into()).await?;
+        Ok(Expense::new(row))
     }
 
     /// Delete an expense, returning its id. Refused (`CONFLICT`) while it
     /// is re-billed — delete the billable item `rebillExpense` made first.
     async fn delete_expense(&self, ctx: &Context<'_>, id: ID) -> Result<ID> {
-        let expense = require_expense_member(ctx, &*self.app, id.as_str()).await?;
-        if expense.billable_item_id.is_some() {
-            return Err(ApiError::conflict(
-                "Expense has been re-billed — delete its billable item first",
-            )
-            .into());
-        }
-        if !self.app.db().delete_expense(&expense.id).await? {
-            return Err(ApiError::conflict(
-                "Expense changed (deleted or re-billed) — reload and try again",
-            )
-            .into());
-        }
-        Ok(ID(expense.id))
+        let id = expenses::delete(&*self.app, actor(ctx).writer()?, id.as_str()).await?;
+        Ok(ID(id))
     }
 
     // ── Invoices ──────────────────────────────────────────────────────────────
@@ -5534,63 +4941,19 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn download_tax_workbook(
         &self,
-        _ctx: &Context<'_>,
+        ctx: &Context<'_>,
         instance_id: ID,
         financial_year: i32,
         #[graphql(default_with = "ReportBasisType::Cash")] basis: ReportBasisType,
     ) -> Result<String> {
-        let app = &*self.app;
-        let instance = require_finance_instance(app, instance_id.as_str()).await?;
-        let year = finance::tax_year::FinancialYear::new(financial_year).map_err(|e| anyhow!(e))?;
-        let invoices = app
-            .db()
-            .list_all_finalized_invoices(db::InvoiceScope::Instance(&instance.id))
-            .await?;
-        let credit_notes = app
-            .db()
-            .list_all_credit_notes(db::CreditNoteScope::Instance(&instance.id))
-            .await?;
-        let expenses = app
-            .db()
-            .list_expenses_in_range(&instance.id, &year.from(), &year.to())
-            .await?;
-        let directory = finance::csv::Directory {
-            projects: app
-                .db()
-                .list_projects_by_instance(&instance.id)
-                .await?
-                .into_iter()
-                .map(|p| (p.id.clone(), p))
-                .collect(),
-            clients: app
-                .db()
-                .list_clients_by_instance(&instance.id)
-                .await?
-                .into_iter()
-                .map(|c| (c.id.clone(), c))
-                .collect(),
-        };
-        let report = finance::tax_year::build(finance::tax_year::Inputs {
-            year,
-            basis: basis.into(),
-            instance: &instance,
-            invoices: &invoices,
-            credit_notes: &credit_notes,
-            expenses: &expenses,
-            directory: &directory,
-        });
-        let bytes = finance::workbook::render(&report)
-            .map_err(|e| anyhow!("Failed to build the workbook: {e}"))?;
-        let filename = finance::workbook::filename(&report);
-        let key = format!("exports/{}/{}/{filename}", instance.id, nanoid::nanoid!());
-        app.storage()
-            .put_bytes(
-                &key,
-                &bytes,
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
-            .await?;
-        app.storage().presign_get_download(&key, &filename).await
+        reports::tax_workbook(
+            &*self.app,
+            actor(ctx),
+            instance_id.as_str(),
+            financial_year,
+            basis.into(),
+        )
+        .await
     }
 
     /// **Irreversible.** Issue a credit note (an adjustment note, when the
@@ -5667,69 +5030,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         description: Option<String>,
         #[graphql(default)] gst_free: bool,
     ) -> Result<BillableItem<A>> {
-        let expense = require_expense_member(ctx, &*self.app, expense_id.as_str()).await?;
-        let user_id = require_user_id(ctx)?;
-        if expense.billable_item_id.is_some() {
-            return Err(ApiError::conflict("Expense has already been re-billed").into());
-        }
-        let project_id = expense
-            .fields
-            .project_id
-            .clone()
-            .ok_or_else(|| anyhow!("Put the expense on a project before re-billing it"))?;
-        let project = self
-            .app
-            .db()
-            .get_projects(&[project_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Project", project_id.as_str()))?;
-        if project.archived {
-            return Err(anyhow!(
-                "Project is archived — un-archive it to add billable items"
-            ));
-        }
-        let markup = finance::parse_markup_basis_points(markup_percent.as_deref().unwrap_or(""))
-            .map_err(|e| anyhow!(e))?;
-        let registered =
-            super::query::instance_gst_registered::<A>(ctx, &expense.instance_id).await?;
-        let unit_price_cents =
-            finance::rebill_unit_price_cents(expense.cost_cents(registered), markup);
-        finance::validate_unit_price_cents(unit_price_cents).map_err(|e| anyhow!(e))?;
-        let description = match description
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-        {
-            Some(d) => d.to_string(),
-            None => rebill_description(&expense),
-        };
-        let description = finance::validate_description(&description).map_err(|e| anyhow!(e))?;
-        let created = self
-            .app
-            .db()
-            .rebill_expense(
-                &expense.id,
-                &db::NewBillableItem {
-                    instance_id: &expense.instance_id,
-                    project_id: &project.id,
-                    date: &expense.fields.date,
-                    description: &description,
-                    quantity_hundredths: 100,
-                    unit_price_cents,
-                    unit: None,
-                    discount: false,
-                    gst_free,
-                    created_by_user_id: &user_id,
-                },
-            )
-            .await?
-            .ok_or_else(|| {
-                ApiError::conflict("Expense changed (deleted or re-billed) — reload and try again")
-            })?;
-        Ok(BillableItem::new(created))
+        let row = expenses::rebill(
+            &*self.app,
+            actor(ctx).writer()?,
+            expense_id.as_str(),
+            expenses::RebillInput {
+                markup_percent,
+                description,
+                gst_free,
+            },
+        )
+        .await?;
+        Ok(BillableItem::new(row))
     }
 
     /// Mint a presigned PUT for an expense's receipt, at
@@ -5742,15 +5054,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         filename: String,
         content_type: String,
     ) -> Result<AttachmentUpload> {
-        let expense = require_expense_member(ctx, &*self.app, expense_id.as_str()).await?;
-        let safe_name = attachments::sanitize_filename(Some(&filename), 0);
-        let key = format!(
-            "{}{}/{safe_name}",
-            receipt_key_prefix(&expense),
-            crate::dynamodb::new_id()
-        );
-        let upload_url = self.app.storage().presign_put(&key, &content_type).await?;
-        Ok(AttachmentUpload { key, upload_url })
+        let upload = expenses::create_receipt_upload(
+            &*self.app,
+            actor(ctx).writer()?,
+            expense_id.as_str(),
+            &filename,
+            &content_type,
+        )
+        .await?;
+        Ok(AttachmentUpload {
+            key: upload.key,
+            upload_url: upload.upload_url,
+        })
     }
 
     /// Attach an uploaded receipt (a key from `createExpenseReceiptUpload`
@@ -5765,47 +5080,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         key: String,
         content_type: String,
     ) -> Result<Expense<A>> {
-        let expense = require_expense_member(ctx, &*self.app, expense_id.as_str()).await?;
-        let prefix = receipt_key_prefix(&expense);
-        let filename = key
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.split_once('/'))
-            .map(|(_, name)| name)
-            .filter(|name| !name.is_empty() && !name.contains('/'))
-            .ok_or_else(|| ApiError::forbidden("That upload doesn't belong to this expense"))?
-            .to_string();
-        let size = self
-            .app
-            .storage()
-            .object_size(&key)
-            .await
-            .map_err(|_| anyhow!("The receipt hasn't finished uploading"))?;
-        if size > MAX_RECEIPT_BYTES {
-            return Err(anyhow!("A receipt can be at most 20 MB"));
-        }
-        let content_type = match content_type.trim() {
-            "" => "application/octet-stream".to_string(),
-            t => t.chars().take(100).collect(),
-        };
-        if expense.receipts.len() >= db::MAX_EXPENSE_RECEIPTS {
-            return Err(anyhow!(
-                "An expense can have at most {} receipts",
-                db::MAX_EXPENSE_RECEIPTS
-            ));
-        }
-        if expense.receipts.iter().any(|r| r.s3_key == key) {
-            return Err(ApiError::conflict("That receipt is already attached").into());
-        }
-        let mut receipts = expense.receipts.clone();
-        receipts.push(db::ExpenseReceipt {
-            id: crate::dynamodb::new_id(),
-            s3_key: key,
-            filename,
-            content_type,
-            size,
-            uploaded_at: crate::clock::now_sec(),
-        });
-        save_receipts(&*self.app, expense, receipts).await
+        let row = expenses::attach_receipt(
+            &*self.app,
+            actor(ctx).writer()?,
+            expense_id.as_str(),
+            key,
+            &content_type,
+        )
+        .await?;
+        Ok(Expense::new(row))
     }
 
     /// Detach one of an expense's receipts. The file stays in storage, like
@@ -5816,17 +5099,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         expense_id: ID,
         receipt_id: ID,
     ) -> Result<Expense<A>> {
-        let expense = require_expense_member(ctx, &*self.app, expense_id.as_str()).await?;
-        if !expense.receipts.iter().any(|r| r.id == receipt_id.as_str()) {
-            return Err(ApiError::not_found("Receipt", receipt_id.as_str()).into());
-        }
-        let receipts = expense
-            .receipts
-            .iter()
-            .filter(|r| r.id != receipt_id.as_str())
-            .cloned()
-            .collect();
-        save_receipts(&*self.app, expense, receipts).await
+        let row = expenses::remove_receipt(
+            &*self.app,
+            actor(ctx).writer()?,
+            expense_id.as_str(),
+            receipt_id.as_str(),
+        )
+        .await?;
+        Ok(Expense::new(row))
     }
 
     /// A presigned download URL for one of an expense's receipts.
@@ -5837,16 +5117,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         expense_id: ID,
         receipt_id: ID,
     ) -> Result<String> {
-        let expense = require_expense_member(ctx, &*self.app, expense_id.as_str()).await?;
-        let receipt = expense
-            .receipts
-            .iter()
-            .find(|r| r.id == receipt_id.as_str())
-            .ok_or_else(|| ApiError::not_found("Receipt", receipt_id.as_str()))?;
-        self.app
-            .storage()
-            .presign_get_download(&receipt.s3_key, &receipt.filename)
-            .await
+        expenses::download_receipt(
+            &*self.app,
+            actor(ctx),
+            expense_id.as_str(),
+            receipt_id.as_str(),
+        )
+        .await
     }
 
     /// Owner-or-superuser: set the next invoice number to be assigned by
@@ -5856,30 +5133,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(
         guard = "AuthGuard::new(AuthRequirement::InstanceOwnerOrSuperuser(instance_id.to_string()))"
     )]
-    async fn set_next_invoice_number(&self, instance_id: ID, next: i32) -> Result<Instance<A>> {
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-        if next < 1 {
-            return Err(anyhow!("next must be at least 1"));
-        }
-        let new_value = u64::try_from(next - 1).unwrap_or(0);
-        let committed = self
-            .app
-            .db()
-            .set_last_invoice_number(&instance.id, new_value)
-            .await?;
-        if !committed {
-            return Err(ApiError::conflict("The next invoice number can only move forward").into());
-        }
-        Ok(Instance::new(instance))
+    async fn set_next_invoice_number(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        next: i32,
+    ) -> Result<Instance<A>> {
+        let row = settings::set_next_invoice_number(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            next,
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Owner-or-superuser: the credit-note counterpart of
@@ -5887,23 +5154,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(
         guard = "AuthGuard::new(AuthRequirement::InstanceOwnerOrSuperuser(instance_id.to_string()))"
     )]
-    async fn set_next_credit_note_number(&self, instance_id: ID, next: i32) -> Result<Instance<A>> {
-        let instance = require_finance_instance_for_settings(&*self.app, &instance_id).await?;
-        if next < 1 {
-            return Err(anyhow!("next must be at least 1"));
-        }
-        let new_value = u64::try_from(next - 1).unwrap_or(0);
-        if !self
-            .app
-            .db()
-            .set_last_credit_note_number(&instance.id, new_value)
-            .await?
-        {
-            return Err(
-                ApiError::conflict("The next credit note number can only move forward").into(),
-            );
-        }
-        Ok(Instance::new(instance))
+    async fn set_next_credit_note_number(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        next: i32,
+    ) -> Result<Instance<A>> {
+        let row = settings::set_next_credit_note_number(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            next,
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Owner-or-superuser: how invoice and credit-note numbers print — a
@@ -5917,94 +5181,25 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     )]
     async fn set_number_format(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         invoice_prefix: String,
         credit_note_prefix: String,
         padding: i32,
     ) -> Result<Instance<A>> {
-        let instance = require_finance_instance_for_settings(&*self.app, &instance_id).await?;
-        let invoice_prefix = invoice_prefix.trim();
-        let credit_note_prefix = credit_note_prefix.trim();
-        db::validate_number_prefix(invoice_prefix).map_err(|e| anyhow!(e))?;
-        db::validate_number_prefix(credit_note_prefix).map_err(|e| anyhow!(e))?;
-        if credit_note_prefix.is_empty() {
-            return Err(anyhow!(
-                "Give credit notes a prefix, so their numbers can't be mistaken for invoices'"
-            ));
-        }
-        if credit_note_prefix == invoice_prefix {
-            return Err(anyhow!("Invoices and credit notes need different prefixes"));
-        }
-        let padding = u32::try_from(padding)
-            .ok()
-            .filter(|p| (1..=db::MAX_NUMBER_PADDING).contains(p))
-            .ok_or_else(|| {
-                anyhow!(
-                    "Padding must be between 1 and {} digits",
-                    db::MAX_NUMBER_PADDING
-                )
-            })?;
-        // Defaults are stored as absent attributes.
-        let format = db::NumberFormat {
-            invoice_prefix: (!invoice_prefix.is_empty()).then(|| invoice_prefix.to_string()),
-            credit_note_prefix: (credit_note_prefix != db::DEFAULT_CREDIT_NOTE_PREFIX)
-                .then(|| credit_note_prefix.to_string()),
-            padding: (padding != db::DEFAULT_NUMBER_PADDING).then_some(padding),
-        };
-        self.app
-            .db()
-            .update_instance(
-                &instance.id,
-                db::InstanceUpdateShape::SetNumberFormat(&format),
-            )
-            .await?;
-        Ok(Instance::new(db::Instance {
-            number_format: format,
-            ..instance
-        }))
-    }
-}
-
-/// A finance instance an owner-level settings mutation names — `NOT_FOUND`
-/// when missing, a plain validation error for a support instance.
-async fn require_finance_instance_for_settings<A: App + HasDb + Send + Sync>(
-    app: &A,
-    instance_id: &ID,
-) -> Result<db::Instance> {
-    let instance = app
-        .db()
-        .get_instances(&[instance_id.as_str()])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-    db::require_instance_kind(&instance, db::InstanceKind::Finance).map_err(|e| anyhow!(e))?;
-    Ok(instance)
-}
-
-/// Write an expense's new receipt list, conditioned on the list it was read
-/// with, and return the updated expense. `CONFLICT` if it changed meanwhile.
-async fn save_receipts<A: App + HasDb + Send + Sync>(
-    app: &A,
-    expense: db::Expense,
-    receipts: Vec<db::ExpenseReceipt>,
-) -> Result<Expense<A>> {
-    if !app
-        .db()
-        .set_expense_receipts(&expense.id, &expense.receipts, &receipts)
-        .await?
-    {
-        return Err(ApiError::conflict(
-            "Expense changed (deleted or edited) — reload and try again",
+        let row = settings::set_number_format(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            settings::NumberFormatInput {
+                invoice_prefix,
+                credit_note_prefix,
+                padding,
+            },
         )
-        .into());
+        .await?;
+        Ok(Instance::new(row))
     }
-    Ok(Expense::new(db::Expense {
-        receipts,
-        updated_at: crate::clock::now_sec(),
-        ..expense
-    }))
 }
 
 #[cfg(test)]

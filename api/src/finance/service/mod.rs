@@ -9,26 +9,33 @@
 //! it would otherwise reveal. It never assumes that an interface already did.
 //! One that changes something takes a [`Writer`](crate::access::Writer), one
 //! that only reads an [`Actor`]. The exceptions are the PDF downloads in
-//! [`documents`], which take an [`Actor`] because all they write is a cached
-//! rendering.
+//! [`documents`] and [`reports::tax_workbook`], which take an [`Actor`]
+//! because all they write is a rendering of what the caller can already read.
 //!
 //! The few functions that take a row instead of a caller
-//! ([`invoices::snapshot`], [`credit_notes::snapshot`]) only derive something
-//! from a row the caller was already allowed to read.
+//! ([`invoices::snapshot`], [`projects::financials`], [`settings::brands`]…)
+//! only derive something from a row the caller was already allowed to read.
 //!
 //! - [`invoices`]: drafts, their lines, finalizing, reading.
 //! - [`payments`]: what has been paid against an invoice.
 //! - [`credit_notes`]: issuing and reading credit notes.
 //! - [`documents`]: the PDFs of both, downloaded or emailed.
-//! - [`items`]: what a valid billable item is.
-//! - [`projects`]: looking a project up on a caller's behalf.
+//! - [`clients`] and [`projects`]: who is billed, and for what job.
+//! - [`items`]: a project's charges and discounts.
+//! - [`expenses`]: what the business spends, its receipts, and re-billing.
+//! - [`reports`]: GST, receivables, CSV exports and the tax-year workbook.
+//! - [`settings`]: the seller's details, brands and numbering.
 
+pub mod clients;
 pub mod credit_notes;
 pub mod documents;
+pub mod expenses;
 pub mod invoices;
 pub mod items;
 pub mod payments;
 pub mod projects;
+pub mod reports;
+pub mod settings;
 
 use anyhow::{Result, anyhow};
 
@@ -42,9 +49,9 @@ use crate::error::ApiError;
 use crate::finance;
 
 /// Length cap for a short text field (name, ABN, phone, email, reference).
-pub const MAX_FIELD_LEN: usize = 200;
+const MAX_FIELD_LEN: usize = 200;
 /// Length cap for a long, multi-line text field (address, payment details).
-pub const MAX_LONG_FIELD_LEN: usize = 2000;
+const MAX_LONG_FIELD_LEN: usize = 2000;
 
 /// The row a store's `get_*(&[id])` found for a single id.
 fn one<T>(rows: Vec<Option<T>>) -> Option<T> {
@@ -55,11 +62,7 @@ fn one<T>(rows: Vec<Option<T>>) -> Option<T> {
 /// `REMOVE`s the attribute), matching the omit-optional-attributes house
 /// rule. `field_name` names the argument in the error message; `max_len` is
 /// [`MAX_FIELD_LEN`] or [`MAX_LONG_FIELD_LEN`] depending on the field.
-pub fn normalize_field(
-    raw: Option<&str>,
-    field_name: &str,
-    max_len: usize,
-) -> Result<Option<String>> {
+fn normalize_field(raw: Option<&str>, field_name: &str, max_len: usize) -> Result<Option<String>> {
     let Some(raw) = raw else { return Ok(None) };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -73,6 +76,21 @@ pub fn normalize_field(
     Ok(Some(trimmed.to_string()))
 }
 
+/// Trim and length-check a project's or client's `name` — the one required
+/// string field of each.
+fn require_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("name cannot be empty"));
+    }
+    if trimmed.chars().count() > MAX_FIELD_LEN {
+        return Err(anyhow!(
+            "name cannot be longer than {MAX_FIELD_LEN} characters"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Fetch an instance, `NOT_FOUND` when it's missing.
 async fn require_instance(app: &(impl HasDb + Sync), instance_id: &str) -> Result<db::Instance> {
     Ok(one(app.db().get_instances(&[instance_id]).await?)
@@ -83,7 +101,7 @@ async fn require_instance(app: &(impl HasDb + Sync), instance_id: &str) -> Resul
 /// `NOT_FOUND` when missing, a plain validation error for another kind (the
 /// caller is a real member of a real instance, just the wrong kind). Says
 /// nothing about the caller: check them first.
-pub async fn require_finance_instance(
+async fn require_finance_instance(
     app: &(impl HasDb + Sync),
     instance_id: &str,
 ) -> Result<db::Instance> {
@@ -92,8 +110,16 @@ pub async fn require_finance_instance(
     Ok(instance)
 }
 
+/// Whether an instance is registered for GST — what decides whether an
+/// expense's GST is claimed back or is part of its cost.
+async fn instance_gst_registered(app: &(impl HasDb + Sync), instance_id: &str) -> Result<bool> {
+    let instance = one(app.db().get_instances(&[instance_id]).await?)
+        .ok_or_else(|| anyhow!("Instance with ID {instance_id} missing"))?;
+    Ok(instance.gst_registered)
+}
+
 /// Validate an optional brand filter against `instance`.
-pub fn brand_filter<'a>(
+fn brand_filter<'a>(
     instance: &db::Instance,
     brand_id: Option<&'a str>,
 ) -> Result<Option<db::BrandFilter<'a>>> {
@@ -133,7 +159,7 @@ fn invoice_changed() -> ApiError {
     ApiError::conflict("Invoice changed concurrently — reload and try again")
 }
 
-/// Default/max page size for the invoice and credit-note lists.
+/// Default/max page size for every list here.
 const DEFAULT_PAGE_SIZE: usize = 25;
 const MAX_PAGE_SIZE: usize = 100;
 
@@ -147,4 +173,22 @@ fn split_list_cursor(cursor: &str) -> Result<(String, String)> {
         return Err(anyhow!("Invalid cursor"));
     }
     Ok((list_key.to_string(), id.to_string()))
+}
+
+/// `{date}:{id}`, a cursor into a list ordered by date (billable items,
+/// expenses).
+fn encode_date_cursor(date: &str, id: &str) -> String {
+    format!("{date}:{id}")
+}
+
+/// The date and id of an [`encode_date_cursor`] cursor.
+fn split_date_cursor(cursor: &str) -> Result<(String, String)> {
+    let (date, id) = cursor
+        .split_once(':')
+        .ok_or_else(|| anyhow!("Invalid cursor"))?;
+    let date = finance::validate_item_date(date).map_err(|_| anyhow!("Invalid cursor"))?;
+    if id.is_empty() {
+        return Err(anyhow!("Invalid cursor"));
+    }
+    Ok((date, id.to_string()))
 }
