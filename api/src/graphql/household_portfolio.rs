@@ -9,14 +9,14 @@ use async_graphql::{Context, Enum, ID, InputObject, SimpleObject};
 
 use crate::app::{App, HasDb, HasStorage};
 use crate::db::{self, Handler as _, HoldingEventDetail as Detail, HouseholdHolding};
+use crate::error::ApiError;
 use crate::finance::{self, tax_year::FinancialYear};
 use crate::household::portfolio::{self as pf, EventKind, Timeline};
 use crate::household::{fx, portfolio_workbook as workbook};
 use crate::storage::Handler as _;
 
-use super::auth::is_member;
-use super::error::ApiError;
-use super::household::{caller_memberships, caller_user_id, household_instance};
+use super::auth::actor;
+use super::household::{caller_user_id, household_instance};
 
 /// Most entries one call may add.
 const MAX_NEW_EVENTS: usize = 50;
@@ -696,7 +696,7 @@ pub async fn holding<A: App + HasDb>(
     app: &A,
     id: &str,
 ) -> Result<Option<HouseholdHoldingInfo>> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     let Some(h) = app
         .db()
         .get_household_holdings(&[id])
@@ -704,7 +704,7 @@ pub async fn holding<A: App + HasDb>(
         .into_iter()
         .next()
         .flatten()
-        .filter(|h| is_member(memberships, &h.instance_id))
+        .filter(|h| user.is_member(&h.instance_id))
     else {
         return Ok(None);
     };
@@ -882,7 +882,7 @@ async fn save<A: App + HasDb>(
 
 /// The instance a holding is in, if the caller may see it.
 async fn instance_of<A: App + HasDb>(ctx: &Context<'_>, app: &A, id: &str) -> Result<String> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     let instance_id = app
         .db()
         .get_household_holdings(&[id])
@@ -890,7 +890,7 @@ async fn instance_of<A: App + HasDb>(ctx: &Context<'_>, app: &A, id: &str) -> Re
         .into_iter()
         .next()
         .flatten()
-        .filter(|h| is_member(memberships, &h.instance_id))
+        .filter(|h| user.is_member(&h.instance_id))
         .ok_or_else(|| ApiError::not_found("HouseholdHolding", id))?
         .instance_id;
     household_instance(app, &instance_id).await?;

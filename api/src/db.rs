@@ -4033,8 +4033,9 @@ pub fn validate_slug(slug: &str) -> std::result::Result<(), String> {
 /// that writes or looks up a `user.email` or a `login_code` key — run it once at
 /// the boundary and use the result for every read and write after, which is
 /// what makes user-email matching case-insensitive. See `SCHEMA.md`'s `user`
-/// table for the invariant. Kept separate from `normalize_ticket_email` in
-/// `graphql/mutations.rs` so either can change without the other following.
+/// table for the invariant. Kept separate from
+/// [`crate::recipients::normalize_ticket_email`] so either can change without
+/// the other following.
 pub fn normalize_user_email(raw: &str) -> std::result::Result<String, String> {
     let email = raw.trim().to_lowercase();
     let Some((local, domain)) = email.split_once('@') else {

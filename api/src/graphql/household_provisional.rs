@@ -7,10 +7,10 @@ use async_graphql::{Context, ID, InputObject, SimpleObject};
 
 use crate::app::{App, HasDb};
 use crate::db::{self, Handler as _};
+use crate::error::ApiError;
 use crate::finance;
 use crate::household::{enrich, provisional};
 
-use super::error::ApiError;
 use super::household::{
     self as hh, HouseholdEnrichmentField, HouseholdEnrichmentInput, HouseholdTransaction,
 };

@@ -12,11 +12,11 @@ use base64::prelude::BASE64_STANDARD;
 use crate::app::{App, HasDb, HasStorage};
 use crate::db;
 use crate::db::Handler as _;
+use crate::error::ApiError;
 use crate::finance;
 use crate::household::receipt;
 use crate::storage::Handler as _;
 
-use super::error::ApiError;
 use super::household::{
     self as hh, HouseholdEnrichmentInput, HouseholdEnrichmentResult, HouseholdSplitInput,
 };

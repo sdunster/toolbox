@@ -31,6 +31,7 @@ use mail_builder::headers::raw::Raw;
 use crate::broadcast_html;
 use crate::db;
 use crate::outbound::{self, BuiltMessage};
+use crate::recipients::normalize_ticket_email;
 
 /// Most recipients one broadcast may have. Sending happens in the worker, a
 /// batch at a time, so this is bounded by the `broadcast` row instead: every
@@ -262,7 +263,7 @@ pub fn validate(
 /// [`validate_sender`], so a saved sender can never hold an address
 /// `sendBroadcast` would refuse at the time it was saved.
 pub fn validate_from_address(raw: &str, addresses: &[db::InboundAddress]) -> Result<String> {
-    let from_address = crate::graphql::mutations::normalize_ticket_email(raw)?;
+    let from_address = normalize_ticket_email(raw)?;
     let (local, domain) = from_address
         .split_once('@')
         .expect("normalize_ticket_email guarantees an '@'");
@@ -328,7 +329,7 @@ pub fn normalize_recipients(
         if r.trim().is_empty() {
             continue;
         }
-        let email = crate::graphql::mutations::normalize_ticket_email(r)?;
+        let email = normalize_ticket_email(r)?;
         if outbound::is_own_address(addresses, &email) {
             bail!("{email:?} is one of this instance's own inbound addresses");
         }

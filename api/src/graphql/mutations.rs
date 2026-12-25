@@ -15,22 +15,24 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tracing::{info, warn};
 
+use crate::access::{ApiToken, Requester};
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::auth::{self, AuthInfo};
 use crate::broadcast;
 use crate::broadcast_send;
 use crate::db;
 use crate::db::Handler as _;
+use crate::error::ApiError;
 use crate::finance;
 use crate::inbound::{attachments, routing};
 use crate::mail::Handler as _;
 use crate::outbound;
+use crate::recipients::{normalize_ticket_email, normalize_verified_recipients};
 use crate::staff_notify::{self, Actor, StaffEvent};
 use crate::storage::Handler as _;
 use crate::suppression;
 
-use super::auth::{AuthGuard, AuthRequirement, is_member, is_owner};
-use super::error::ApiError;
+use super::auth::{AuthGuard, AuthRequirement, actor};
 use super::finance::{
     CreditNote, CreditNoteInput, RecordPaymentInput, ReportBasisType, SendDocumentInput,
 };
@@ -72,12 +74,6 @@ const LOGIN_CODE_DIGITS: u32 = 6;
 /// the WebAuthn ceremony completes (see `finish_passkey_registration`) to close
 /// the race between the pre-check and the write.
 const MAX_PASSKEYS_PER_USER: usize = 10;
-/// `submitVerifiedTicket`'s combined `to`+`cc` cap, after normalization and
-/// dedup. An integration token is long-lived and unattended — there's no
-/// human in the loop to notice a misbehaving caller — so this is what stops
-/// a leaked (or simply buggy) token from turning this mutation into a bulk
-/// mail relay via one ticket's requester/CC lists.
-const MAX_VERIFIED_TICKET_RECIPIENTS: usize = 20;
 /// `createApiToken`/`updateApiToken`'s `name` length cap — generous for a
 /// human-chosen label ("Zendesk sync", "Partner portal"), not meant to be a
 /// meaningful constraint in practice.
@@ -109,10 +105,7 @@ fn sha256_hex(input: &str) -> String {
 /// (no credentials, or a `Requester` capability token — passkeys belong to
 /// users, not to the public submit flow).
 fn require_user_id(ctx: &Context<'_>) -> Result<String> {
-    match ctx.data_opt::<AuthInfo>() {
-        Some(AuthInfo::User { id, .. }) => Ok(id.clone()),
-        _ => Err(ApiError::forbidden("Must be authenticated as a user").into()),
-    }
+    Ok(actor(ctx).require_user()?.id.to_string())
 }
 
 /// The per-ticket authorization check every ticket mutation uses: fetch the
@@ -141,13 +134,8 @@ async fn require_ticket_member<A: App + HasDb + HasMail + Send + Sync>(
         .next()
         .flatten()
         .ok_or_else(|| ApiError::not_found("Ticket", ticket_id))?;
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
-    if !is_member(memberships, &ticket.instance_id) {
-        return Err(ApiError::not_found("Ticket", ticket_id).into());
-    }
-    Ok(ticket)
+    let user = actor(ctx).require_user()?;
+    Ok(user.member_record("Ticket", ticket_id, Some(ticket), |t| &t.instance_id)?)
 }
 
 /// The per-record authorization check `updateApiToken`/`deleteApiToken` use —
@@ -171,23 +159,9 @@ async fn require_api_token_manager<A: App + HasDb + Send + Sync>(
     app: &A,
     id: &str,
 ) -> Result<db::ApiToken> {
-    let Some(AuthInfo::User {
-        memberships,
-        is_superuser,
-        ..
-    }) = ctx.data_opt::<AuthInfo>()
-    else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
-    let token = app
-        .db()
-        .get_api_token(id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("ApiToken", id))?;
-    if !*is_superuser && !is_owner(memberships, &token.instance_id) {
-        return Err(ApiError::not_found("ApiToken", id).into());
-    }
-    Ok(token)
+    let user = actor(ctx).require_user()?;
+    let token = app.db().get_api_token(id).await?;
+    Ok(user.owner_or_superuser_record("ApiToken", id, token, |t| &t.instance_id)?)
 }
 
 /// The per-record authorization check `updateProject` uses — it takes only a
@@ -197,7 +171,7 @@ async fn require_api_token_manager<A: App + HasDb + Send + Sync>(
 /// project that doesn't exist, and one that exists but belongs to an
 /// instance the caller isn't a member of, are reported identically —
 /// `NOT_FOUND` — so this can't be used to probe another instance's projects.
-/// Superusers get **no** access here — they don't pass `is_member` either,
+/// Superusers get **no** access here — they don't pass a membership check either,
 /// matching the existing superuser boundary (CLAUDE.md): a superuser has no
 /// implicit access to any instance's projects/items/invoices.
 async fn require_project_member<A: App + HasDb + Send + Sync>(
@@ -207,21 +181,15 @@ async fn require_project_member<A: App + HasDb + Send + Sync>(
 ) -> Result<db::Project> {
     // Checked before the fetch, so a non-user caller learns nothing about
     // whether `id` exists.
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
+    let user = actor(ctx).require_user()?;
     let project = app
         .db()
         .get_projects(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("Project", id))?;
-    if !is_member(memberships, &project.instance_id) {
-        return Err(ApiError::not_found("Project", id).into());
-    }
-    Ok(project)
+        .flatten();
+    Ok(user.member_record("Project", id, project, |r| &r.instance_id)?)
 }
 
 /// Trim and length-check a project's or client's `name` — the one required
@@ -282,27 +250,21 @@ fn normalize_finance_long_field(raw: &str, field_name: &str) -> Result<Option<St
 /// the same shape as [`require_project_member`]: user check before the
 /// fetch, then `NOT_FOUND` for a missing item and for one in an instance the
 /// caller isn't a member of alike. Superusers get no access (they don't
-/// pass `is_member`).
+/// pass a membership check).
 async fn require_billable_item_member<A: App + HasDb + Send + Sync>(
     ctx: &Context<'_>,
     app: &A,
     id: &str,
 ) -> Result<db::BillableItem> {
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
+    let user = actor(ctx).require_user()?;
     let item = app
         .db()
         .get_billable_items(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("BillableItem", id))?;
-    if !is_member(memberships, &item.instance_id) {
-        return Err(ApiError::not_found("BillableItem", id).into());
-    }
-    Ok(item)
+        .flatten();
+    Ok(user.member_record("BillableItem", id, item, |r| &r.instance_id)?)
 }
 
 /// `updateExpense`/`deleteExpense`'s per-record authorization — the same
@@ -314,21 +276,15 @@ async fn require_expense_member<A: App + HasDb + Send + Sync>(
     app: &A,
     id: &str,
 ) -> Result<db::Expense> {
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
+    let user = actor(ctx).require_user()?;
     let expense = app
         .db()
         .get_expenses(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("Expense", id))?;
-    if !is_member(memberships, &expense.instance_id) {
-        return Err(ApiError::not_found("Expense", id).into());
-    }
-    Ok(expense)
+        .flatten();
+    Ok(user.member_record("Expense", id, expense, |r| &r.instance_id)?)
 }
 
 /// Validate an [`ExpenseInput`] for `instance`. A `projectId` must be a
@@ -388,7 +344,7 @@ async fn validate_expense<A: App + HasDb + Send + Sync>(
 /// same shape as [`require_project_member`]/[`require_billable_item_member`]:
 /// user check before the fetch, then `NOT_FOUND` for a missing invoice and
 /// for one in an instance the caller isn't a member of alike. Superusers
-/// get no access (they don't pass `is_member`). Uses
+/// get no access (they don't pass a membership check). Uses
 /// [`db::Handler::get_invoice_consistent`], not the (eventually consistent)
 /// dataloader path — every caller conditions a subsequent write on the
 /// `status`/`version` this returns.
@@ -397,18 +353,9 @@ async fn require_invoice_member<A: App + HasDb + Send + Sync>(
     app: &A,
     id: &str,
 ) -> Result<db::Invoice> {
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
-    let invoice = app
-        .db()
-        .get_invoice_consistent(id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Invoice", id))?;
-    if !is_member(memberships, &invoice.instance_id) {
-        return Err(ApiError::not_found("Invoice", id).into());
-    }
-    Ok(invoice)
+    let user = actor(ctx).require_user()?;
+    let invoice = app.db().get_invoice_consistent(id).await?;
+    Ok(user.member_record("Invoice", id, invoice, |r| &r.instance_id)?)
 }
 
 /// `finalizeInvoice`'s `CONFLICT` for a number another invoice in the
@@ -437,10 +384,8 @@ fn explicit_number(
     let Some(n) = number else {
         return Ok(None);
     };
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
-    if !is_owner(memberships, instance_id) {
+    let user = actor(ctx).require_user()?;
+    if !user.is_owner(instance_id) {
         return Err(ApiError::forbidden(format!(
             "Only an owner of this instance can choose {what} number"
         ))
@@ -780,21 +725,15 @@ async fn require_client_member<A: App + HasDb + Send + Sync>(
     app: &A,
     id: &str,
 ) -> Result<db::Client> {
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
+    let user = actor(ctx).require_user()?;
     let client = app
         .db()
         .get_clients(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("Client", id))?;
-    if !is_member(memberships, &client.instance_id) {
-        return Err(ApiError::not_found("Client", id).into());
-    }
-    Ok(client)
+        .flatten();
+    Ok(user.member_record("Client", id, client, |r| &r.instance_id)?)
 }
 
 /// Longest invoice note, in characters — the same bound as a description.
@@ -1010,18 +949,9 @@ async fn require_credit_note_member<A: App + HasDb + Send + Sync>(
     app: &A,
     id: &str,
 ) -> Result<db::CreditNote> {
-    let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-        return Err(ApiError::forbidden("Must be authenticated as a user").into());
-    };
-    let note = app
-        .db()
-        .get_credit_note_consistent(id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("CreditNote", id))?;
-    if !is_member(memberships, &note.instance_id) {
-        return Err(ApiError::not_found("CreditNote", id).into());
-    }
-    Ok(note)
+    let user = actor(ctx).require_user()?;
+    let note = app.db().get_credit_note_consistent(id).await?;
+    Ok(user.member_record("CreditNote", id, note, |r| &r.instance_id)?)
 }
 
 /// What a re-billed expense's line says by default: the category and
@@ -1229,74 +1159,6 @@ async fn send_system_notification<A: App + HasDb + HasMail + Send + Sync>(
             ticket.id
         );
     }
-}
-
-/// Trim, lowercase, and sanity-check an email address supplied to
-/// `addTicketRequester`/`addTicketCc` — a minimal shape check (one `@`,
-/// non-empty local/domain parts), not full RFC 5321 validation, matching how
-/// little validation `inbound::routing::classify_for_storage` does for the
-/// same reason: perfect email validation is famously not worth attempting,
-/// and DynamoDB/SES will reject anything that matters more than this does.
-pub(crate) fn normalize_ticket_email(raw: &str) -> Result<String> {
-    let lower = raw.trim().to_lowercase();
-    let Some((local, domain)) = lower.split_once('@') else {
-        return Err(anyhow!(
-            "{raw:?} is not a valid email address (missing '@')"
-        ));
-    };
-    if local.is_empty() || domain.is_empty() || domain.contains('@') {
-        return Err(anyhow!("{raw:?} is not a valid email address"));
-    }
-    Ok(lower)
-}
-
-/// Normalize, dedupe, and cap `submitVerifiedTicket`'s `to`/`cc` lists — pure
-/// (no DB, no instance), so it's testable on its own. Each address goes
-/// through [`normalize_ticket_email`]; `to` keeps first-seen order with
-/// duplicates dropped; `cc` does the same, *and* drops anything already
-/// present in `to` (a requester doesn't also need to be a CC on their own
-/// ticket). `to` must be non-empty after that — a ticket needs at least one
-/// requester — and the combined, post-dedup length must not exceed
-/// [`MAX_VERIFIED_TICKET_RECIPIENTS`].
-///
-/// **Does not check an instance's own inbound addresses** — that requires
-/// the instance's `inbound_address` rows, which this function has no access
-/// to; the caller (`submit_verified_ticket`) runs that check separately
-/// after loading the instance, via `outbound::is_own_address`.
-fn normalize_verified_recipients(
-    to: &[String],
-    cc: &[String],
-) -> Result<(Vec<String>, Vec<String>)> {
-    let mut to_norm = Vec::with_capacity(to.len());
-    let mut seen: HashSet<String> = HashSet::new();
-    for raw in to {
-        let email = normalize_ticket_email(raw)?;
-        if seen.insert(email.clone()) {
-            to_norm.push(email);
-        }
-    }
-    if to_norm.is_empty() {
-        return Err(anyhow!("to must contain at least one address"));
-    }
-
-    let mut cc_norm = Vec::with_capacity(cc.len());
-    for raw in cc {
-        let email = normalize_ticket_email(raw)?;
-        // `seen` already holds every `to` address, so this one check both
-        // dedupes cc against itself and drops any cc that's also a to.
-        if seen.insert(email.clone()) {
-            cc_norm.push(email);
-        }
-    }
-
-    if to_norm.len() + cc_norm.len() > MAX_VERIFIED_TICKET_RECIPIENTS {
-        return Err(anyhow!(
-            "too many recipients: {} exceeds the limit of {MAX_VERIFIED_TICKET_RECIPIENTS}",
-            to_norm.len() + cc_norm.len()
-        ));
-    }
-
-    Ok((to_norm, cc_norm))
 }
 
 /// The shared write path behind `submitTicket` and `submitVerifiedTicket`:
@@ -1649,12 +1511,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         let instance_ids = match instance_ids {
             None => None,
             Some(ids) => {
-                let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-                    return Err(ApiError::forbidden("Must be authenticated as a user").into());
-                };
+                let user = actor(ctx).require_user()?;
                 let chosen: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
                 Some(
-                    crate::oauth::validate_grant_instances(&chosen, memberships)
+                    crate::oauth::validate_grant_instances(&chosen, user.memberships)
                         .map_err(|e| anyhow!(e))?,
                 )
             }
@@ -3167,9 +3027,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         subject: String,
         body: String,
     ) -> Result<Ticket<A>> {
-        let Some(AuthInfo::Requester { email, instance_id }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must hold a requester submit token").into());
-        };
+        let Requester { email, instance_id } = actor(ctx).require_requester()?;
         let subject = subject.trim();
         if subject.is_empty() {
             return Err(anyhow!("subject cannot be empty"));
@@ -3195,7 +3053,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             &instance,
             subject,
             body,
-            std::slice::from_ref(email),
+            &[email.to_string()],
             &[],
         )
         .await?;
@@ -3203,7 +3061,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         send_system_notification(
             &*self.app,
             &ticket,
-            std::slice::from_ref(email),
+            &[email.to_string()],
             &[],
             outbound::ACKNOWLEDGEMENT_BODY,
             "submit_ticket",
@@ -3273,13 +3131,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         to: Vec<String>,
         #[graphql(default_with = "Vec::new()")] cc: Vec<String>,
     ) -> Result<SubmittedTicket> {
-        let Some(AuthInfo::ApiToken {
+        let ApiToken {
             token_id,
             instance_id,
-        }) = ctx.data_opt::<AuthInfo>()
-        else {
-            return Err(ApiError::forbidden("Must present a valid API token").into());
-        };
+        } = actor(ctx).require_api_token()?;
         let subject = subject.trim();
         if subject.is_empty() {
             return Err(anyhow!("subject cannot be empty"));
@@ -3293,13 +3148,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         let instance = self
             .app
             .db()
-            .get_instances(&[instance_id.as_str()])
+            .get_instances(&[instance_id])
             .await?
             .into_iter()
             .next()
             .flatten()
             .filter(|i| !i.deleted && i.kind == db::InstanceKind::Support)
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
+            .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
 
         let addresses = self
             .app
@@ -4477,12 +4332,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         let instance_ids = match instance_ids {
             None => None,
             Some(ids) => {
-                let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-                    return Err(ApiError::forbidden("Must be authenticated as a user").into());
-                };
+                let user = actor(ctx).require_user()?;
                 let chosen: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
                 Some(
-                    crate::oauth::validate_grant_instances(&chosen, memberships)
+                    crate::oauth::validate_grant_instances(&chosen, user.memberships)
                         .map_err(|e| anyhow!(e))?,
                 )
             }
@@ -5746,9 +5599,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         input: BillableItemInput,
     ) -> Result<BillableItem<A>> {
         let project = require_project_member(ctx, &*self.app, project_id.as_str()).await?;
-        let Some(AuthInfo::User { id: user_id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user_id = actor(ctx).require_user()?.id;
         let fields = validate_new_billable_item(&project, &input)?;
         let created = self
             .app
@@ -5882,9 +5733,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         input: ExpenseInput,
     ) -> Result<Expense<A>> {
-        let Some(AuthInfo::User { id: user_id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user_id = actor(ctx).require_user()?.id;
         let instance = self
             .app
             .db()
@@ -5982,9 +5831,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         notes: Option<String>,
     ) -> Result<Invoice<A>> {
         let project = require_project_member(ctx, &*self.app, project_id.as_str()).await?;
-        let Some(AuthInfo::User { id: user_id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user_id = actor(ctx).require_user()?.id;
         let (reference, notes) = validate_invoice_details(reference.as_deref(), notes.as_deref())?;
         let ids = validate_new_invoice_item_ids(&item_ids, new_items.len(), &[])?;
         let new_fields = validate_new_invoice_lines(&project, &new_items)?;
@@ -6087,9 +5934,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         #[graphql(default)] new_items: Vec<BillableItemInput>,
     ) -> Result<Invoice<A>> {
         let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        let Some(AuthInfo::User { id: user_id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user_id = actor(ctx).require_user()?.id;
         if invoice.status != db::InvoiceStatus::Draft {
             return Err(
                 ApiError::conflict("Invoice is finalized and can no longer be edited").into(),
@@ -6276,9 +6121,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         due_date: Option<String>,
     ) -> Result<Invoice<A>> {
         let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        let Some(AuthInfo::User { id: user_id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user_id = actor(ctx).require_user()?.id;
         let explicit_number = explicit_number(ctx, &invoice.instance_id, number, "an invoice")?;
         if invoice.status != db::InvoiceStatus::Draft {
             return Err(ApiError::conflict("Invoice is already finalized").into());
@@ -6444,7 +6287,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             total_cents: Some(snapshot.total_cents),
             gst_cents: Some(snapshot.gst_cents),
             finalized_at: Some(now),
-            finalized_by_user_id: Some(user_id.clone()),
+            finalized_by_user_id: Some(user_id.to_string()),
             updated_at: now,
             brand_id,
             ..invoice

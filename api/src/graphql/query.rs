@@ -11,16 +11,17 @@ use async_graphql::connection::{Connection, EmptyFields};
 use async_graphql::dataloader::DataLoader;
 use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
+use crate::access::is_member;
 use crate::app::{App, HasDb, HasStorage};
 use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::Handler as _;
+use crate::error::ApiError;
 use crate::storage::Handler as _;
 use crate::ticket_search::{self, TicketSearch};
 
-use super::auth::{AuthGuard, AuthRequirement, is_member, is_owner};
+use super::auth::{AuthGuard, AuthRequirement, actor};
 use super::dataloader::DatabaseLoader;
-use super::error::ApiError;
 use super::finance::{
     CreditNote, CsvExportType, ExpenseReceiptInfo, GstReport, InvoicePaymentInfo,
     ProjectFinancialsInfo, ReceivablesReport, ReportBasisType,
@@ -1244,10 +1245,8 @@ impl<A: App + HasDb + Send + Sync + 'static> MembershipInfo<A> {
     /// empty list.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn notification_settings(&self, ctx: &Context<'_>) -> Result<NotificationSettingsInfo> {
-        let Some(AuthInfo::User { id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
-        if id != &self.user_id {
+        let user = actor(ctx).require_user()?;
+        if user.id != self.user_id {
             return Err(
                 ApiError::forbidden("Cannot view another member's notification settings").into(),
             );
@@ -1326,10 +1325,8 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
     /// guard exists to prevent.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn passkeys(&self, ctx: &Context<'_>) -> Result<Vec<PasskeyInfo>> {
-        let Some(AuthInfo::User { id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
-        if id != &self.rec.id {
+        let user = actor(ctx).require_user()?;
+        if user.id != self.rec.id {
             return Err(ApiError::forbidden("Cannot view another user's passkeys").into());
         }
         let app = ctx.data_unchecked::<Arc<A>>();
@@ -1349,10 +1346,8 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
     /// lags real expiry.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn oauth_grants(&self, ctx: &Context<'_>) -> Result<Vec<OAuthGrant>> {
-        let Some(AuthInfo::User { id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
-        if id != &self.rec.id {
+        let user = actor(ctx).require_user()?;
+        if user.id != self.rec.id {
             return Err(ApiError::forbidden("Cannot view another user's connected apps").into());
         }
         let app = ctx.data_unchecked::<Arc<A>>();
@@ -1385,17 +1380,8 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
     /// belongs to is none of their business.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn memberships(&self, ctx: &Context<'_>) -> Result<Vec<MembershipInfo<A>>> {
-        let Some(AuthInfo::User {
-            id,
-            is_superuser,
-            memberships: own,
-            grant_id,
-            ..
-        }) = ctx.data_opt::<AuthInfo>()
-        else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
-        if id != &self.rec.id && !*is_superuser {
+        let user = actor(ctx).require_user()?;
+        if user.id != self.rec.id && !user.is_superuser {
             return Err(ApiError::forbidden("Cannot view another user's memberships").into());
         }
         let app = ctx.data_unchecked::<Arc<A>>();
@@ -1403,8 +1389,8 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
         // An MCP connection limited to some instances (`oauth::limit_auth_info`)
         // must not learn the names of the others from its own user's record:
         // this reads the table afresh, so narrow it to what the caller holds.
-        if grant_id.is_some() && id == &self.rec.id {
-            memberships.retain(|m| own.iter().any(|o| o.instance_id == m.instance_id));
+        if user.grant_id.is_some() && user.id == self.rec.id {
+            memberships.retain(|m| user.is_member(&m.instance_id));
         }
         if memberships.is_empty() {
             return Ok(vec![]);
@@ -3463,9 +3449,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         client_id: String,
         redirect_uri: String,
     ) -> Result<OAuthAuthorizationRequest> {
-        if !matches!(ctx.data_opt::<AuthInfo>(), Some(AuthInfo::User { .. })) {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        }
+        actor(ctx).require_user()?;
         let registration = crate::oauth::client_id_key_from_env()
             .and_then(|key| crate::oauth::decode_client_id(&key, &client_id))
             .ok_or_else(|| anyhow!("Unknown or invalid client"))?;
@@ -3523,14 +3507,12 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// non-member can't use this to probe which slugs exist.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn instance(&self, ctx: &Context<'_>, slug: String) -> Result<Option<Instance<A>>> {
-        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
         let Some(instance_id) = app.db().get_instance_id_by_slug(&slug).await? else {
             return Ok(None);
         };
-        if !memberships.iter().any(|m| m.instance_id == instance_id) {
+        if !user.is_member(&instance_id) {
             return Ok(None);
         }
         let Some(rec) = app
@@ -3594,11 +3576,8 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         first: Option<i32>,
         last: Option<i32>,
     ) -> Result<Connection<String, Ticket<A>, EmptyFields, EmptyFields>> {
-        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
-        if status == TicketStatusFilterType::Deleted && !is_owner(memberships, instance_id.as_str())
-        {
+        let user = actor(ctx).require_user()?;
+        if status == TicketStatusFilterType::Deleted && !user.is_owner(instance_id.as_str()) {
             return Err(ApiError::forbidden("Only an owner can list deleted tickets").into());
         }
 
@@ -3663,11 +3642,8 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         query: String,
         #[graphql(default_with = "TicketStatusFilterType::All")] status: TicketStatusFilterType,
     ) -> Result<TicketSearchResult<A>> {
-        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
-        if status == TicketStatusFilterType::Deleted && !is_owner(memberships, instance_id.as_str())
-        {
+        let user = actor(ctx).require_user()?;
+        if status == TicketStatusFilterType::Deleted && !user.is_owner(instance_id.as_str()) {
             return Err(ApiError::forbidden("Only an owner can search deleted tickets").into());
         }
         let search = TicketSearch::parse(&query).map_err(|e| anyhow!(e))?;
@@ -3782,9 +3758,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// [`Self::ticket`]'s no-probing posture.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn project(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Project<A>>> {
-        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
         let Some(rec) = app
             .db()
@@ -3796,7 +3770,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         else {
             return Ok(None);
         };
-        if !is_member(memberships, &rec.instance_id) {
+        if !user.is_member(&rec.instance_id) {
             return Ok(None);
         }
         let is_finance = app
@@ -4510,9 +4484,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// that the caller can't see, exactly like `project`.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn client(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Client<A>>> {
-        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
         let Some(rec) = app
             .db()
@@ -4526,7 +4498,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         };
         // Only a finance instance has clients, so membership is the whole
         // check.
-        if !is_member(memberships, &rec.instance_id) {
+        if !user.is_member(&rec.instance_id) {
             return Ok(None);
         }
         Ok(Some(Client::new(rec)))
@@ -4700,9 +4672,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
         financial_year: Option<i32>,
     ) -> Result<VehicleKmSummary> {
-        let Some(AuthInfo::User { id: user_id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user_id = actor(ctx).require_user()?.id;
         let app = ctx.data_unchecked::<Arc<A>>();
         let instance = app
             .db()
@@ -4824,14 +4794,12 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// "not found" for an invoice this same request just created.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn invoice(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Invoice<A>>> {
-        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
         let Some(rec) = app.db().get_invoice_consistent(id.as_str()).await? else {
             return Ok(None);
         };
-        if !is_member(memberships, &rec.instance_id) {
+        if !user.is_member(&rec.instance_id) {
             return Ok(None);
         }
         let is_finance = app
@@ -4925,14 +4893,12 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// instance alike, like [`Self::invoice`].
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn credit_note(&self, ctx: &Context<'_>, id: ID) -> Result<Option<CreditNote<A>>> {
-        let Some(AuthInfo::User { memberships, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(ApiError::forbidden("Must be authenticated as a user").into());
-        };
+        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
         let Some(rec) = app.db().get_credit_note_consistent(id.as_str()).await? else {
             return Ok(None);
         };
-        if !is_member(memberships, &rec.instance_id) {
+        if !user.is_member(&rec.instance_id) {
             return Ok(None);
         }
         Ok(Some(CreditNote::new(rec)))

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use async_graphql::Variables;
 use serde_json::{Value, json};
 
+use crate::access::READ_ONLY_REFUSAL;
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::auth::AuthInfo;
 use crate::graphql::{self, ClientIp, ToolboxSchema};
@@ -44,10 +45,6 @@ pub const READ_ONLY_MUTATIONS: &[&str] = &[
     "downloadTaxWorkbook",
     "downloadHouseholdInvestmentWorkbook",
 ];
-
-pub const READ_ONLY_REFUSAL: &str = "This connection to Toolbox is read-only, so it can't \
-    change anything. To make changes, the user has to disconnect it (Settings, Connected AI \
-    apps) and connect again with read and write access.";
 
 /// Whether a read-only connection may run `document`: a query always, a
 /// mutation only when every root field is in [`READ_ONLY_MUTATIONS`], anything

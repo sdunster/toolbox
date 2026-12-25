@@ -87,9 +87,10 @@ pub enum AuthInfo {
     /// An instance-scoped integration token (`mta_`): authorises exactly
     /// `submitVerifiedTicket` for `instance_id`, and nothing else — never a
     /// `User`, never a `Requester`, never passes any other
-    /// [`crate::graphql::auth::AuthRequirement`] guard (including
-    /// `Authenticated` — see that guard's doc comment for why widening it to
-    /// admit this variant would be a mistake). Minted only by an instance
+    /// [`crate::access::Actor`] check (including
+    /// [`require_authenticated`](crate::access::Actor::require_authenticated)
+    /// — see its doc comment for why widening it to admit this variant would
+    /// be a mistake). Minted only by an instance
     /// owner or superuser via `issue_api_token`; long-lived (no expiry — see
     /// that function's doc comment), so revocation is disabling or deleting
     /// the row, not waiting it out.

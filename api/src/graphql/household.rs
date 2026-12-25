@@ -16,16 +16,17 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
+use crate::access::is_member;
 use crate::app::{App, HasDb, HasStorage};
 use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::Handler as _;
+use crate::error::ApiError;
 use crate::finance;
 use crate::household::search::{self, Hit, Search};
 use crate::household::{self, fx, summary};
 
-use super::auth::is_member;
-use super::error::ApiError;
+use super::auth::actor;
 
 /// `household_person.kind`.
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
@@ -328,22 +329,13 @@ pub(super) async fn household_instance<A: App + HasDb>(
     Ok(instance)
 }
 
-pub(super) fn caller_memberships<'a>(
-    ctx: &'a Context<'_>,
-) -> Result<&'a [crate::auth::Membership]> {
-    match ctx.data_opt::<AuthInfo>() {
-        Some(AuthInfo::User { memberships, .. }) => Ok(memberships.as_slice()),
-        _ => Err(ApiError::forbidden("Must be authenticated as a user").into()),
-    }
-}
-
 /// A person by id, `None` unless the caller is a member of its instance.
 pub async fn load_person<A: App + HasDb>(
     ctx: &Context<'_>,
     app: &A,
     id: &str,
 ) -> Result<Option<db::HouseholdPerson>> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     Ok(app
         .db()
         .get_household_people(&[id])
@@ -351,7 +343,7 @@ pub async fn load_person<A: App + HasDb>(
         .into_iter()
         .next()
         .flatten()
-        .filter(|p| is_member(memberships, &p.instance_id)))
+        .filter(|p| user.is_member(&p.instance_id)))
 }
 
 /// An account by id, `None` unless the caller is a member of its instance.
@@ -360,7 +352,7 @@ pub async fn load_account<A: App + HasDb>(
     app: &A,
     id: &str,
 ) -> Result<Option<db::HouseholdAccount>> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     Ok(app
         .db()
         .get_household_accounts(&[id])
@@ -368,7 +360,7 @@ pub async fn load_account<A: App + HasDb>(
         .into_iter()
         .next()
         .flatten()
-        .filter(|a| is_member(memberships, &a.instance_id)))
+        .filter(|a| user.is_member(&a.instance_id)))
 }
 
 /// `householdPeople`: sorted by name, archived ones only on request.
@@ -1568,16 +1560,15 @@ pub async fn resolve_conflict<A: App + HasDb>(
     id: &str,
     resolution: db::ConflictResolution,
 ) -> Result<db::HouseholdConflict> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     let conflict = app
         .db()
         .get_household_conflicts(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .filter(|c| is_member(memberships, &c.instance_id))
-        .ok_or_else(|| ApiError::not_found("HouseholdConflict", id))?;
+        .flatten();
+    let conflict = user.member_record("HouseholdConflict", id, conflict, |c| &c.instance_id)?;
     household_instance(app, &conflict.instance_id).await?;
     if conflict.resolution.is_some() {
         return Err(ApiError::conflict("This conflict is already resolved").into());
@@ -2020,16 +2011,15 @@ pub async fn remove_balance_check<A: App + HasDb>(
     app: &A,
     id: &str,
 ) -> Result<String> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     let check = app
         .db()
         .get_household_balance_checks(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .filter(|c| is_member(memberships, &c.instance_id))
-        .ok_or_else(|| ApiError::not_found("HouseholdBalanceCheck", id))?;
+        .flatten();
+    let check = user.member_record("HouseholdBalanceCheck", id, check, |c| &c.instance_id)?;
     household_instance(app, &check.instance_id).await?;
     app.db().delete_household_balance_check(&check.id).await?;
     Ok(check.id)
@@ -2553,16 +2543,15 @@ pub async fn update_merchant<A: App + HasDb>(
     id: &str,
     name: &str,
 ) -> Result<HouseholdMerchant> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     let current = app
         .db()
         .get_household_merchants(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .filter(|m| is_member(memberships, &m.instance_id))
-        .ok_or_else(|| ApiError::not_found("HouseholdMerchant", id))?;
+        .flatten();
+    let current = user.member_record("HouseholdMerchant", id, current, |m| &m.instance_id)?;
     household_instance(app, &current.instance_id).await?;
     let existing = app
         .db()
@@ -3313,16 +3302,15 @@ pub async fn enrichment_history<A: App + HasDb>(
     app: &A,
     txn_id: &str,
 ) -> Result<Vec<HouseholdEnrichmentEvent>> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     let txn = app
         .db()
         .get_household_txns(&[txn_id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .filter(|t| is_member(memberships, &t.instance_id))
-        .ok_or_else(|| ApiError::not_found("HouseholdTransaction", txn_id))?;
+        .flatten();
+    let txn = user.member_record("HouseholdTransaction", txn_id, txn, |t| &t.instance_id)?;
     household_instance(app, &txn.instance_id).await?;
     Ok(app
         .db()
@@ -3741,7 +3729,7 @@ pub async fn link_finance_record<A: App + HasDb>(
                 .get_invoice_consistent(record_id)
                 .await?
                 .ok_or_else(not_found)?;
-            if !super::auth::is_member(memberships, &invoice.instance_id) {
+            if !is_member(memberships, &invoice.instance_id) {
                 return Err(not_found().into());
             }
             if invoice.status != db::InvoiceStatus::Finalized {
@@ -3758,7 +3746,7 @@ pub async fn link_finance_record<A: App + HasDb>(
                 .next()
                 .flatten()
                 .ok_or_else(not_found)?;
-            if !super::auth::is_member(memberships, &expense.instance_id) {
+            if !is_member(memberships, &expense.instance_id) {
                 return Err(not_found().into());
             }
             expense.instance_id
@@ -4623,16 +4611,15 @@ pub async fn update_rule<A: App + HasDb>(
     id: &str,
     input: &HouseholdRuleInput,
 ) -> Result<HouseholdRule> {
-    let memberships = caller_memberships(ctx)?;
+    let user = actor(ctx).require_user()?;
     let current = app
         .db()
         .get_household_rules(&[id])
         .await?
         .into_iter()
         .next()
-        .flatten()
-        .filter(|r| is_member(memberships, &r.instance_id))
-        .ok_or_else(|| ApiError::not_found("HouseholdRule", id))?;
+        .flatten();
+    let current = user.member_record("HouseholdRule", id, current, |r| &r.instance_id)?;
     let instance = household_instance(app, &current.instance_id).await?;
     let fields = checked_rule(app, &instance, input).await?;
     app.db().update_household_rule(&current.id, &fields).await?;

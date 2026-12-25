@@ -1,82 +1,50 @@
-//! GraphQL field guards.
-//!
-//! [`AuthRequirement`] is matched exhaustively over every [`AuthInfo`] variant, with
-//! no `_ =>` catch-all, in every arm below. That's deliberate: adding a third
-//! principal later will force every arm here to be revisited rather than silently
-//! falling through to whatever the wildcard happened to do.
+//! GraphQL field guards: which [`Actor`] check a field needs before its
+//! resolver runs. What each one means, and every decision about a principal,
+//! is in [`crate::access`].
 
 use async_graphql::Context;
 use async_graphql::ErrorExtensions;
 use async_graphql::Guard;
 
-use crate::auth::{AuthInfo, Membership};
+use crate::access::Actor;
+use crate::auth::AuthInfo;
+use crate::error::ApiError;
 
-/// Build a guard-check failure carrying `extensions.code = "UNAUTHENTICATED"`.
-/// Guard failures bypass the resolver entirely — there is no `anyhow::Result` for
-/// an `ApiError` to ride through — so the code is set here directly rather than via
-/// the central classification in `graphql::mod`'s extension, which only fills in a
-/// code when one isn't already present.
-fn unauthenticated(message: &str) -> async_graphql::Error {
-    async_graphql::Error::new(message).extend_with(|_, e| e.set("code", "UNAUTHENTICATED"))
-}
-
-/// `pub(crate)`, not private: `query`/`mutations` need the same "is this
-/// caller a member of this instance" check for ticket resolvers, whose
-/// authorization has to happen inside the resolver body (per-record, after
-/// fetching the ticket) rather than in a static `#[graphql(guard)]` — see
+/// The caller of a GraphQL request, for a resolver that has to authorise after
+/// fetching a record rather than with a static `#[graphql(guard)]` — see
 /// `graphql::mutations`' `require_ticket_member` doc comment.
-pub(crate) fn is_member(memberships: &[Membership], instance_id: &str) -> bool {
-    memberships.iter().any(|m| m.instance_id == instance_id)
+///
+/// Never read-only: the one kind of connection that can be (MCP) checks each
+/// document before running it (`mcp::tool::allowed_read_only`).
+pub(crate) fn actor<'a>(ctx: &'a Context<'_>) -> Actor<'a> {
+    Actor::new(ctx.data_opt::<AuthInfo>(), false)
 }
 
-pub(crate) fn is_owner(memberships: &[Membership], instance_id: &str) -> bool {
-    memberships
-        .iter()
-        .any(|m| m.instance_id == instance_id && m.is_owner)
+/// A guard-check failure, with its `extensions.code`. Guard failures bypass the
+/// resolver entirely — there is no `anyhow::Result` for an [`ApiError`] to ride
+/// through — so the code is set here directly rather than via the central
+/// classification in `graphql::mod`'s extension, which only fills in a code when
+/// one isn't already present.
+fn guard_error(e: ApiError) -> async_graphql::Error {
+    async_graphql::Error::new(e.message).extend_with(|_, ext| ext.set("code", e.code.as_str()))
 }
 
 pub enum AuthRequirement {
-    /// Any authenticated principal: a `User`, or a `Requester` holding a submit
-    /// capability token. **Never `ApiToken`** — an integration token is scoped
-    /// to exactly one mutation (`submitVerifiedTicket`, guarded by
-    /// [`Self::ApiToken`] below), not to "anything a logged-in caller could
-    /// do"; widening this to admit it would hand a leaked integration token
-    /// reach into `createAttachmentUpload` and everything else this guards.
+    /// [`Actor::require_authenticated`]
     Authenticated,
-    /// A `User` who belongs (in any role) to this instance.
+    /// [`Actor::require_member`]
     Member(String),
-    /// A `User` who is an owner of this instance.
+    /// [`Actor::require_instance_owner`]
     InstanceOwner(String),
-    /// The public submit form's capability token — never a `User`, however
-    /// privileged.
+    /// [`Actor::require_requester`]
     Requester,
-    /// A `User` with `db::User::superuser` set. **Never satisfied by
-    /// `Member`/`InstanceOwner` membership, however privileged** — the
-    /// superuser boundary in `CLAUDE.md` is admin + instance settings only,
-    /// with no implicit ticket access, so this requirement and
-    /// `Member`/`InstanceOwner` are deliberately disjoint rather than one
-    /// implying the other.
+    /// [`Actor::require_superuser`]
     Superuser,
-    /// A `User` who is either an owner of this instance *or* a superuser —
-    /// the combined guard for instance-settings fields/mutations
-    /// (`inboundAddresses`, `apiTokens`, `addInboundAddress`,
-    /// `removeInboundAddress`) that an owner already manages day to day and
-    /// that a superuser must also be able to reach for support/admin
-    /// purposes. Every *ticket*-facing guard stays plain `Member`/
-    /// `InstanceOwner` — see [`Self::Superuser`]'s doc comment.
+    /// [`Actor::require_owner_or_superuser`]
     InstanceOwnerOrSuperuser(String),
-    /// A `User` who belongs (in any role) to this instance *or* is a
-    /// superuser. Guards exactly `Instance.members`: any member needs the
-    /// team list to hand a ticket to a colleague, and a superuser's admin UI
-    /// manages membership. The member list is not ticket access, so this
-    /// does not widen the superuser boundary — a superuser still fails plain
-    /// `Member`.
+    /// [`Actor::require_member_or_superuser`]
     MemberOrSuperuser(String),
-    /// The instance-scoped `mta_` integration token: satisfied only by
-    /// `AuthInfo::ApiToken`, never by a `User` (however privileged) or a
-    /// `Requester`. Guards exactly `submitVerifiedTicket` — see
-    /// `AuthInfo::ApiToken`'s doc comment for what it authorises and why
-    /// nothing else does.
+    /// [`Actor::require_api_token`]
     ApiToken,
 }
 
@@ -92,117 +60,22 @@ impl AuthGuard {
 
 impl Guard for AuthGuard {
     async fn check(&self, ctx: &Context<'_>) -> async_graphql::Result<()> {
-        let auth = ctx.data_opt::<AuthInfo>();
+        let actor = actor(ctx);
         match &self.requirement {
-            AuthRequirement::Authenticated => {
-                if match auth {
-                    Some(AuthInfo::User { .. }) => true,
-                    Some(AuthInfo::Requester { .. }) => true,
-                    Some(AuthInfo::ApiToken { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated("Must be authenticated"))
-                }
+            AuthRequirement::Authenticated => actor.require_authenticated(),
+            AuthRequirement::Member(id) => actor.require_member(id).map(drop),
+            AuthRequirement::InstanceOwner(id) => actor.require_instance_owner(id).map(drop),
+            AuthRequirement::Requester => actor.require_requester().map(drop),
+            AuthRequirement::Superuser => actor.require_superuser().map(drop),
+            AuthRequirement::InstanceOwnerOrSuperuser(id) => {
+                actor.require_owner_or_superuser(id).map(drop)
             }
-            AuthRequirement::Member(instance_id) => {
-                if match auth {
-                    Some(AuthInfo::User { memberships, .. }) => is_member(memberships, instance_id),
-                    Some(AuthInfo::Requester { .. }) => false,
-                    Some(AuthInfo::ApiToken { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated("Must be a member of this instance"))
-                }
+            AuthRequirement::MemberOrSuperuser(id) => {
+                actor.require_member_or_superuser(id).map(drop)
             }
-            AuthRequirement::InstanceOwner(instance_id) => {
-                if match auth {
-                    Some(AuthInfo::User { memberships, .. }) => is_owner(memberships, instance_id),
-                    Some(AuthInfo::Requester { .. }) => false,
-                    Some(AuthInfo::ApiToken { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated("Must be an owner of this instance"))
-                }
-            }
-            AuthRequirement::Requester => {
-                if match auth {
-                    Some(AuthInfo::Requester { .. }) => true,
-                    Some(AuthInfo::User { .. }) => false,
-                    Some(AuthInfo::ApiToken { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated("Must provide a requester submit token"))
-                }
-            }
-            AuthRequirement::Superuser => {
-                if match auth {
-                    Some(AuthInfo::User { is_superuser, .. }) => *is_superuser,
-                    Some(AuthInfo::Requester { .. }) => false,
-                    Some(AuthInfo::ApiToken { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated("Must be a superuser"))
-                }
-            }
-            AuthRequirement::InstanceOwnerOrSuperuser(instance_id) => {
-                if match auth {
-                    Some(AuthInfo::User {
-                        memberships,
-                        is_superuser,
-                        ..
-                    }) => *is_superuser || is_owner(memberships, instance_id),
-                    Some(AuthInfo::Requester { .. }) => false,
-                    Some(AuthInfo::ApiToken { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated(
-                        "Must be an owner of this instance, or a superuser",
-                    ))
-                }
-            }
-            AuthRequirement::MemberOrSuperuser(instance_id) => {
-                if match auth {
-                    Some(AuthInfo::User {
-                        memberships,
-                        is_superuser,
-                        ..
-                    }) => *is_superuser || is_member(memberships, instance_id),
-                    Some(AuthInfo::Requester { .. }) => false,
-                    Some(AuthInfo::ApiToken { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated(
-                        "Must be a member of this instance, or a superuser",
-                    ))
-                }
-            }
-            AuthRequirement::ApiToken => {
-                if match auth {
-                    Some(AuthInfo::ApiToken { .. }) => true,
-                    Some(AuthInfo::User { .. }) => false,
-                    Some(AuthInfo::Requester { .. }) => false,
-                    None => false,
-                } {
-                    Ok(())
-                } else {
-                    Err(unauthenticated("Must provide a valid API token"))
-                }
-            }
+            AuthRequirement::ApiToken => actor.require_api_token().map(drop),
         }
+        .map_err(guard_error)
     }
 }
 
@@ -210,6 +83,7 @@ impl Guard for AuthGuard {
 mod tests {
     use super::*;
     use crate::app;
+    use crate::auth::Membership;
     use crate::mockdb;
     use crate::mockmail;
     use crate::mockstorage;
