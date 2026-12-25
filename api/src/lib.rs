@@ -16,6 +16,8 @@ pub mod finance;
 pub mod graphql;
 pub mod household;
 pub mod inbound;
+#[cfg(test)]
+mod layering;
 pub mod local_dev;
 pub mod mail;
 pub mod mailloop;
@@ -28,6 +30,7 @@ pub mod nonce;
 pub mod oauth;
 pub mod oauth_http;
 pub mod outbound;
+pub mod page;
 pub mod queue;
 pub mod recipients;
 pub mod request_metrics;

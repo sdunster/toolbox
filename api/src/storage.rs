@@ -20,7 +20,7 @@
 //!   (`createAttachmentUpload`) not yet attached to a message; moved into
 //!   its final `attachments/…` key by `replyToTicket`.
 //! - `invoices/{instance_id}/{invoice_id}/Invoice-{displayNumber}.pdf` — a
-//!   finalized invoice's rendered PDF (`graphql::mutations::download_invoice_pdf`),
+//!   finalized invoice's rendered PDF (`finance::service::documents::download_invoice_pdf`),
 //!   written once and cached forever (`db::Invoice.pdf_s3_key`) — see
 //!   CLAUDE.md's "Finance" house rule. Unlike everything else in this
 //!   bucket, nothing expires this key: `infra/s3_mail.tf`'s lifecycle rule

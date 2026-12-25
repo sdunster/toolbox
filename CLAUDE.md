@@ -26,6 +26,15 @@ local setup, and `SCHEMA.md` for the data model.
 - **Mutations require `--enable-mutations` on the dev server.** `cargo run --bin poem` (or
   `poem-local`) starts read-only by default; pass `--enable-mutations` to allow writes. This is a
   deliberate guard against accidentally mutating whatever `DB_PREFIX` you're pointed at.
+- **Business logic lives in a product's `service` module, not in resolvers
+  (`api/src/finance/service/`).** Free async functions, one module per topic: `(app, caller, ids,
+  plain input struct) -> anyhow::Result<db row>`, with no GraphQL types (`src/layering.rs` fails
+  if a listed directory names `graphql`). A resolver gets the caller, converts its input, calls the
+  service and wraps the row. **Each function authorises its caller itself** and never relies on a
+  field guard having run. One that changes something takes an `access::Writer`, which a read-only
+  connection can't get; one that reads takes an `Actor`, and so do the PDF downloads, since all they
+  write is a cached rendering. Lists take a `page::PageRequest` and return a `page::Page`.
+  Invoices, payments and credit notes work this way; the rest is being moved.
 - **Worker jobs: one queue, one worker (`api/src/queue.rs`, `bin/worker`).** The worker Lambda
   (`toolbox-worker`, formerly the inbound-mail Lambda) does everything in the background. It
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS
@@ -530,12 +539,12 @@ unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift f
     renderer builds standalone for `cargo lambda`.
   - **A draft's PDF is watermarked "DRAFT" and never cached.** `downloadInvoicePdf` on a draft
     renders the live snapshot (the same `build_snapshot` the preview shows, via
-    `query::draft_invoice_snapshot`) with `finance::pdf::render_draft_invoice_pdf`, which stamps
-    "DRAFT" diagonally across every page so a copy forwarded to a client can't pass for an issued
-    invoice. It is rendered afresh on every call, stored under `invoice-drafts/` (expired after a
-    day by `infra/s3_mail.tf`), downloads as `Invoice-DRAFT.pdf`, and writes nothing to the row —
-    `pdf_s3_key` stays a finalized invoice's alone. Never send or attach one: `sendInvoice` still
-    requires a finalized invoice.
+    `finance::service::invoices::snapshot`) with `finance::pdf::render_draft_invoice_pdf`, which
+    stamps "DRAFT" diagonally across every page so a copy forwarded to a client can't pass for
+    an issued invoice. It is rendered afresh on every call, stored under `invoice-drafts/`
+    (expired after a day by `infra/s3_mail.tf`), downloads as `Invoice-DRAFT.pdf`, and writes
+    nothing to the row — `pdf_s3_key` stays a finalized invoice's alone. Never send or attach
+    one: `sendInvoice` still requires a finalized invoice.
 
 - **Expenses (`{prefix}_expense`): what a finance instance spends, never invoiced.** Optionally
   linked to one of the instance's projects (`project_id` omitted when unset, so the sparse

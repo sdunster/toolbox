@@ -15,7 +15,7 @@
 //! `tests::rendering_the_same_snapshot_twice_is_content_identical`.
 //!
 //! That residual nondeterminism is harmless for what this module is used
-//! for (`graphql::mutations::download_invoice_pdf`'s first-render-wins
+//! for (`finance::service::documents::download_invoice_pdf`'s first-render-wins
 //! cache): two callers racing the first render each produce a complete,
 //! correct PDF of the same invoice: whichever one's `put_bytes` lands last
 //! simply overwrites the other with an equally valid rendering — last

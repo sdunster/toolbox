@@ -1,41 +1,26 @@
 //! Relay connection helpers shared by every paginated list (ticket queues, message
 //! threads, once step 5 adds them).
 
-use anyhow::{Result, anyhow};
 use async_graphql::connection::{Connection, Edge, EmptyFields};
 
-/// Validate and extract `(page_size, is_last_mode)` from GraphQL `first`/`last` args.
-///
-/// Returns an error if both are specified, either is negative, or either exceeds
-/// `max_size`. Returns `(default_size, false)` when neither is specified.
-pub fn pagination_args(
-    first: Option<i32>,
-    last: Option<i32>,
-    default_size: usize,
-    max_size: usize,
-) -> Result<(usize, bool)> {
-    match (first, last) {
-        (Some(_), Some(_)) => Err(anyhow!("Cannot specify both first and last")),
-        (Some(v), None) => {
-            if v < 0 {
-                return Err(anyhow!("first must be non-negative"));
-            }
-            if v as usize > max_size {
-                return Err(anyhow!("first must be less than or equal to {}", max_size));
-            }
-            Ok((v as usize, false))
-        }
-        (None, Some(v)) => {
-            if v < 0 {
-                return Err(anyhow!("last must be non-negative"));
-            }
-            if v as usize > max_size {
-                return Err(anyhow!("last must be less than or equal to {}", max_size));
-            }
-            Ok((v as usize, true))
-        }
-        (None, None) => Ok((default_size, false)),
-    }
+use crate::page::Page;
+pub use crate::page::pagination_args;
+
+/// A [`Page`] as a Relay connection, each row wrapped as its GraphQL type.
+pub fn connection<T, N>(
+    page: Page<T>,
+    wrap: impl Fn(T) -> N,
+) -> Connection<String, N, EmptyFields, EmptyFields>
+where
+    N: async_graphql::OutputType,
+{
+    let mut conn = Connection::new(page.has_previous_page, page.has_next_page);
+    conn.edges = page
+        .rows
+        .into_iter()
+        .map(|(cursor, row)| Edge::new(cursor, wrap(row)))
+        .collect();
+    conn
 }
 
 /// Build a Relay connection from rows returned by the DB layer.

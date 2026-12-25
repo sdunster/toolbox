@@ -37,6 +37,7 @@ use tracing::{info, warn};
 
 use crate::app::HasDb;
 use crate::db::{self, prelude::*};
+use crate::error::ApiError;
 use crate::ses_events::{EventType, SesEvent};
 
 /// Longest `detail` stored — SES diagnostic codes are normally one SMTP line,
@@ -190,6 +191,29 @@ pub async fn find_suppressed<A: HasDb + Sync>(
             vec![]
         }
     }
+}
+
+/// Refuse a send outright (`CONFLICT`) when any recipient is suppressed,
+/// naming them: `sendInvoice`, `sendCreditNote` and `sendBroadcastTest`.
+/// Unlike ticket mail, these recipients are chosen per send, so the caller
+/// can simply pick another address — quietly sending to only some of them
+/// would leave `sentTo` claiming a delivery the user didn't intend.
+pub async fn refuse_suppressed<A: HasDb + Sync>(
+    app: &A,
+    to: &[String],
+    cc: &[String],
+    context: &str,
+) -> anyhow::Result<()> {
+    let all: Vec<String> = to.iter().chain(cc).cloned().collect();
+    let suppressed = find_suppressed(app, &all, context).await;
+    if suppressed.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::conflict(format!(
+        "Undeliverable address: {}. Send to a different address.",
+        describe_all(&suppressed)
+    ))
+    .into())
 }
 
 /// Envelope recipients with every suppressed address removed, plus the

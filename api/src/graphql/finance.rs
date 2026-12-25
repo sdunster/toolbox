@@ -13,6 +13,7 @@ use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 use crate::app::{App, HasDb};
 use crate::db;
 use crate::db::prelude::*;
+use crate::finance::service::{credit_notes, documents, payments};
 use crate::finance::{self, report};
 
 use super::ProjectId;
@@ -57,6 +58,16 @@ pub struct RecordPaymentInput {
     pub note: Option<String>,
 }
 
+impl From<RecordPaymentInput> for payments::RecordPaymentInput {
+    fn from(i: RecordPaymentInput) -> Self {
+        Self {
+            date: i.date,
+            amount_cents: i.amount_cents,
+            note: i.note,
+        }
+    }
+}
+
 /// One line of a credit note: a GST-exclusive amount being credited.
 #[derive(InputObject, Clone, Debug)]
 pub struct CreditNoteLineInput {
@@ -82,6 +93,26 @@ pub struct CreditNoteInput {
     pub number: Option<i32>,
 }
 
+impl From<CreditNoteInput> for credit_notes::CreditNoteInput {
+    fn from(i: CreditNoteInput) -> Self {
+        Self {
+            issue_date: i.issue_date,
+            reason: i.reason,
+            lines: i.lines.map(|lines| {
+                lines
+                    .into_iter()
+                    .map(|l| credit_notes::CreditNoteLineInput {
+                        description: l.description,
+                        amount_cents: l.amount_cents,
+                        gst_free: l.gst_free,
+                    })
+                    .collect()
+            }),
+            number: i.number,
+        }
+    }
+}
+
 /// `sendInvoice`/`sendCreditNote`'s argument. An empty `to` means the
 /// project's client email.
 #[derive(InputObject, Clone, Debug, Default)]
@@ -92,6 +123,16 @@ pub struct SendDocumentInput {
     pub cc: Vec<String>,
     /// An optional covering note, put above the summary in the email.
     pub message: Option<String>,
+}
+
+impl From<SendDocumentInput> for documents::SendDocumentInput {
+    fn from(i: SendDocumentInput) -> Self {
+        Self {
+            to: i.to,
+            cc: i.cc,
+            message: i.message,
+        }
+    }
 }
 
 /// A `credit_note` row, exposed to its finance instance's members. Every
@@ -111,8 +152,7 @@ impl<A: App + HasDb + Send + Sync> CreditNote<A> {
     }
 
     fn snapshot(&self) -> Result<finance::snapshot::InvoiceSnapshot> {
-        serde_json::from_str(&self.rec.snapshot)
-            .map_err(|e| anyhow!("Credit note {} has a corrupt snapshot: {e}", self.rec.id))
+        credit_notes::snapshot(&self.rec)
     }
 }
 

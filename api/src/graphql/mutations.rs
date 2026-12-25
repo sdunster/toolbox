@@ -6,7 +6,6 @@
 //! `deleteApiToken` below are a later addition (see `auth::AuthInfo::ApiToken`'s
 //! doc comment) with no seslogin equivalent to port from.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -24,6 +23,14 @@ use crate::db;
 use crate::db::prelude::*;
 use crate::error::ApiError;
 use crate::finance;
+use crate::finance::service::items::{
+    self, new_billable_item, validate_billable_item_input, validate_new_billable_item,
+};
+use crate::finance::service::projects::require_project_member;
+use crate::finance::service::{
+    MAX_FIELD_LEN, MAX_LONG_FIELD_LEN, credit_notes, documents, invoices, normalize_field,
+    payments, require_finance_instance,
+};
 use crate::inbound::{attachments, routing};
 use crate::mail::Handler as _;
 use crate::outbound;
@@ -54,12 +61,11 @@ use super::household_receipts::{
     HouseholdReceiptDetailsInput, HouseholdReceiptItemInput, HouseholdReceiptUpload,
 };
 use super::query::{
-    ApiTokenInfo, BillableItem, BillableItemInput, BillableItemKindType, BrandInput, Broadcast,
-    Client, ClientInput, CreateProjectInput, CreatedApiToken, Expense, ExpenseInput,
-    FinanceSettingsInput, InboundAddressInfo, Instance, InstanceKindType, Invoice, MembershipInfo,
-    MembershipRoleType, NotificationSettingsInput, PasskeyInfo, Project, SaveBroadcastDraftInput,
-    SendBroadcastInput, Ticket, TicketMessage, TicketStatusType, UpdateProjectInput, User,
-    draft_invoice_snapshot, load_invoice_parties, require_finance_instance,
+    ApiTokenInfo, BillableItem, BillableItemInput, BrandInput, Broadcast, Client, ClientInput,
+    CreateProjectInput, CreatedApiToken, Expense, ExpenseInput, FinanceSettingsInput,
+    InboundAddressInfo, Instance, InstanceKindType, Invoice, MembershipInfo, MembershipRoleType,
+    NotificationSettingsInput, PasskeyInfo, Project, SaveBroadcastDraftInput, SendBroadcastInput,
+    Ticket, TicketMessage, TicketStatusType, UpdateProjectInput, User,
 };
 
 /// One code per address per this many seconds — cheap anti-spam for
@@ -78,22 +84,6 @@ const MAX_PASSKEYS_PER_USER: usize = 10;
 /// human-chosen label ("Zendesk sync", "Partner portal"), not meant to be a
 /// meaningful constraint in practice.
 const MAX_API_TOKEN_NAME_LEN: usize = 100;
-/// Length cap for a short finance-settings/project field (name, ABN,
-/// phone, email, reference) — see the build plan's validation-limits entry.
-const MAX_FINANCE_FIELD_LEN: usize = 200;
-/// Length cap for a long, multi-line finance-settings/project field
-/// (address, payment details).
-const MAX_FINANCE_LONG_FIELD_LEN: usize = 2000;
-/// Alias of [`MAX_FINANCE_FIELD_LEN`] for project fields — same limit,
-/// named for the call site it reads at.
-const MAX_PROJECT_FIELD_LEN: usize = MAX_FINANCE_FIELD_LEN;
-/// Alias of [`MAX_FINANCE_LONG_FIELD_LEN`] for project fields.
-const MAX_PROJECT_LONG_FIELD_LEN: usize = MAX_FINANCE_LONG_FIELD_LEN;
-/// Most items one invoice may carry — see CLAUDE.md's "Finance" house
-/// rule ("Validation limits"): a `TransactWriteItems` call caps out at 100
-/// actions, and one item is always taken by the invoice row itself.
-const MAX_INVOICE_ITEMS: usize = 50;
-
 fn sha256_hex(input: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -164,86 +154,35 @@ async fn require_api_token_manager<A: App + HasDb + Send + Sync>(
     Ok(user.owner_or_superuser_record("ApiToken", id, token, |t| &t.instance_id)?)
 }
 
-/// The per-record authorization check `updateProject` uses — it takes only a
-/// project `id` (never an `instanceId`), so, like [`require_ticket_member`]/
-/// [`require_api_token_manager`], authorization happens inside the resolver
-/// body after fetching the row, not in a static `#[graphql(guard)]`. A
-/// project that doesn't exist, and one that exists but belongs to an
-/// instance the caller isn't a member of, are reported identically —
-/// `NOT_FOUND` — so this can't be used to probe another instance's projects.
-/// Superusers get **no** access here — they don't pass a membership check either,
-/// matching the existing superuser boundary (CLAUDE.md): a superuser has no
-/// implicit access to any instance's projects/items/invoices.
-async fn require_project_member<A: App + HasDb + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<db::Project> {
-    // Checked before the fetch, so a non-user caller learns nothing about
-    // whether `id` exists.
-    let user = actor(ctx).require_user()?;
-    let project = app
-        .db()
-        .get_projects(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-    Ok(user.member_record("Project", id, project, |r| &r.instance_id)?)
-}
-
 /// Trim and length-check a project's or client's `name` — the one required
-/// string field of each. Matches [`MAX_PROJECT_FIELD_LEN`].
+/// string field of each. Matches [`MAX_FIELD_LEN`].
 fn require_project_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("name cannot be empty"));
     }
-    if trimmed.chars().count() > MAX_PROJECT_FIELD_LEN {
+    if trimmed.chars().count() > MAX_FIELD_LEN {
         return Err(anyhow!(
-            "name cannot be longer than {MAX_PROJECT_FIELD_LEN} characters"
+            "name cannot be longer than {MAX_FIELD_LEN} characters"
         ));
     }
     Ok(trimmed.to_string())
-}
-
-/// Trim an optional project or client field (`reference`, `abn`, …);
-/// a blank result is `None` (the caller `REMOVE`s the attribute), matching
-/// the omit-optional-attributes house rule. `field_name` names the argument
-/// in the error message; `max_len` is [`MAX_PROJECT_FIELD_LEN`] or
-/// [`MAX_PROJECT_LONG_FIELD_LEN`] depending on the field.
-fn normalize_project_field(
-    raw: Option<&str>,
-    field_name: &str,
-    max_len: usize,
-) -> Result<Option<String>> {
-    let Some(raw) = raw else { return Ok(None) };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().count() > max_len {
-        return Err(anyhow!(
-            "{field_name} cannot be longer than {max_len} characters"
-        ));
-    }
-    Ok(Some(trimmed.to_string()))
 }
 
 /// Trim a finance-settings string field; a blank result is `None` (the
 /// caller `REMOVE`s the attribute), matching the omit-optional-attributes
 /// house rule — `updateFinanceSettings` is a full replace, so a field the
 /// caller leaves blank is explicitly cleared, not left alone. Capped at
-/// [`MAX_FINANCE_FIELD_LEN`].
+/// [`MAX_FIELD_LEN`].
 fn normalize_finance_field(raw: &str, field_name: &str) -> Result<Option<String>> {
-    normalize_project_field(Some(raw), field_name, MAX_FINANCE_FIELD_LEN)
+    normalize_field(Some(raw), field_name, MAX_FIELD_LEN)
 }
 
 /// Same as [`normalize_finance_field`], for the two long/multi-line fields
 /// (`businessAddress`/`paymentDetails`), capped at
-/// [`MAX_FINANCE_LONG_FIELD_LEN`].
+/// [`MAX_LONG_FIELD_LEN`].
 fn normalize_finance_long_field(raw: &str, field_name: &str) -> Result<Option<String>> {
-    normalize_project_field(Some(raw), field_name, MAX_FINANCE_LONG_FIELD_LEN)
+    normalize_field(Some(raw), field_name, MAX_LONG_FIELD_LEN)
 }
 
 /// `updateBillableItem`/`deleteBillableItem`'s per-record authorization —
@@ -340,297 +279,6 @@ async fn validate_expense<A: App + HasDb + Send + Sync>(
     .map_err(|e| anyhow!(e))
 }
 
-/// The per-record authorization check every invoice mutation uses — the
-/// same shape as [`require_project_member`]/[`require_billable_item_member`]:
-/// user check before the fetch, then `NOT_FOUND` for a missing invoice and
-/// for one in an instance the caller isn't a member of alike. Superusers
-/// get no access (they don't pass a membership check). Uses
-/// [`db::FinanceStore::get_invoice_consistent`], not the (eventually consistent)
-/// dataloader path — every caller conditions a subsequent write on the
-/// `status`/`version` this returns.
-async fn require_invoice_member<A: App + HasDb + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<db::Invoice> {
-    let user = actor(ctx).require_user()?;
-    let invoice = app.db().get_invoice_consistent(id).await?;
-    Ok(user.member_record("Invoice", id, invoice, |r| &r.instance_id)?)
-}
-
-/// `finalizeInvoice`'s `CONFLICT` for a number another invoice in the
-/// instance already has.
-fn invoice_number_used(number: u32) -> ApiError {
-    ApiError::conflict(format!(
-        "Invoice number {number} is already used in this instance"
-    ))
-}
-
-fn credit_note_number_used(number: u32) -> ApiError {
-    ApiError::conflict(format!(
-        "Credit note number {number} is already used in this instance"
-    ))
-}
-
-/// An explicit document `number` (`finalizeInvoice`/`issueCreditNote`):
-/// `None` when omitted, else at least 1 and only from an owner of the
-/// instance — choosing a number is for importing existing documents.
-fn explicit_number(
-    ctx: &Context<'_>,
-    instance_id: &str,
-    number: Option<i32>,
-    what: &str,
-) -> Result<Option<u32>> {
-    let Some(n) = number else {
-        return Ok(None);
-    };
-    let user = actor(ctx).require_user()?;
-    if !user.is_owner(instance_id) {
-        return Err(ApiError::forbidden(format!(
-            "Only an owner of this instance can choose {what} number"
-        ))
-        .into());
-    }
-    if n < 1 {
-        return Err(anyhow!("number must be at least 1"));
-    }
-    Ok(Some(u32::try_from(n).unwrap_or(0)))
-}
-
-/// Validate a set of billable-item ids to add to an invoice
-/// (`createInvoice`'s `itemIds`, or `addInvoiceItems`'): no duplicates
-/// against each other or `existing` (the invoice's current `item_ids` —
-/// empty for `createInvoice`). `new_count` is how many lines the same call
-/// enters directly (`newItems`): together with `ids` there must be at least
-/// one, and the invoice's combined total is capped at [`MAX_INVOICE_ITEMS`].
-fn validate_new_invoice_item_ids(
-    ids: &[ID],
-    new_count: usize,
-    existing: &[String],
-) -> Result<Vec<String>> {
-    if ids.is_empty() && new_count == 0 {
-        return Err(anyhow!(
-            "At least one item is required — an existing item id or a new item"
-        ));
-    }
-    if existing.len() + ids.len() + new_count > MAX_INVOICE_ITEMS {
-        return Err(anyhow!(
-            "An invoice can have at most {MAX_INVOICE_ITEMS} items"
-        ));
-    }
-    let mut seen: HashSet<String> = existing.iter().cloned().collect();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        let s = id.as_str().to_string();
-        if !seen.insert(s.clone()) {
-            return Err(anyhow!("Item {s} is duplicated"));
-        }
-        out.push(s);
-    }
-    Ok(out)
-}
-
-/// Validate a set of billable-item ids to remove from an invoice
-/// (`removeInvoiceItems`): at least one, no duplicates, and every id must
-/// currently be on `current` (the invoice's own `item_ids`) — a clearer
-/// error than letting the transaction's own condition fail on an id that
-/// was never on this invoice.
-fn validate_remove_invoice_item_ids(ids: &[ID], current: &[String]) -> Result<Vec<String>> {
-    if ids.is_empty() {
-        return Err(anyhow!("At least one item id is required"));
-    }
-    let mut seen = HashSet::new();
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        let s = id.as_str().to_string();
-        if !seen.insert(s.clone()) {
-            return Err(anyhow!("Item {s} is duplicated"));
-        }
-        if !current.iter().any(|x| x == &s) {
-            return Err(anyhow!("Item {s} is not on this invoice"));
-        }
-        out.push(s);
-    }
-    Ok(out)
-}
-
-/// Fetch and validate a set of billable items being attached to an invoice
-/// (`createInvoice`/`addInvoiceItems`): every id must resolve to a row that
-/// belongs to `project_id` and is currently unbilled. `NOT_FOUND` for a
-/// missing id (it never existed, or belongs to another instance entirely);
-/// `CONFLICT` for one that exists but isn't eligible (wrong project, or
-/// already on an invoice) — this is a pre-check for a clear message, not
-/// the sole guard: the transaction's own per-item condition re-checks both
-/// atomically.
-async fn fetch_eligible_items<A: App + HasDb + Send + Sync>(
-    app: &A,
-    project_id: &str,
-    ids: &[String],
-) -> Result<Vec<db::BillableItem>> {
-    let fetched = app.db().get_billable_items(ids).await?;
-    let mut items = Vec::with_capacity(ids.len());
-    for (id, item) in ids.iter().zip(fetched) {
-        let item = item.ok_or_else(|| ApiError::not_found("BillableItem", id))?;
-        if item.project_id != project_id {
-            return Err(ApiError::conflict(format!(
-                "Billable item {id} does not belong to this invoice's project"
-            ))
-            .into());
-        }
-        if item.invoice_id.is_some() {
-            return Err(
-                ApiError::conflict(format!("Billable item {id} is already on an invoice")).into(),
-            );
-        }
-        items.push(item);
-    }
-    Ok(items)
-}
-
-/// Reject a prospective invoice total (subtotal + GST, in cents) that would
-/// exceed `Number.MAX_SAFE_INTEGER` — see CLAUDE.md's "Finance" house
-/// rule ("Totals overflow") and `finance::validate_total_within_safe_integer`.
-/// `items` are the invoice's existing rows, `new_items` the lines entered
-/// directly in the same call.
-fn check_invoice_total_within_safe_integer(
-    items: &[db::BillableItem],
-    new_items: &[ValidBillableItem],
-    gst_registered: bool,
-) -> Result<()> {
-    // Charges only: a discount can only bring the total down.
-    let subtotal: i64 = items
-        .iter()
-        .filter(|it| !it.discount)
-        .map(db::BillableItem::amount_cents)
-        .chain(new_items.iter().filter(|it| !it.discount).map(|it| {
-            finance::money::line_amount_cents(it.quantity_hundredths, it.unit_price_cents)
-        }))
-        .fold(0i64, i64::saturating_add);
-    let gst = if gst_registered {
-        finance::money::gst_cents(subtotal)
-    } else {
-        0
-    };
-    let total = subtotal.saturating_add(gst);
-    finance::validate_total_within_safe_integer(total).map_err(|e| anyhow!(e))
-}
-
-/// A [`BillableItemInput`] after validation — canonical date, trimmed
-/// description, quantity in hundredths.
-struct ValidBillableItem {
-    date: String,
-    description: String,
-    quantity_hundredths: i64,
-    unit_price_cents: i64,
-    unit: Option<String>,
-    discount: bool,
-    gst_free: bool,
-}
-
-/// `unit_price_cents` is the price the caller resolved — the input's own,
-/// else the project's default (create) or the item's current one (update).
-/// A discount takes quantity `"1"`, a price above zero (the amount off) and
-/// no unit — see `BillableItemInput`'s doc comment.
-fn validate_billable_item_input(
-    input: &BillableItemInput,
-    unit_price_cents: i64,
-) -> Result<ValidBillableItem> {
-    let discount = input.kind == BillableItemKindType::Discount;
-    let quantity_hundredths =
-        finance::money::parse_quantity(&input.quantity).map_err(|e| anyhow!(e))?;
-    let unit = finance::validate_unit(input.unit.as_deref()).map_err(|e| anyhow!(e))?;
-    let unit_price_cents =
-        finance::validate_unit_price_cents(unit_price_cents).map_err(|e| anyhow!(e))?;
-    if discount {
-        if quantity_hundredths != 100 {
-            return Err(anyhow!("A discount's quantity is always 1"));
-        }
-        if unit.is_some() {
-            return Err(anyhow!("A discount has no unit"));
-        }
-        if unit_price_cents == 0 {
-            return Err(anyhow!("A discount must take something off"));
-        }
-    }
-    Ok(ValidBillableItem {
-        date: finance::validate_item_date(&input.date).map_err(|e| anyhow!(e))?,
-        description: finance::validate_description(&input.description).map_err(|e| anyhow!(e))?,
-        quantity_hundredths,
-        unit_price_cents,
-        unit,
-        discount,
-        gst_free: input.gst_free,
-    })
-}
-
-/// Validate a *new* billable item on `project` — `createBillableItem`'s
-/// rules, shared with the lines `createInvoice`/`addInvoiceItems` enter
-/// directly on a draft (`newItems`), so an item is the same whichever way
-/// it was entered: an archived project takes none, and an omitted
-/// `unitPriceCents` on a charge falls back to the project's default rate.
-fn validate_new_billable_item(
-    project: &db::Project,
-    input: &BillableItemInput,
-) -> Result<ValidBillableItem> {
-    if project.archived {
-        return Err(anyhow!(
-            "Project is archived — un-archive it to add billable items"
-        ));
-    }
-    // A discount names its own amount; the project's rate is for charges.
-    let default_price = match input.kind {
-        BillableItemKindType::Charge => project.default_unit_price_cents,
-        BillableItemKindType::Discount => None,
-    };
-    let unit_price_cents =
-        input
-            .unit_price_cents
-            .or(default_price)
-            .ok_or_else(|| match input.kind {
-                BillableItemKindType::Charge => {
-                    anyhow!("Unit price is required — this project has no default rate")
-                }
-                BillableItemKindType::Discount => anyhow!("Give the discount's amount"),
-            })?;
-    validate_billable_item_input(input, unit_price_cents)
-}
-
-/// [`validate_new_billable_item`] for each of an invoice mutation's
-/// `newItems`, naming the line (1-based) in any error.
-fn validate_new_invoice_lines(
-    project: &db::Project,
-    inputs: &[BillableItemInput],
-) -> Result<Vec<ValidBillableItem>> {
-    inputs
-        .iter()
-        .enumerate()
-        .map(|(i, input)| {
-            validate_new_billable_item(project, input)
-                .map_err(|e| anyhow!("New item {}: {e}", i + 1))
-        })
-        .collect()
-}
-
-/// The row to write for a validated new item on `project`.
-fn new_billable_item<'a>(
-    project: &'a db::Project,
-    user_id: &'a str,
-    fields: &'a ValidBillableItem,
-) -> db::NewBillableItem<'a> {
-    db::NewBillableItem {
-        instance_id: &project.instance_id,
-        project_id: &project.id,
-        date: &fields.date,
-        description: &fields.description,
-        quantity_hundredths: fields.quantity_hundredths,
-        unit_price_cents: fields.unit_price_cents,
-        unit: fields.unit.as_deref(),
-        discount: fields.discount,
-        gst_free: fields.gst_free,
-        created_by_user_id: user_id,
-    }
-}
-
 /// `createProject`/`updateProject`'s raw fields, before validation. The
 /// client is checked separately ([`require_project_client`]), since that
 /// needs a read.
@@ -652,7 +300,7 @@ fn validate_project_fields(input: ProjectFieldsInput<'_>) -> Result<db::ProjectF
     Ok(db::ProjectFields {
         client_id: input.client_id.to_string(),
         name: require_project_name(input.name)?,
-        reference: normalize_project_field(input.reference, "reference", MAX_PROJECT_FIELD_LEN)?,
+        reference: normalize_field(input.reference, "reference", MAX_FIELD_LEN)?,
         default_unit_price_cents: input
             .default_unit_price_cents
             .map(finance::validate_unit_price_cents)
@@ -697,17 +345,13 @@ async fn require_project_client<A: App + HasDb + Send + Sync>(
 /// Trim and validate every client field; blank optional strings become
 /// `None` (absent / `REMOVE`d).
 fn validate_client_fields(input: &ClientInput) -> Result<db::ClientFields> {
-    let email = normalize_project_field(input.email.as_deref(), "email", MAX_PROJECT_FIELD_LEN)?
+    let email = normalize_field(input.email.as_deref(), "email", MAX_FIELD_LEN)?
         .map(|e| db::normalize_user_email(&e).map_err(|e| anyhow!(e)))
         .transpose()?;
     Ok(db::ClientFields {
         name: require_project_name(&input.name)?,
-        abn: normalize_project_field(input.abn.as_deref(), "abn", MAX_PROJECT_FIELD_LEN)?,
-        address: normalize_project_field(
-            input.address.as_deref(),
-            "address",
-            MAX_PROJECT_LONG_FIELD_LEN,
-        )?,
+        abn: normalize_field(input.abn.as_deref(), "abn", MAX_FIELD_LEN)?,
+        address: normalize_field(input.address.as_deref(), "address", MAX_LONG_FIELD_LEN)?,
         email,
         payment_terms_days: input
             .payment_terms_days
@@ -736,223 +380,8 @@ async fn require_client_member<A: App + HasDb + Send + Sync>(
     Ok(user.member_record("Client", id, client, |r| &r.instance_id)?)
 }
 
-/// Longest invoice note, in characters — the same bound as a description.
-const MAX_INVOICE_NOTES_LEN: usize = finance::MAX_DESCRIPTION_LEN;
-
-/// Trim an invoice's own `reference` and `notes`; blank means none.
-fn validate_invoice_details(
-    reference: Option<&str>,
-    notes: Option<&str>,
-) -> Result<(Option<String>, Option<String>)> {
-    Ok((
-        normalize_project_field(reference, "reference", MAX_PROJECT_FIELD_LEN)?,
-        normalize_project_field(notes, "notes", MAX_INVOICE_NOTES_LEN)?,
-    ))
-}
-
-/// Longest credit-note reason, in characters.
-const MAX_CREDIT_NOTE_REASON_LEN: usize = 500;
-
 /// Largest receipt `attachExpenseReceipt` accepts.
 const MAX_RECEIPT_BYTES: u64 = 20 * 1024 * 1024;
-
-/// A new payment row, stamped with who recorded it and when.
-fn new_payment(
-    date: &str,
-    amount_cents: i64,
-    note: Option<String>,
-    user_id: &str,
-) -> db::InvoicePayment {
-    db::InvoicePayment {
-        id: crate::dynamodb::new_id(),
-        date: date.to_string(),
-        amount_cents,
-        note,
-        recorded_by_user_id: user_id.to_string(),
-        recorded_at: crate::clock::now_sec(),
-    }
-}
-
-/// Write a finalized invoice's new `payments` list, recomputing `settled_date`
-/// (`finance::ledger::settled_date`) in the same conditional write, and
-/// return the updated invoice. An invoice that was already settled keeps
-/// its `settled_date` if it still is; one newly settled is dated by its latest
-/// payment. `CONFLICT` if it changed since `invoice` was read.
-async fn write_payments<A: App + HasDb + Send + Sync>(
-    app: &A,
-    invoice: db::Invoice,
-    payments: Vec<db::InvoicePayment>,
-) -> Result<Invoice<A>> {
-    let fallback = invoice.settled_date.clone().unwrap_or_default();
-    let settled_date = finance::ledger::settled_date(
-        invoice.total_cents.unwrap_or(0),
-        invoice.credited_cents,
-        &payments,
-        &fallback,
-    )
-    .map(|d| match &invoice.settled_date {
-        Some(existing) => existing.clone(),
-        None => d,
-    })
-    // Settled by credits alone with nothing to date it by.
-    .map(|d| {
-        if d.is_empty() {
-            finance::today_utc()
-        } else {
-            d
-        }
-    });
-    let committed = app
-        .db()
-        .set_invoice_payments(
-            &invoice.id,
-            invoice.version,
-            &payments,
-            settled_date.as_deref(),
-        )
-        .await?;
-    if !committed {
-        return Err(
-            ApiError::conflict("Invoice changed concurrently — reload and try again").into(),
-        );
-    }
-    Ok(Invoice::new(db::Invoice {
-        payments,
-        settled_date,
-        version: invoice.version + 1,
-        updated_at: crate::clock::now_sec(),
-        ..invoice
-    }))
-}
-
-/// Refuse `sendInvoice`/`sendCreditNote` outright when any recipient is on
-/// the suppression list (`crate::suppression`), naming them. Unlike ticket
-/// mail, these recipients are chosen per send, so the caller can simply pick
-/// another address — quietly sending to only some of them would leave
-/// `sentTo` claiming a delivery the user didn't intend.
-async fn refuse_suppressed_recipients<A: HasDb + Sync>(
-    app: &A,
-    to: &[String],
-    cc: &[String],
-    context: &str,
-) -> Result<()> {
-    let all: Vec<String> = to.iter().chain(cc).cloned().collect();
-    let suppressed = suppression::find_suppressed(app, &all, context).await;
-    if suppressed.is_empty() {
-        return Ok(());
-    }
-    Err(ApiError::conflict(format!(
-        "Undeliverable address: {}. Send to a different address.",
-        suppression::describe_all(&suppressed)
-    ))
-    .into())
-}
-
-/// Resolve `sendInvoice`/`sendCreditNote`'s recipients (an empty `to`
-/// means the project's client email) and covering message.
-fn resolve_send_input(
-    input: &SendDocumentInput,
-    client_email: Option<&str>,
-) -> Result<(Vec<String>, Vec<String>, Option<String>)> {
-    let to = if input.to.is_empty() {
-        vec![
-            client_email
-                .ok_or_else(|| {
-                    anyhow!("This project has no client email — add one, or say who to send it to")
-                })?
-                .to_string(),
-        ]
-    } else {
-        input.to.clone()
-    };
-    let (to, cc) = finance::send::normalize_recipients(&to, &input.cc).map_err(|e| anyhow!(e))?;
-    let message =
-        finance::send::validate_message(input.message.as_deref()).map_err(|e| anyhow!(e))?;
-    Ok((to, cc, message))
-}
-
-/// A finalized invoice's frozen snapshot.
-fn invoice_snapshot(invoice: &db::Invoice) -> Result<finance::snapshot::InvoiceSnapshot> {
-    let json = invoice
-        .snapshot
-        .as_deref()
-        .ok_or_else(|| anyhow!("Finalized invoice {} is missing its snapshot", invoice.id))?;
-    serde_json::from_str(json)
-        .map_err(|e| anyhow!("Invoice {} has a corrupt snapshot: {e}", invoice.id))
-}
-
-fn credit_note_snapshot(note: &db::CreditNote) -> Result<finance::snapshot::InvoiceSnapshot> {
-    serde_json::from_str(&note.snapshot)
-        .map_err(|e| anyhow!("Credit note {} has a corrupt snapshot: {e}", note.id))
-}
-
-/// `Invoice-008.pdf`.
-fn invoice_pdf_filename(invoice: &db::Invoice) -> String {
-    let display_number = invoice.display_number.as_deref().unwrap_or("unknown");
-    crate::storage::sanitize_download_filename(&format!("Invoice-{display_number}.pdf"))
-}
-
-/// What a draft invoice's watermarked PDF downloads as — it has no number.
-const DRAFT_INVOICE_PDF_FILENAME: &str = "Invoice-DRAFT.pdf";
-
-/// `Credit-Note-CN-001.pdf`.
-fn credit_note_pdf_filename(note: &db::CreditNote) -> String {
-    crate::storage::sanitize_download_filename(&format!("Credit-Note-{}.pdf", note.display_number))
-}
-
-/// The email address a project's documents go to by default: its client's.
-async fn project_client_email<A: App + HasDb + Send + Sync>(
-    app: &A,
-    project_id: &str,
-) -> Result<Option<String>> {
-    let project = app
-        .db()
-        .get_projects(&[project_id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| ApiError::not_found("Project", project_id))?;
-    Ok(app
-        .db()
-        .get_clients(&[project.client_id.as_str()])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .and_then(|c| c.fields.email))
-}
-
-/// A frozen document's PDF: the cached object at `cached_key` when there is
-/// one, else rendered from `snapshot` and stored at `new_key`. Returns the
-/// key and the bytes; the caller records a newly stored key on its row.
-async fn document_pdf<A: App + HasStorage + Send + Sync>(
-    app: &A,
-    cached_key: Option<&str>,
-    snapshot: &finance::snapshot::InvoiceSnapshot,
-    new_key: &str,
-) -> Result<(String, Vec<u8>)> {
-    if let Some(key) = cached_key {
-        return Ok((key.to_string(), app.storage().get_bytes(key).await?));
-    }
-    let bytes = finance::pdf::render_invoice_pdf(snapshot)?;
-    app.storage()
-        .put_bytes(new_key, &bytes, "application/pdf")
-        .await?;
-    Ok((new_key.to_string(), bytes))
-}
-
-/// The credit-note counterpart of [`require_invoice_member`]: `NOT_FOUND`
-/// for missing and not-yours alike; superusers get no access.
-async fn require_credit_note_member<A: App + HasDb + Send + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<db::CreditNote> {
-    let user = actor(ctx).require_user()?;
-    let note = app.db().get_credit_note_consistent(id).await?;
-    Ok(user.member_record("CreditNote", id, note, |r| &r.instance_id)?)
-}
 
 /// What a re-billed expense's line says by default: the category and
 /// supplier (or a trip's distance), then its own description.
@@ -2229,7 +1658,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
                 "at most {MAX_BROADCAST_TEST_RECIPIENTS} test addresses"
             ));
         }
-        refuse_suppressed_recipients(&*self.app, &to, &[], "sendBroadcastTest").await?;
+        suppression::refuse_suppressed(&*self.app, &to, &[], "sendBroadcastTest").await?;
         for address in &to {
             let msg = broadcast::build_test_message(&valid, &instance.signature, address)?;
             self.app
@@ -5512,7 +4941,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: ID,
         input: UpdateProjectInput,
     ) -> Result<Project<A>> {
-        let project = require_project_member(ctx, &*self.app, id.as_str()).await?;
+        let project = require_project_member(&*self.app, actor(ctx), id.as_str()).await?;
         let instance = self
             .app
             .db()
@@ -5598,9 +5027,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         project_id: ID,
         input: BillableItemInput,
     ) -> Result<BillableItem<A>> {
-        let project = require_project_member(ctx, &*self.app, project_id.as_str()).await?;
+        let project = require_project_member(&*self.app, actor(ctx), project_id.as_str()).await?;
         let user_id = actor(ctx).require_user()?.id;
-        let fields = validate_new_billable_item(&project, &input)?;
+        let fields = validate_new_billable_item(&project, &input.into())?;
         let created = self
             .app
             .db()
@@ -5648,6 +5077,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         } else {
             None
         };
+        let input = items::BillableItemInput::from(input);
         let fields = validate_billable_item_input(
             &input,
             input.unit_price_cents.unwrap_or(item.unit_price_cents),
@@ -5830,48 +5260,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         reference: Option<String>,
         notes: Option<String>,
     ) -> Result<Invoice<A>> {
-        let project = require_project_member(ctx, &*self.app, project_id.as_str()).await?;
-        let user_id = actor(ctx).require_user()?.id;
-        let (reference, notes) = validate_invoice_details(reference.as_deref(), notes.as_deref())?;
-        let ids = validate_new_invoice_item_ids(&item_ids, new_items.len(), &[])?;
-        let new_fields = validate_new_invoice_lines(&project, &new_items)?;
-        let items = fetch_eligible_items(&*self.app, &project.id, &ids).await?;
-
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[project.instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", project.instance_id.as_str()))?;
-        check_invoice_total_within_safe_integer(&items, &new_fields, instance.gst_registered)?;
-
-        let new_rows: Vec<db::NewBillableItem<'_>> = new_fields
-            .iter()
-            .map(|f| new_billable_item(&project, user_id, f))
-            .collect();
-        let created = self
-            .app
-            .db()
-            .create_invoice(&db::NewInvoice {
-                instance_id: &project.instance_id,
-                project_id: &project.id,
-                item_ids: &ids,
-                new_items: &new_rows,
-                created_by_user_id: user_id,
-                brand_id: finance::brand::find(&instance, project.brand_id.as_deref())
-                    .map(|b| b.id.as_str()),
-                reference: reference.as_deref(),
-                notes: notes.as_deref(),
-            })
-            .await?
-            .ok_or_else(|| {
-                ApiError::conflict(
-                    "One or more items changed (deleted or put on another invoice) — reload and try again",
-                )
-            })?;
+        let created = invoices::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            project_id.as_str(),
+            invoices::CreateInvoiceInput {
+                item_ids: item_ids.into_iter().map(|id| id.0).collect(),
+                new_items: new_items.into_iter().map(Into::into).collect(),
+                reference,
+                notes,
+            },
+        )
+        .await?;
         Ok(Invoice::new(created))
     }
 
@@ -5887,36 +5287,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         reference: Option<String>,
         notes: Option<String>,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        if invoice.status != db::InvoiceStatus::Draft {
-            return Err(ApiError::conflict(
-                "Invoice is finalized — its details can no longer change",
-            )
-            .into());
-        }
-        let (reference, notes) = validate_invoice_details(reference.as_deref(), notes.as_deref())?;
-        let written = self
-            .app
-            .db()
-            .update_invoice_details(
-                &invoice.id,
-                invoice.version,
-                reference.as_deref(),
-                notes.as_deref(),
-            )
-            .await?;
-        if !written {
-            return Err(
-                ApiError::conflict("Invoice changed concurrently — reload and try again").into(),
-            );
-        }
-        Ok(Invoice::new(db::Invoice {
-            reference,
-            notes,
-            version: invoice.version + 1,
-            updated_at: crate::clock::now_sec(),
-            ..invoice
-        }))
+        let invoice = invoices::update_details(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            reference.as_deref(),
+            notes.as_deref(),
+        )
+        .await?;
+        Ok(Invoice::new(invoice))
     }
 
     /// Add to a draft invoice — the project's unbilled items (`itemIds`),
@@ -5933,91 +5312,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         #[graphql(default)] item_ids: Vec<ID>,
         #[graphql(default)] new_items: Vec<BillableItemInput>,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        let user_id = actor(ctx).require_user()?.id;
-        if invoice.status != db::InvoiceStatus::Draft {
-            return Err(
-                ApiError::conflict("Invoice is finalized and can no longer be edited").into(),
-            );
-        }
-        let new_ids = validate_new_invoice_item_ids(&item_ids, new_items.len(), &invoice.item_ids)?;
-        // Only `newItems` needs the project: its archived flag and default
-        // rate.
-        let project = if new_items.is_empty() {
-            None
-        } else {
-            Some(
-                self.app
-                    .db()
-                    .get_projects(&[invoice.project_id.as_str()])
-                    .await?
-                    .into_iter()
-                    .next()
-                    .flatten()
-                    .ok_or_else(|| ApiError::not_found("Project", invoice.project_id.as_str()))?,
-            )
-        };
-        let new_fields = match &project {
-            Some(project) => validate_new_invoice_lines(project, &new_items)?,
-            None => vec![],
-        };
-        let attached_items =
-            fetch_eligible_items(&*self.app, &invoice.project_id, &new_ids).await?;
-
-        let existing_items: Vec<db::BillableItem> = if invoice.item_ids.is_empty() {
-            vec![]
-        } else {
-            self.app
-                .db()
-                .get_billable_items(&invoice.item_ids)
-                .await?
-                .into_iter()
-                .flatten()
-                .collect()
-        };
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[invoice.instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", invoice.instance_id.as_str()))?;
-        let mut all_items = existing_items;
-        all_items.extend(attached_items);
-        check_invoice_total_within_safe_integer(&all_items, &new_fields, instance.gst_registered)?;
-
-        let new_rows: Vec<db::NewBillableItem<'_>> = match &project {
-            Some(project) => new_fields
-                .iter()
-                .map(|f| new_billable_item(project, user_id, f))
-                .collect(),
-            None => vec![],
-        };
-        let created = self
-            .app
-            .db()
-            .add_invoice_items(
-                &invoice.id,
-                &invoice.project_id,
-                &new_ids,
-                &new_rows,
-                invoice.version,
-            )
-            .await?
-            .ok_or_else(|| {
-                ApiError::conflict("Invoice changed concurrently — reload and try again")
-            })?;
-        let mut item_ids_result = invoice.item_ids.clone();
-        item_ids_result.extend(new_ids);
-        item_ids_result.extend(created.into_iter().map(|item| item.id));
-        Ok(Invoice::new(db::Invoice {
-            item_ids: item_ids_result,
-            version: invoice.version + 1,
-            updated_at: crate::clock::now_sec(),
-            ..invoice
-        }))
+        let item_ids: Vec<String> = item_ids.into_iter().map(|id| id.0).collect();
+        let new_items: Vec<items::BillableItemInput> =
+            new_items.into_iter().map(Into::into).collect();
+        let invoice = invoices::add_items(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            &item_ids,
+            &new_items,
+        )
+        .await?;
+        Ok(Invoice::new(invoice))
     }
 
     /// Remove items from a draft invoice, in one transaction
@@ -6031,35 +5337,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         invoice_id: ID,
         item_ids: Vec<ID>,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        if invoice.status != db::InvoiceStatus::Draft {
-            return Err(
-                ApiError::conflict("Invoice is finalized and can no longer be edited").into(),
-            );
-        }
-        let remove_ids = validate_remove_invoice_item_ids(&item_ids, &invoice.item_ids)?;
-        let committed = self
-            .app
-            .db()
-            .remove_invoice_items(&invoice.id, &remove_ids, invoice.version)
-            .await?;
-        if !committed {
-            return Err(
-                ApiError::conflict("Invoice changed concurrently — reload and try again").into(),
-            );
-        }
-        let item_ids_result: Vec<String> = invoice
-            .item_ids
-            .iter()
-            .filter(|id| !remove_ids.contains(id))
-            .cloned()
-            .collect();
-        Ok(Invoice::new(db::Invoice {
-            item_ids: item_ids_result,
-            version: invoice.version + 1,
-            updated_at: crate::clock::now_sec(),
-            ..invoice
-        }))
+        let item_ids: Vec<String> = item_ids.into_iter().map(|id| id.0).collect();
+        let invoice = invoices::remove_items(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            &item_ids,
+        )
+        .await?;
+        Ok(Invoice::new(invoice))
     }
 
     /// Delete a draft invoice, returning its id. Draft only — a `Delete` on
@@ -6067,21 +5353,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// transaction (`db::Handler::delete_invoice`) conditioned on the
     /// `version` this resolver just read.
     async fn delete_invoice(&self, ctx: &Context<'_>, invoice_id: ID) -> Result<ID> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        if invoice.status != db::InvoiceStatus::Draft {
-            return Err(ApiError::conflict("Only a draft invoice can be deleted").into());
-        }
-        let committed = self
-            .app
-            .db()
-            .delete_invoice(&invoice.id, &invoice.item_ids, invoice.version)
-            .await?;
-        if !committed {
-            return Err(
-                ApiError::conflict("Invoice changed concurrently — reload and try again").into(),
-            );
-        }
-        Ok(ID(invoice.id))
+        let id = invoices::delete(&*self.app, actor(ctx).writer()?, invoice_id.as_str()).await?;
+        Ok(ID(id))
     }
 
     /// Finalize a draft invoice — CLAUDE.md's "finalize algorithm", steps
@@ -6120,178 +5393,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         number: Option<i32>,
         due_date: Option<String>,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        let user_id = actor(ctx).require_user()?.id;
-        let explicit_number = explicit_number(ctx, &invoice.instance_id, number, "an invoice")?;
-        if invoice.status != db::InvoiceStatus::Draft {
-            return Err(ApiError::conflict("Invoice is already finalized").into());
-        }
-        if invoice.item_ids.is_empty() {
-            return Err(anyhow!("Add at least one item before finalizing"));
-        }
-        let issue_date = finance::validate_item_date(&issue_date).map_err(|e| anyhow!(e))?;
-
-        // Step 2: a consistent BatchGetItem, verifying every item still
-        // points back at this invoice — closes the race between this
-        // resolver's own (consistent) invoice read and a concurrent detach.
-        let fetched = self
-            .app
-            .db()
-            .get_billable_items_consistent(&invoice.item_ids)
-            .await?;
-        let mut resolved_items = Vec::with_capacity(invoice.item_ids.len());
-        for (id, item) in invoice.item_ids.iter().zip(fetched) {
-            let item = item.ok_or_else(|| {
-                ApiError::conflict(format!(
-                    "Billable item {id} is missing — reload and try again"
-                ))
-            })?;
-            if item.invoice_id.as_deref() != Some(invoice.id.as_str()) {
-                return Err(ApiError::conflict(
-                    "Invoice changed concurrently — reload and try again",
-                )
-                .into());
-            }
-            resolved_items.push(item);
-        }
-
-        // Step 3: instance + project + client, requiring business_name.
-        let (instance, project, client) = load_invoice_parties(&*self.app, &invoice).await?;
-        if instance
-            .business_name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err(anyhow!("Complete the finance settings first"));
-        }
-
-        let due_date = match due_date.as_deref() {
-            Some(d) => finance::validate_item_date(d).map_err(|e| anyhow!(e))?,
-            None => finance::add_days(&issue_date, client.payment_terms_days(&instance))
-                .map_err(|e| anyhow!(e))?,
-        };
-        if due_date < issue_date {
-            return Err(anyhow!("The due date can't be before the issue date"));
-        }
-        let source = finance::snapshot::SnapshotSource {
-            instance: &instance,
-            client: &client,
-            project: &project,
-            reference: invoice.reference.as_deref(),
-            notes: invoice.notes.as_deref(),
-            items: &resolved_items,
-        };
-        // Before a number is spent on it.
-        finance::snapshot::check_discounts(&finance::snapshot::build_snapshot(
-            &source, None, None, None,
-        ))
-        .map_err(|e| anyhow!(e))?;
-
-        // Step 4: allocate the number — the counter's next, or the caller's
-        // explicit choice.
-        let number = match explicit_number {
-            None => {
-                let n = self
-                    .app
-                    .db()
-                    .increment_invoice_counter(&invoice.instance_id)
-                    .await?;
-                u32::try_from(n).unwrap_or(u32::MAX)
-            }
-            Some(n) => {
-                if self
-                    .app
-                    .db()
-                    .invoice_number_used(&invoice.instance_id, n)
-                    .await?
-                {
-                    return Err(invoice_number_used(n).into());
-                }
-                // Forward-only, so a no-op for a number at or below the
-                // counter; above it, keeps the automatic sequence clear of `n`.
-                self.app
-                    .db()
-                    .set_last_invoice_number(&invoice.instance_id, u64::from(n))
-                    .await?;
-                n
-            }
-        };
-
-        // Step 5: build the snapshot.
-        let snapshot = finance::snapshot::build_snapshot(
-            &source,
-            Some(number),
-            Some(&issue_date),
-            Some(&due_date),
-        );
-        let display_number = snapshot.display_number.clone().unwrap_or_default();
-        finance::validate_total_within_safe_integer(snapshot.total_cents)
-            .map_err(|e| anyhow!(e))?;
-        let snapshot_json = serde_json::to_string(&snapshot)
-            .map_err(|e| anyhow!("Failed to serialize invoice snapshot: {e}"))?;
-        // Stamped on the row with the snapshot: the brand it was built with.
-        let brand_id =
-            finance::brand::find(&instance, project.brand_id.as_deref()).map(|b| b.id.clone());
-
-        // Step 6: the conditional write, with the number's reservation. A
-        // failure here leaves a counter-allocated `number` unused — a gap,
-        // never a duplicate (see `SCHEMA.md`'s "Known issues"); an explicit
-        // one is simply still free, so a retry can claim it.
-        let committed = self
-            .app
-            .db()
-            .finalize_invoice(
-                &invoice.instance_id,
-                &invoice.id,
-                invoice.version,
-                &db::FinalizeInvoice {
-                    number,
-                    display_number: &display_number,
-                    issue_date: &issue_date,
-                    due_date: &due_date,
-                    snapshot_json: &snapshot_json,
-                    total_cents: snapshot.total_cents,
-                    gst_cents: snapshot.gst_cents,
-                    finalized_by_user_id: user_id,
-                    brand_id: brand_id.as_deref(),
-                },
-            )
-            .await?;
-        if !committed {
-            // Either condition can fail; say which, when it's the number.
-            if self
-                .app
-                .db()
-                .invoice_number_used(&invoice.instance_id, number)
-                .await?
-            {
-                return Err(invoice_number_used(number).into());
-            }
-            return Err(
-                ApiError::conflict("Invoice changed concurrently — reload and try again").into(),
-            );
-        }
-
-        let now = crate::clock::now_sec();
-        Ok(Invoice::new(db::Invoice {
-            status: db::InvoiceStatus::Finalized,
-            version: invoice.version + 1,
-            list_key: db::issued_list_key(&issue_date, number),
-            number: Some(number),
-            display_number: Some(display_number),
-            issue_date: Some(issue_date),
-            due_date: Some(due_date),
-            snapshot: Some(snapshot_json),
-            total_cents: Some(snapshot.total_cents),
-            gst_cents: Some(snapshot.gst_cents),
-            finalized_at: Some(now),
-            finalized_by_user_id: Some(user_id.to_string()),
-            updated_at: now,
-            brand_id,
-            ..invoice
-        }))
+        let invoice = invoices::finalize(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            invoices::FinalizeInvoiceInput {
+                issue_date,
+                number,
+                due_date,
+            },
+        )
+        .await?;
+        Ok(Invoice::new(invoice))
     }
 
     /// Mark a finalized invoice paid in full on `paidDate` — a shortcut for
@@ -6305,25 +5418,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         invoice_id: ID,
         paid_date: Option<String>,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        let user_id = require_user_id(ctx)?;
-        if invoice.status != db::InvoiceStatus::Finalized {
-            return Err(ApiError::conflict("Only a finalized invoice can be marked paid").into());
-        }
-        let payments = match &paid_date {
-            Some(d) => {
-                let date = finance::validate_item_date(d).map_err(|e| anyhow!(e))?;
-                let balance = invoice.balance_cents();
-                if balance <= 0 {
-                    return Err(ApiError::conflict("Invoice is already paid").into());
-                }
-                let mut payments = invoice.payments.clone();
-                payments.push(new_payment(&date, balance, None, &user_id));
-                payments
-            }
-            None => Vec::new(),
-        };
-        write_payments(&*self.app, invoice, payments).await
+        let invoice = payments::set_paid(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            paid_date.as_deref(),
+        )
+        .await?;
+        Ok(Invoice::new(invoice))
     }
 
     /// Record a payment received against a finalized invoice: `amountCents`
@@ -6337,36 +5439,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         invoice_id: ID,
         input: RecordPaymentInput,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        let user_id = require_user_id(ctx)?;
-        if invoice.status != db::InvoiceStatus::Finalized {
-            return Err(ApiError::conflict("Only a finalized invoice can take payments").into());
-        }
-        let date = finance::validate_item_date(&input.date).map_err(|e| anyhow!(e))?;
-        let note = finance::ledger::validate_payment_note(input.note.as_deref())
-            .map_err(|e| anyhow!(e))?;
-        let balance = invoice.balance_cents();
-        if balance <= 0 {
-            return Err(ApiError::conflict("Invoice is already paid").into());
-        }
-        if input.amount_cents <= 0 {
-            return Err(anyhow!("Amount must be greater than zero"));
-        }
-        if input.amount_cents > balance {
-            return Err(anyhow!(
-                "Amount is more than the {} still owing",
-                finance::money::format_cents(balance)
-            ));
-        }
-        if invoice.payments.len() >= finance::ledger::MAX_PAYMENTS_PER_INVOICE {
-            return Err(anyhow!(
-                "An invoice can have at most {} payments",
-                finance::ledger::MAX_PAYMENTS_PER_INVOICE
-            ));
-        }
-        let mut payments = invoice.payments.clone();
-        payments.push(new_payment(&date, input.amount_cents, note, &user_id));
-        write_payments(&*self.app, invoice, payments).await
+        let invoice = payments::record(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            input.into(),
+        )
+        .await?;
+        Ok(Invoice::new(invoice))
     }
 
     /// Remove one recorded payment (a mistake, a bounced transfer). The
@@ -6378,17 +5458,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         invoice_id: ID,
         payment_id: ID,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        if !invoice.payments.iter().any(|p| p.id == payment_id.as_str()) {
-            return Err(ApiError::not_found("Payment", payment_id.as_str()).into());
-        }
-        let payments = invoice
-            .payments
-            .iter()
-            .filter(|p| p.id != payment_id.as_str())
-            .cloned()
-            .collect();
-        write_payments(&*self.app, invoice, payments).await
+        let invoice = payments::delete(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            payment_id.as_str(),
+        )
+        .await?;
+        Ok(Invoice::new(invoice))
     }
 
     /// **Sends email.** Mail a finalized invoice to the client with its PDF
@@ -6405,53 +5482,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         invoice_id: ID,
         #[graphql(default)] input: SendDocumentInput,
     ) -> Result<Invoice<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        if invoice.status != db::InvoiceStatus::Finalized {
-            return Err(ApiError::conflict("Only a finalized invoice can be sent").into());
-        }
-        let client_email = project_client_email(&*self.app, &invoice.project_id).await?;
-        let (to, cc, message) = resolve_send_input(&input, client_email.as_deref())?;
-        refuse_suppressed_recipients(&*self.app, &to, &cc, "sendInvoice").await?;
-        let snapshot = invoice_snapshot(&invoice)?;
-        let filename = invoice_pdf_filename(&invoice);
-        let (key, bytes) = document_pdf(
+        let invoice = documents::send_invoice(
             &*self.app,
-            invoice.pdf_s3_key.as_deref(),
-            &snapshot,
-            &format!("invoices/{}/{}/{filename}", invoice.instance_id, invoice.id),
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            input.into(),
         )
         .await?;
-        if invoice.pdf_s3_key.is_none() {
-            self.app.db().set_invoice_pdf_key(&invoice.id, &key).await?;
-        }
-        let built = finance::send::build(
-            &snapshot,
-            invoice.balance_cents(),
-            &bytes,
-            &filename,
-            &to,
-            &cc,
-            message.as_deref(),
-        )?;
-        self.app
-            .mail()
-            .send_raw(&built.raw, &built.to, &built.cc)
-            .await
-            .map_err(|e| anyhow!("Sending the invoice failed: {e}"))?;
-        let now = crate::clock::now_sec();
-        let mut sent_to = to.clone();
-        sent_to.extend(cc);
-        self.app
-            .db()
-            .set_invoice_sent(&invoice.id, now, &sent_to)
-            .await?;
-        info!(invoice_id = %invoice.id, "sent invoice");
-        Ok(Invoice::new(db::Invoice {
-            sent_at: Some(now),
-            sent_to,
-            pdf_s3_key: Some(key),
-            ..invoice
-        }))
+        Ok(Invoice::new(invoice))
     }
 
     /// Download an invoice's PDF: a presigned URL with
@@ -6474,47 +5512,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// so two callers racing the first render each store a correct PDF of
     /// the same invoice — see `finance::pdf`'s doc comment.
     async fn download_invoice_pdf(&self, ctx: &Context<'_>, invoice_id: ID) -> Result<String> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        if invoice.status == db::InvoiceStatus::Draft {
-            let snapshot = draft_invoice_snapshot(&*self.app, &invoice).await?;
-            let bytes = finance::pdf::render_draft_invoice_pdf(&snapshot)?;
-            let filename = DRAFT_INVOICE_PDF_FILENAME;
-            let key = format!(
-                "invoice-drafts/{}/{}/{}/{filename}",
-                invoice.instance_id,
-                invoice.id,
-                nanoid::nanoid!()
-            );
-            self.app
-                .storage()
-                .put_bytes(&key, &bytes, "application/pdf")
-                .await?;
-            return self
-                .app
-                .storage()
-                .presign_get_download(&key, filename)
-                .await;
-        }
-        let filename = invoice_pdf_filename(&invoice);
-        let key = match invoice.pdf_s3_key.clone() {
-            Some(key) => key,
-            None => {
-                let snapshot = invoice_snapshot(&invoice)?;
-                let (key, _) = document_pdf(
-                    &*self.app,
-                    None,
-                    &snapshot,
-                    &format!("invoices/{}/{}/{filename}", invoice.instance_id, invoice.id),
-                )
-                .await?;
-                self.app.db().set_invoice_pdf_key(&invoice.id, &key).await?;
-                key
-            }
-        };
-        self.app
-            .storage()
-            .presign_get_download(&key, &filename)
-            .await
+        documents::download_invoice_pdf(&*self.app, actor(ctx), invoice_id.as_str()).await
     }
 
     /// The tax-year workbook for a sole trader's accountant: one financial
@@ -6540,7 +5538,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         #[graphql(default_with = "ReportBasisType::Cash")] basis: ReportBasisType,
     ) -> Result<String> {
         let app = &*self.app;
-        let instance = require_finance_instance(app, &instance_id).await?;
+        let instance = require_finance_instance(app, instance_id.as_str()).await?;
         let year = finance::tax_year::FinancialYear::new(financial_year).map_err(|e| anyhow!(e))?;
         let invoices = app
             .db()
@@ -6611,182 +5609,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         invoice_id: ID,
         input: CreditNoteInput,
     ) -> Result<CreditNote<A>> {
-        let invoice = require_invoice_member(ctx, &*self.app, invoice_id.as_str()).await?;
-        let user_id = require_user_id(ctx)?;
-        if invoice.status != db::InvoiceStatus::Finalized {
-            return Err(
-                ApiError::conflict("A credit note can only adjust a finalized invoice").into(),
-            );
-        }
-        let issue_date = finance::validate_item_date(&input.issue_date).map_err(|e| anyhow!(e))?;
-        if invoice
-            .issue_date
-            .as_deref()
-            .is_some_and(|d| issue_date.as_str() < d)
-        {
-            return Err(anyhow!(
-                "A credit note can't be dated before the invoice it adjusts"
-            ));
-        }
-        let reason = input.reason.trim().to_string();
-        if reason.is_empty() {
-            return Err(anyhow!("Give a reason for the credit note"));
-        }
-        if reason.chars().count() > MAX_CREDIT_NOTE_REASON_LEN {
-            return Err(anyhow!(
-                "Reason cannot be longer than {MAX_CREDIT_NOTE_REASON_LEN} characters"
-            ));
-        }
-        let invoice_snap = invoice_snapshot(&invoice)?;
-        let lines = match &input.lines {
-            None => {
-                if invoice.credited_cents > 0 {
-                    return Err(anyhow!(
-                        "This invoice already has a credit note — list the lines to credit"
-                    ));
-                }
-                finance::snapshot::full_credit_lines(&invoice_snap)
-            }
-            Some(lines) => {
-                if lines.is_empty() || lines.len() > MAX_INVOICE_ITEMS {
-                    return Err(anyhow!(
-                        "A credit note needs between 1 and {MAX_INVOICE_ITEMS} lines"
-                    ));
-                }
-                lines
-                    .iter()
-                    .map(|l| {
-                        if l.amount_cents <= 0 {
-                            return Err(anyhow!("Each line's amount must be greater than zero"));
-                        }
-                        finance::validate_unit_price_cents(l.amount_cents)
-                            .map_err(|e| anyhow!(e))?;
-                        Ok(finance::snapshot::CreditLine {
-                            description: finance::validate_description(&l.description)
-                                .map_err(|e| anyhow!(e))?,
-                            amount_cents: l.amount_cents,
-                            gst_free: l.gst_free,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            }
-        };
-        // Check the total against what's left before spending a number on it.
-        let explicit_number =
-            explicit_number(ctx, &invoice.instance_id, input.number, "a credit note")?;
-        let trial = finance::snapshot::build_credit_note_snapshot(
-            &invoice_snap,
-            "",
-            &issue_date,
-            &reason,
-            &lines,
-        );
-        let creditable = invoice.total_cents.unwrap_or(0) - invoice.credited_cents;
-        if trial.total_cents > creditable {
-            return Err(anyhow!(
-                "That credits {} but only {} of this invoice is left to credit",
-                finance::money::format_cents(trial.total_cents),
-                finance::money::format_cents(creditable.max(0))
-            ));
-        }
-
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[invoice.instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", invoice.instance_id.as_str()))?;
-
-        // The counter's next, or the owner's explicit choice — the same
-        // rules as `finalizeInvoice(number:)`.
-        let number = match explicit_number {
-            None => {
-                let n = self
-                    .app
-                    .db()
-                    .increment_credit_note_counter(&invoice.instance_id)
-                    .await?;
-                u32::try_from(n).unwrap_or(u32::MAX)
-            }
-            Some(n) => {
-                if self
-                    .app
-                    .db()
-                    .credit_note_number_used(&invoice.instance_id, n)
-                    .await?
-                {
-                    return Err(credit_note_number_used(n).into());
-                }
-                self.app
-                    .db()
-                    .set_last_credit_note_number(&invoice.instance_id, u64::from(n))
-                    .await?;
-                n
-            }
-        };
-        let display_number = instance.number_format.credit_note(number);
-        let snapshot = finance::snapshot::build_credit_note_snapshot(
-            &invoice_snap,
-            &display_number,
-            &issue_date,
-            &reason,
-            &lines,
-        );
-        let note = db::CreditNote {
-            id: crate::dynamodb::new_id(),
-            instance_id: invoice.instance_id.clone(),
-            invoice_id: invoice.id.clone(),
-            project_id: invoice.project_id.clone(),
-            number,
-            display_number,
-            issue_date: issue_date.clone(),
-            list_key: db::issued_list_key(&issue_date, number),
-            reason,
-            snapshot: serde_json::to_string(&snapshot)
-                .map_err(|e| anyhow!("Failed to serialize credit note snapshot: {e}"))?,
-            subtotal_cents: snapshot.subtotal_cents,
-            gst_cents: snapshot.gst_cents,
-            total_cents: snapshot.total_cents,
-            created_by_user_id: user_id,
-            created_at: crate::clock::now_sec(),
-            pdf_s3_key: None,
-            sent_at: None,
-            sent_to: Vec::new(),
-            brand_id: invoice.brand_id.clone(),
-        };
-        let settled = if invoice.settled_date.is_none() {
-            finance::ledger::settled_date(
-                invoice.total_cents.unwrap_or(0),
-                invoice.credited_cents + note.total_cents,
-                &invoice.payments,
-                &issue_date,
-            )
-        } else {
-            None
-        };
-        let committed = self
-            .app
-            .db()
-            .create_credit_note(&note, invoice.version, settled.as_deref())
-            .await?;
-        if !committed {
-            // A counter-allocated number is now a gap, never a duplicate —
-            // like an invoice number lost to a failed finalize.
-            if self
-                .app
-                .db()
-                .credit_note_number_used(&invoice.instance_id, number)
-                .await?
-            {
-                return Err(credit_note_number_used(number).into());
-            }
-            return Err(
-                ApiError::conflict("Invoice changed concurrently — reload and try again").into(),
-            );
-        }
+        let note = credit_notes::issue(
+            &*self.app,
+            actor(ctx).writer()?,
+            invoice_id.as_str(),
+            input.into(),
+        )
+        .await?;
         Ok(CreditNote::new(note))
     }
 
@@ -6797,30 +5626,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         ctx: &Context<'_>,
         credit_note_id: ID,
     ) -> Result<String> {
-        let note = require_credit_note_member(ctx, &*self.app, credit_note_id.as_str()).await?;
-        let filename = credit_note_pdf_filename(&note);
-        let key = match note.pdf_s3_key.clone() {
-            Some(key) => key,
-            None => {
-                let snapshot = credit_note_snapshot(&note)?;
-                let (key, _) = document_pdf(
-                    &*self.app,
-                    None,
-                    &snapshot,
-                    &format!("credit-notes/{}/{}/{filename}", note.instance_id, note.id),
-                )
-                .await?;
-                self.app
-                    .db()
-                    .set_credit_note_pdf_key(&note.id, &key)
-                    .await?;
-                key
-            }
-        };
-        self.app
-            .storage()
-            .presign_get_download(&key, &filename)
-            .await
+        documents::download_credit_note_pdf(&*self.app, actor(ctx), credit_note_id.as_str()).await
     }
 
     /// **Sends email.** `sendInvoice` for a credit note: mails it with its
@@ -6831,52 +5637,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         credit_note_id: ID,
         #[graphql(default)] input: SendDocumentInput,
     ) -> Result<CreditNote<A>> {
-        let note = require_credit_note_member(ctx, &*self.app, credit_note_id.as_str()).await?;
-        let client_email = project_client_email(&*self.app, &note.project_id).await?;
-        let (to, cc, message) = resolve_send_input(&input, client_email.as_deref())?;
-        refuse_suppressed_recipients(&*self.app, &to, &cc, "sendCreditNote").await?;
-        let snapshot = credit_note_snapshot(&note)?;
-        let filename = credit_note_pdf_filename(&note);
-        let (key, bytes) = document_pdf(
+        let note = documents::send_credit_note(
             &*self.app,
-            note.pdf_s3_key.as_deref(),
-            &snapshot,
-            &format!("credit-notes/{}/{}/{filename}", note.instance_id, note.id),
+            actor(ctx).writer()?,
+            credit_note_id.as_str(),
+            input.into(),
         )
         .await?;
-        if note.pdf_s3_key.is_none() {
-            self.app
-                .db()
-                .set_credit_note_pdf_key(&note.id, &key)
-                .await?;
-        }
-        let built = finance::send::build(
-            &snapshot,
-            0,
-            &bytes,
-            &filename,
-            &to,
-            &cc,
-            message.as_deref(),
-        )?;
-        self.app
-            .mail()
-            .send_raw(&built.raw, &built.to, &built.cc)
-            .await
-            .map_err(|e| anyhow!("Sending the credit note failed: {e}"))?;
-        let now = crate::clock::now_sec();
-        let mut sent_to = to.clone();
-        sent_to.extend(cc);
-        self.app
-            .db()
-            .set_credit_note_sent(&note.id, now, &sent_to)
-            .await?;
-        Ok(CreditNote::new(db::CreditNote {
-            sent_at: Some(now),
-            sent_to,
-            pdf_s3_key: Some(key),
-            ..note
-        }))
+        Ok(CreditNote::new(note))
     }
 
     /// Re-bill an expense to its project's client: create an UNBILLED

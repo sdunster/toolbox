@@ -1,6 +1,8 @@
 //! Finance domain logic that doesn't belong to any one storage backend or
 //! GraphQL resolver — see CLAUDE.md's "Finance" house rule.
 //!
+//! - [`service`]: the operations themselves — who may do what, and what it
+//!   does. Everything else here is what they are built from.
 //! - [`money`]: quantity/cents parsing, formatting, line amounts and GST.
 //! - [`snapshot`]: the frozen `InvoiceSnapshot` shape and `build_snapshot`,
 //!   the one function that produces both a finalized invoice's frozen
@@ -29,6 +31,7 @@ pub mod money;
 pub mod pdf;
 pub mod report;
 pub mod send;
+pub mod service;
 pub mod snapshot;
 pub mod tax_year;
 pub mod vehicle;
