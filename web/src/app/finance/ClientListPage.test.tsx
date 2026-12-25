@@ -148,4 +148,42 @@ describe("ClientListPage", () => {
     );
     expect(await screen.findByText("Archived")).toBeInTheDocument();
   });
+
+  it("asks for the list again after a create, leaving an open edit alone", async () => {
+    let asked = 0;
+    server.use(
+      relayEndpoint.query("ClientListPageQuery", () => {
+        asked += 1;
+        return HttpResponse.json({
+          data: {
+            clients:
+              asked === 1
+                ? [retail]
+                : [
+                    retail,
+                    { ...retail, id: "client-2", name: "Zed", projects: [] },
+                  ],
+          },
+        });
+      }),
+      relayEndpoint.mutation("ClientListPageCreateMutation", () =>
+        HttpResponse.json({
+          data: { createClient: { __typename: "Client", id: "client-2" } },
+        }),
+      ),
+    );
+    const user = UserEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    const [editing, creating] = screen.getAllByLabelText("Client name");
+    await user.type(editing, " (Sydney)");
+    await user.type(creating, "Zed");
+    await user.click(screen.getByRole("button", { name: "Create client" }));
+
+    expect(await screen.findByText("Zed")).toBeInTheDocument();
+    expect(asked).toBe(2);
+    expect(screen.getAllByLabelText("Client name")[0]).toHaveValue(
+      "Fictional Retail Pty Ltd (Sydney)",
+    );
+  });
 });

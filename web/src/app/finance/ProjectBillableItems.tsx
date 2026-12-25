@@ -6,6 +6,7 @@ import type { ProjectBillableItemsQuery } from "./__generated__/ProjectBillableI
 import type { ProjectBillableItemsCreateMutation } from "./__generated__/ProjectBillableItemsCreateMutation.graphql";
 import type { ProjectBillableItemsCreateInvoiceMutation } from "./__generated__/ProjectBillableItemsCreateInvoiceMutation.graphql";
 import type { ProjectBillableItemsNewInvoiceMutation } from "./__generated__/ProjectBillableItemsNewInvoiceMutation.graphql";
+import { useRefresh } from "../../components/useRefresh";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -28,7 +29,7 @@ function Items({
   instanceId,
   projectId,
   currency,
-  refreshKey,
+  fetchKey,
   selectedIds,
   onToggleSelect,
   onItemDeleted,
@@ -37,7 +38,7 @@ function Items({
   instanceId: string;
   projectId: string;
   currency: string;
-  refreshKey: number;
+  fetchKey: number;
   selectedIds: ReadonlySet<string>;
   onToggleSelect: (id: string) => void;
   onItemDeleted: (id: string) => void;
@@ -55,7 +56,7 @@ function Items({
       editable
       currency={currency}
       emptyMessage="No billable items on this project yet."
-      refreshKey={refreshKey}
+      fetchKey={fetchKey}
       selectable
       selectedIds={selectedIds}
       onToggleSelect={onToggleSelect}
@@ -298,7 +299,7 @@ export function ProjectBillableItems({
   /** The project's default rate as typed, or "" for none. */
   defaultPrice?: string;
 }) {
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [fetchKey, refresh] = useRefresh();
   const [showNewInvoice, setShowNewInvoice] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   // The ids `Items` currently renders with an unbilled checkbox — reported
@@ -361,7 +362,7 @@ export function ProjectBillableItems({
             instanceId={instanceId}
             projectId={projectId}
             currency={currency}
-            refreshKey={refreshKey}
+            fetchKey={fetchKey}
             selectedIds={selectedIds}
             onToggleSelect={toggleSelect}
             onItemDeleted={handleItemDeleted}
@@ -402,7 +403,7 @@ export function ProjectBillableItems({
             projectId={projectId}
             currency={currency}
             defaultPrice={defaultPrice}
-            onCreated={() => setRefreshKey((k) => k + 1)}
+            onCreated={refresh}
           />
         </div>
       )}

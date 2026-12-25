@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useTransition } from "react";
-import { graphql, usePaginationFragment } from "react-relay";
+import { useEffect, useMemo } from "react";
+import { graphql } from "react-relay";
 import type { BillableItemList_query$key } from "./__generated__/BillableItemList_query.graphql";
 import type {
   BillableItemFilterType,
   BillableItemListPaginationQuery,
 } from "./__generated__/BillableItemListPaginationQuery.graphql";
+import { useFilteredPagination } from "../../components/useFilteredPagination";
 import { Button } from "../../components/ui/Button";
 import { BillableItemHeader, BillableItemRow } from "./BillableItemRow";
 
@@ -44,12 +45,9 @@ const billableItemListFragment = graphql`
  * project column) or one project's section (with Edit/Delete instead).
  * Newest date first, "Load more" at the bottom.
  *
- * Like `TicketList`, this owns refetching: the parent's query runs once per
- * mount, and a new `filter` — or a bumped `refreshKey`, after the parent
- * adds an item — refetches through this fragment's own `refetch` inside a
- * transition, so the current rows stay (dimmed) instead of flashing a
- * Suspense fallback. A refetch deliberately goes back to the first page:
- * that's where a new or re-dated item lands in date order.
+ * A new `filter` — or `fetchKey`, after the parent adds an item — goes back to
+ * the first page, where a new or re-dated item lands in date order: see
+ * `useFilteredPagination`.
  *
  * `onItemDeleted`/`onVisibleUnbilledIdsChange` exist for the project page's
  * "create invoice from selected" flow: a parent tracking a selection by id
@@ -64,7 +62,7 @@ export function BillableItemList({
   editable,
   currency,
   emptyMessage,
-  refreshKey = 0,
+  fetchKey,
   selectable = false,
   selectedIds,
   onToggleSelect,
@@ -77,7 +75,7 @@ export function BillableItemList({
   editable: boolean;
   currency: string;
   emptyMessage: string;
-  refreshKey?: number;
+  fetchKey?: number;
   /** Threaded straight through to {@link BillableItemRow} — see its doc
    * comment. Only the project page's own list passes these. */
   selectable?: boolean;
@@ -86,32 +84,11 @@ export function BillableItemList({
   onItemDeleted?: (id: string) => void;
   onVisibleUnbilledIdsChange?: (ids: readonly string[]) => void;
 }) {
-  const { data, loadNext, hasNext, isLoadingNext, refetch } =
-    usePaginationFragment<
+  const { data, loadNext, hasNext, isLoadingNext, isRefetching, refresh } =
+    useFilteredPagination<
       BillableItemListPaginationQuery,
       BillableItemList_query$key
-    >(billableItemListFragment, query);
-  const [isRefetching, startTransition] = useTransition();
-
-  function refresh(nextFilter: BillableItemFilterType) {
-    startTransition(() => {
-      refetch({ filter: nextFilter }, { fetchPolicy: "network-only" });
-    });
-  }
-
-  const mounted = useRef({ filter, refreshKey });
-  useEffect(() => {
-    if (
-      mounted.current.filter === filter &&
-      mounted.current.refreshKey === refreshKey
-    ) {
-      return;
-    }
-    mounted.current = { filter, refreshKey };
-    startTransition(() => {
-      refetch({ filter }, { fetchPolicy: "network-only" });
-    });
-  }, [filter, refreshKey, refetch]);
+    >(billableItemListFragment, query, { filter }, fetchKey);
 
   const connection = data.billableItems;
   const edges = connection.edges;
@@ -158,7 +135,7 @@ export function BillableItemList({
                 editable={editable}
                 currency={currency}
                 connectionId={connection.__id}
-                onChanged={() => refresh(filter)}
+                onChanged={refresh}
                 selectable={selectable}
                 selectedIds={selectedIds}
                 onToggleSelect={onToggleSelect}

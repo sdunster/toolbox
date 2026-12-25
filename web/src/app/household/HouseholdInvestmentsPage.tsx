@@ -3,6 +3,7 @@ import { graphql } from "react-relay";
 import { Link, useNavigate } from "react-router";
 import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdInvestmentsPageQuery } from "./__generated__/HouseholdInvestmentsPageQuery.graphql";
+import { useRefresh } from "../../components/useRefresh";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -97,14 +98,14 @@ function Content({ instanceId }: { instanceId: string }) {
   const paths = useInstancePaths();
   const navigate = useNavigate();
   const [today] = useState(() => localToday());
-  const [refresh, setRefresh] = useState(0);
+  const [fetchKey, refresh] = useRefresh();
   const [open, setOpen] = useState<"holding" | "prices" | "residency" | null>(
     null,
   );
   const data = useRetryableLazyLoadQuery<HouseholdInvestmentsPageQuery>(
     householdInvestmentsPageQuery,
     investmentsQuery.variables({ instanceId }),
-    { fetchKey: refresh, fetchPolicy: investmentsQuery.fetchPolicy },
+    { fetchKey, fetchPolicy: investmentsQuery.fetchPolicy },
   );
   const { holdings, groups, totals, problems } = data.householdPortfolio;
   const people = data.householdPeople;
@@ -112,7 +113,7 @@ function Content({ instanceId }: { instanceId: string }) {
   const close = () => setOpen(null);
   const saved = () => {
     close();
-    setRefresh((n) => n + 1);
+    refresh();
   };
 
   return (

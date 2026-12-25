@@ -41,7 +41,7 @@ function renderWithTotal(totalKm: string) {
         <VehicleKmSummary
           instanceId="inst-ledger"
           financialYear={2026}
-          refreshKey={0}
+          fetchKey={0}
         />
       </Suspense>
     </RelayEnvironmentProvider>,

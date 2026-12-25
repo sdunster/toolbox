@@ -6,6 +6,7 @@ import type { ClientListPageQuery } from "./__generated__/ClientListPageQuery.gr
 import type { ClientListPage_client$key } from "./__generated__/ClientListPage_client.graphql";
 import type { ClientListPageUpdateMutation } from "./__generated__/ClientListPageUpdateMutation.graphql";
 import type { ClientListPageCreateMutation } from "./__generated__/ClientListPageCreateMutation.graphql";
+import { useRefresh } from "../../components/useRefresh";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -168,14 +169,16 @@ function ClientRow({ client }: { client: ClientListPage_client$key }) {
 function ClientList({
   instanceId,
   includeArchived,
+  fetchKey,
 }: {
   instanceId: string;
   includeArchived: boolean;
+  fetchKey: number;
 }) {
   const data = useRetryableLazyLoadQuery<ClientListPageQuery>(
     clientListPageQuery,
     clientListQuery.variables({ instanceId, includeArchived }),
-    { fetchPolicy: clientListQuery.fetchPolicy },
+    { fetchKey, fetchPolicy: clientListQuery.fetchPolicy },
   );
   if (data.clients.length === 0) {
     return (
@@ -257,9 +260,7 @@ function CreateClientForm({
 
 function Content({ instanceId }: { instanceId: string }) {
   const [includeArchived, setIncludeArchived] = useState(false);
-  // Bumped after a create, so the list (a plain query, not a connection)
-  // re-mounts and refetches.
-  const [version, setVersion] = useState(0);
+  const [fetchKey, refresh] = useRefresh();
   const deferredIncludeArchived = useDeferredValue(includeArchived);
   const isPending = deferredIncludeArchived !== includeArchived;
 
@@ -280,16 +281,13 @@ function Content({ instanceId }: { instanceId: string }) {
       <div className={isPending ? "opacity-60" : undefined}>
         <Suspense fallback={<LoadingIndicator />}>
           <ClientList
-            key={version}
+            fetchKey={fetchKey}
             instanceId={instanceId}
             includeArchived={deferredIncludeArchived}
           />
         </Suspense>
       </div>
-      <CreateClientForm
-        instanceId={instanceId}
-        onCreated={() => setVersion((v) => v + 1)}
-      />
+      <CreateClientForm instanceId={instanceId} onCreated={refresh} />
     </div>
   );
 }

@@ -30,21 +30,21 @@ const barColor = {
  * The caller's own cents-per-km trips this financial year against the
  * ATO's 5,000 km cap — a running total, amber past 4,500 km and red past
  * 5,000. Informational: the API never refuses a trip past the cap.
- * `refreshKey` refetches after the page adds or edits an expense.
+ * A new `fetchKey` refetches after the page adds or edits an expense.
  */
 export function VehicleKmSummary({
   instanceId,
   financialYear,
-  refreshKey,
+  fetchKey,
 }: {
   instanceId: string;
   financialYear: number;
-  refreshKey: number;
+  fetchKey: number;
 }) {
   const data = useRetryableLazyLoadQuery<VehicleKmSummaryQuery>(
     vehicleKmSummaryQuery,
     vehicleKmQuery.variables({ instanceId, financialYear }),
-    { fetchKey: refreshKey, fetchPolicy: vehicleKmQuery.fetchPolicy },
+    { fetchKey, fetchPolicy: vehicleKmQuery.fetchPolicy },
   );
   const summary = data.vehicleKmSummary;
   const total = Number(summary.totalKm);

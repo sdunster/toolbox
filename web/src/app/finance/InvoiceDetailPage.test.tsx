@@ -147,8 +147,7 @@ function invoiceResponse(
   };
 }
 
-function renderPage() {
-  const environment = createUnauthenticatedGraphQLEnvironment();
+function renderPage(environment = createUnauthenticatedGraphQLEnvironment()) {
   return render(
     <MemoryRouter initialEntries={["/app/ledger/invoices/inv-1"]}>
       <RelayEnvironmentProvider environment={environment}>
@@ -158,6 +157,7 @@ function renderPage() {
               path="/app/:slug/invoices/:id"
               element={<InvoiceDetailPage />}
             />
+            <Route path="/app/:slug/invoices" element={<p>All invoices</p>} />
           </Routes>
         </SelectedInstanceContext>
       </RelayEnvironmentProvider>
@@ -336,6 +336,40 @@ describe("InvoiceDetailPage — draft", () => {
     await waitFor(() =>
       expect(deleteVariables).toEqual({ invoiceId: "inv-1" }),
     );
+    // Deleted with a line on it: the line is let go, and the page moves on.
+    expect(await screen.findByText("All invoices")).toBeInTheDocument();
+  });
+
+  it("removes a line, leaving it unbilled and on no invoice", async () => {
+    server.use(
+      relayEndpoint.query("InvoiceDetailPageQuery", () =>
+        HttpResponse.json(invoiceResponse()),
+      ),
+      relayEndpoint.mutation("InvoiceDraftPanelRemoveMutation", () =>
+        HttpResponse.json({
+          data: {
+            removeInvoiceItems: invoiceResponse({ items: [], subtotalCents: 0 })
+              .data.invoice,
+          },
+        }),
+      ),
+    );
+    const user = UserEvent.setup();
+    const environment = createUnauthenticatedGraphQLEnvironment();
+    renderPage(environment);
+
+    await screen.findByText("Draft invoice");
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+
+    expect(
+      await screen.findByText("No items yet — add a line below."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // What any other list holding the same item now shows.
+    expect(environment.getStore().getSource().get("item-1")).toMatchObject({
+      status: "UNBILLED",
+      invoice: null,
+    });
   });
 });
 

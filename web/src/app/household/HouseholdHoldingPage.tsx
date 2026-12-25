@@ -7,6 +7,7 @@ import type { HouseholdHoldingPageAddMutation } from "./__generated__/HouseholdH
 import type { HouseholdHoldingPageUpdateMutation } from "./__generated__/HouseholdHoldingPageUpdateMutation.graphql";
 import type { HouseholdHoldingPageRemoveMutation } from "./__generated__/HouseholdHoldingPageRemoveMutation.graphql";
 import type { HouseholdHoldingPageDeleteMutation } from "./__generated__/HouseholdHoldingPageDeleteMutation.graphql";
+import { useRefresh } from "../../components/useRefresh";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -129,13 +130,13 @@ function Content({
 }) {
   const paths = useInstancePaths();
   const navigate = useNavigate();
-  const [refresh, setRefresh] = useState(0);
+  const [fetchKey, refresh] = useRefresh();
   // Always from the API: a change to another holding (a residency change)
   // can move this one's figures.
   const data = useRetryableLazyLoadQuery<HouseholdHoldingPageQuery>(
     householdHoldingPageQuery,
     holdingQuery.variables({ instanceId, holdingId }),
-    { fetchKey: refresh, fetchPolicy: holdingQuery.fetchPolicy },
+    { fetchKey, fetchPolicy: holdingQuery.fetchPolicy },
   );
   /** Which form is open: a new entry, one being corrected, or the details. */
   const [open, setOpen] = useState<"new" | "details" | { edit: string } | null>(
@@ -210,7 +211,7 @@ function Content({
   };
   const done = () => {
     show(null);
-    setRefresh((n) => n + 1);
+    refresh();
   };
   const failed = (err: unknown) =>
     setError(relayMutationErrorMessage(err, "Failed to save."));

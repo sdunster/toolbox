@@ -2,6 +2,7 @@ import { Suspense, useEffect, useState } from "react";
 import { graphql } from "react-relay";
 import type { BroadcastPageQuery } from "./__generated__/BroadcastPageQuery.graphql";
 import type { BroadcastPageDraftQuery } from "./__generated__/BroadcastPageDraftQuery.graphql";
+import { useRefresh } from "../../components/useRefresh";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -118,9 +119,9 @@ function DraftEditor({
 
 function Content({ slug }: { slug: string }) {
   const me = useCurrentUser();
-  // Bumped after a send so the history below picks the new broadcast up, and
+  // Refreshed after a send so the history below picks the new broadcast up, and
   // periodically while one is still sending.
-  const [fetchKey, setFetchKey] = useState(0);
+  const [fetchKey, refresh] = useRefresh();
   const [mode, setMode] = useState<Mode>("plain");
   const [editing, setEditing] = useState<Editing>(null);
   const [sentNotice, setSentNotice] = useState(false);
@@ -135,12 +136,9 @@ function Content({ slug }: { slug: string }) {
   const sending = data.instance?.broadcasts.some((b) => b.inProgress) ?? false;
   useEffect(() => {
     if (!sending) return;
-    const timer = setInterval(
-      () => setFetchKey((k) => k + 1),
-      PROGRESS_POLL_MS,
-    );
+    const timer = setInterval(refresh, PROGRESS_POLL_MS);
     return () => clearInterval(timer);
-  }, [sending]);
+  }, [sending, refresh]);
 
   if (!data.instance) {
     return (
@@ -153,18 +151,17 @@ function Content({ slug }: { slug: string }) {
   const instance = data.instance;
   const drafts = instance.broadcasts.filter((b) => b.isDraft);
   const sent = instance.broadcasts.filter((b) => !b.isDraft);
-  const refetch = () => setFetchKey((k) => k + 1);
   const editorProps: EditorProps = {
     instanceId: instance.id,
     defaultFromName: instance.fromName,
     domains: instance.broadcastFromDomains,
     senders: instance.broadcastSenders,
     testEmail: me?.email ?? "",
-    onSaved: refetch,
+    onSaved: refresh,
     onSent: () => {
       setEditing(null);
       setSentNotice(true);
-      refetch();
+      refresh();
     },
     onClose: () => setEditing(null),
   };
@@ -201,7 +198,7 @@ function Content({ slug }: { slug: string }) {
             defaultFromName={instance.fromName}
             domains={instance.broadcastFromDomains}
             senders={instance.broadcastSenders}
-            onSent={refetch}
+            onSent={refresh}
           />
         ) : editing === "new" ? (
           <HtmlBroadcastEditor {...editorProps} draft={null} />

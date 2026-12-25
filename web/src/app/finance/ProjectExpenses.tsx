@@ -1,6 +1,7 @@
-import { Suspense, useState } from "react";
+import { Suspense } from "react";
 import { graphql } from "react-relay";
 import type { ProjectExpensesQuery } from "./__generated__/ProjectExpensesQuery.graphql";
+import { useRefresh } from "../../components/useRefresh";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -20,13 +21,15 @@ function Expenses({
   projectId,
   currency,
   gstRegistered,
-  refreshKey,
+  fetchKey,
+  onChanged,
 }: {
   instanceId: string;
   projectId: string;
   currency: string;
   gstRegistered: boolean;
-  refreshKey: number;
+  fetchKey: number;
+  onChanged: () => void;
 }) {
   const data = useRetryableLazyLoadQuery<ProjectExpensesQuery>(
     projectExpensesQuery,
@@ -40,7 +43,8 @@ function Expenses({
       currency={currency}
       gstRegistered={gstRegistered}
       emptyMessage="No expenses on this project yet."
-      refreshKey={refreshKey}
+      fetchKey={fetchKey}
+      onChanged={onChanged}
     />
   );
 }
@@ -66,7 +70,7 @@ export function ProjectExpenses({
   archived: boolean;
   brandId: string;
 }) {
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [fetchKey, refresh] = useRefresh();
   return (
     <section
       aria-labelledby="project-expenses-heading"
@@ -85,7 +89,8 @@ export function ProjectExpenses({
             projectId={projectId}
             currency={currency}
             gstRegistered={gstRegistered}
-            refreshKey={refreshKey}
+            fetchKey={fetchKey}
+            onChanged={refresh}
           />
         </Suspense>
       </RelayErrorBoundary>
@@ -101,7 +106,7 @@ export function ProjectExpenses({
             gstRegistered={gstRegistered}
             projectId={projectId}
             brandId={brandId}
-            onCreated={() => setRefreshKey((k) => k + 1)}
+            onCreated={refresh}
           />
         </div>
       )}

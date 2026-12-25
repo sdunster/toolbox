@@ -2,6 +2,7 @@ import { Suspense, useMemo, useState } from "react";
 import { graphql } from "react-relay";
 import { useSearchParams } from "react-router";
 import type { ExpenseListPageQuery } from "./__generated__/ExpenseListPageQuery.graphql";
+import { useRefresh } from "../../components/useRefresh";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
@@ -75,7 +76,7 @@ function Content({
   // `ExpenseList`, like `BillableItemListPage`'s filter.
   const [initialCategory] = useState(category);
   const [initialBrandId] = useState(brandId);
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [fetchKey, refresh] = useRefresh();
   const data = useRetryableLazyLoadQuery<ExpenseListPageQuery>(
     expenseListPageQuery,
     expenseListQuery.variables({
@@ -97,7 +98,6 @@ function Content({
     () => allProjects.filter((p) => !p.archived),
     [allProjects],
   );
-  const bump = () => setRefreshKey((k) => k + 1);
 
   return (
     <div className="flex flex-col gap-4">
@@ -106,7 +106,7 @@ function Content({
           <VehicleKmSummary
             instanceId={instanceId}
             financialYear={vehicleKmYear()}
-            refreshKey={refreshKey}
+            fetchKey={fetchKey}
           />
         </Suspense>
       </RelayErrorBoundary>
@@ -117,7 +117,7 @@ function Content({
           gstRegistered={gstRegistered}
           projects={activeProjects}
           brands={brands}
-          onCreated={bump}
+          onCreated={refresh}
         />
       </div>
       <ExpenseList
@@ -132,8 +132,8 @@ function Content({
         emptyMessage={
           category || brandId ? "No matching expenses." : "No expenses yet."
         }
-        refreshKey={refreshKey}
-        onChanged={bump}
+        fetchKey={fetchKey}
+        onChanged={refresh}
       />
     </div>
   );

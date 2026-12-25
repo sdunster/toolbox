@@ -328,6 +328,10 @@ delete-suppressed-destination` command for SES's own list).
     are unaffected. A new page adds an entry to `pagePreloads` there and a row to
     `pagePreloads.test.tsx`, which counts the requests: variables worked out separately in the page
     would send two.
+  - **Asking again after a change: `useRefresh()`** (`components/useRefresh.ts`), whose `fetchKey`
+    goes to `useRetryableLazyLoadQuery` or `useFilteredPagination` (a paginated list whose filters
+    are props). Don't write another counter or remount a list with `key` to refresh it: a remount
+    closes the forms open in it.
   - **`InstanceRoute` remounts everything under it when the instance changes**, so a page needn't
     reset its own state.
 

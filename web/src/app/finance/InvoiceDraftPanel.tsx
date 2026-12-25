@@ -396,7 +396,7 @@ export function InvoiceDraftPanel({
         const record = store.get(itemId);
         if (record) {
           record.setValue("UNBILLED", "status");
-          record.setLinkedRecord(null, "invoice");
+          record.setValue(null, "invoice");
         }
       },
       onCompleted: () => setRemovingId(null),
@@ -417,7 +417,7 @@ export function InvoiceDraftPanel({
           const record = store.get(itemId);
           if (record) {
             record.setValue("UNBILLED", "status");
-            record.setLinkedRecord(null, "invoice");
+            record.setValue(null, "invoice");
           }
         }
         // The invoice list(s) this draft appeared in aren't reachable from

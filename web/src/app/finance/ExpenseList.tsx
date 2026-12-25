@@ -1,10 +1,10 @@
-import { useEffect, useRef, useTransition } from "react";
-import { graphql, usePaginationFragment } from "react-relay";
+import { graphql } from "react-relay";
 import type { ExpenseList_query$key } from "./__generated__/ExpenseList_query.graphql";
 import type {
   ExpenseCategoryType,
   ExpenseListPaginationQuery,
 } from "./__generated__/ExpenseListPaginationQuery.graphql";
+import { useFilteredPagination } from "../../components/useFilteredPagination";
 import { Button } from "../../components/ui/Button";
 import { ExpenseHeader, ExpenseRow } from "./ExpenseRow";
 import type { ExpenseProjectOption } from "./ExpenseForm";
@@ -43,10 +43,9 @@ const expenseListFragment = graphql`
 `;
 
 /**
- * A paginated list of expenses, newest date first, with "Load more". Owns
- * its refetching like `BillableItemList`: a new `category` or `brandId`, or
- * a bumped `refreshKey` after the parent adds one, refetches in a transition
- * back to the first page (where a new or re-dated expense lands).
+ * A paginated list of expenses, newest date first, with "Load more". A new
+ * `category`, `brandId` or `fetchKey` goes back to the first page (where a new
+ * or re-dated expense lands) — see `useFilteredPagination`.
  */
 export function ExpenseList({
   query,
@@ -58,7 +57,7 @@ export function ExpenseList({
   projects,
   brands,
   emptyMessage,
-  refreshKey = 0,
+  fetchKey,
   onChanged,
 }: {
   query: ExpenseList_query$key;
@@ -71,31 +70,18 @@ export function ExpenseList({
   projects?: ReadonlyArray<ExpenseProjectOption>;
   brands?: ReadonlyArray<BrandOption>;
   emptyMessage: string;
-  refreshKey?: number;
-  /** After an edit — e.g. so the page's km total can refresh too. */
-  onChanged?: () => void;
+  /** The parent's, from `useRefresh`: it also adds expenses to this list. */
+  fetchKey: number;
+  /** After a row was edited, deleted or re-billed: the parent refreshes. */
+  onChanged: () => void;
 }) {
-  const { data, loadNext, hasNext, isLoadingNext, refetch } =
-    usePaginationFragment<ExpenseListPaginationQuery, ExpenseList_query$key>(
+  const { data, loadNext, hasNext, isLoadingNext, isRefetching } =
+    useFilteredPagination<ExpenseListPaginationQuery, ExpenseList_query$key>(
       expenseListFragment,
       query,
+      { category, brandId },
+      fetchKey,
     );
-  const [isRefetching, startTransition] = useTransition();
-
-  const mounted = useRef({ category, brandId, refreshKey });
-  useEffect(() => {
-    if (
-      mounted.current.category === category &&
-      mounted.current.brandId === brandId &&
-      mounted.current.refreshKey === refreshKey
-    ) {
-      return;
-    }
-    mounted.current = { category, brandId, refreshKey };
-    startTransition(() => {
-      refetch({ category, brandId }, { fetchPolicy: "network-only" });
-    });
-  }, [category, brandId, refreshKey, refetch]);
 
   const connection = data.expenses;
   const edges = connection.edges;
@@ -128,15 +114,7 @@ export function ExpenseList({
                 projects={projects}
                 brands={brands}
                 connectionId={connection.__id}
-                onChanged={() => {
-                  startTransition(() => {
-                    refetch(
-                      { category, brandId },
-                      { fetchPolicy: "network-only" },
-                    );
-                  });
-                  onChanged?.();
-                }}
+                onChanged={onChanged}
               />
             </li>
           ))}

@@ -1,10 +1,10 @@
-import { useEffect, useRef, useTransition } from "react";
-import { graphql, usePaginationFragment } from "react-relay";
+import { graphql } from "react-relay";
 import type { InvoiceList_query$key } from "./__generated__/InvoiceList_query.graphql";
 import type {
   InvoiceFilterType,
   InvoiceListPaginationQuery,
 } from "./__generated__/InvoiceListPaginationQuery.graphql";
+import { useFilteredPagination } from "../../components/useFilteredPagination";
 import { Button } from "../../components/ui/Button";
 import { InvoiceListHeader, InvoiceListRow } from "./InvoiceListRow";
 
@@ -42,12 +42,8 @@ const invoiceListFragment = graphql`
 /**
  * A paginated list of invoices: the instance-wide page (with a project
  * column) or one project's "Invoices" section (without). Newest
- * `createdAt` first, "Load more" at the bottom — the same refetch-owning
- * pattern as `BillableItemList`: the parent's query runs once per mount,
- * and a new `filter` or `brandId` (or a bumped `refreshKey`) refetches through this
- * fragment's own `refetch` inside a transition, keeping the current rows
- * (dimmed) instead of flashing a Suspense fallback, and going back to the
- * first page.
+ * `createdAt` first, "Load more" at the bottom. A new `filter` or `brandId`
+ * goes back to the first page — see `useFilteredPagination`.
  */
 export function InvoiceList({
   query,
@@ -55,36 +51,19 @@ export function InvoiceList({
   brandId = null,
   showProject,
   emptyMessage,
-  refreshKey = 0,
 }: {
   query: InvoiceList_query$key;
   filter: InvoiceFilterType;
   brandId?: string | null;
   showProject: boolean;
   emptyMessage: string;
-  refreshKey?: number;
 }) {
-  const { data, loadNext, hasNext, isLoadingNext, refetch } =
-    usePaginationFragment<InvoiceListPaginationQuery, InvoiceList_query$key>(
+  const { data, loadNext, hasNext, isLoadingNext, isRefetching } =
+    useFilteredPagination<InvoiceListPaginationQuery, InvoiceList_query$key>(
       invoiceListFragment,
       query,
+      { filter, brandId },
     );
-  const [isRefetching, startTransition] = useTransition();
-
-  const mounted = useRef({ filter, brandId, refreshKey });
-  useEffect(() => {
-    if (
-      mounted.current.filter === filter &&
-      mounted.current.brandId === brandId &&
-      mounted.current.refreshKey === refreshKey
-    ) {
-      return;
-    }
-    mounted.current = { filter, brandId, refreshKey };
-    startTransition(() => {
-      refetch({ filter, brandId }, { fetchPolicy: "network-only" });
-    });
-  }, [filter, brandId, refreshKey, refetch]);
 
   const edges = data.invoices.edges;
 
