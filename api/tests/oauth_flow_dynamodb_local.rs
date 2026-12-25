@@ -39,7 +39,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use toolbox::app;
 use toolbox::auth::{self, AuthError, AuthInfo};
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::graphql;
 use toolbox::mockmail;

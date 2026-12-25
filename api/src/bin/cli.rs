@@ -170,7 +170,7 @@ enum SuppressionCmd {
 #[derive(Subcommand, Debug)]
 enum InstanceCmd {
     /// Create an instance. Fails if the slug is already taken (checked, then
-    /// written — see `db::Handler::create_instance`'s doc comment for the
+    /// written — see `db::AccountStore::create_instance`'s doc comment for the
     /// narrow race this leaves open, which is fine for an operator-driven,
     /// low-frequency action like this one).
     Create {

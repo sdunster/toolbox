@@ -26,7 +26,7 @@
 
 use toolbox::app;
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::inbound::pipeline;
 use toolbox::mockmail;

@@ -79,7 +79,7 @@ pub struct Threading {
 }
 
 /// Compute [`Threading`] from a ticket's messages, oldest-first (as
-/// [`crate::db::Handler::list_ticket_messages`] returns them).
+/// [`crate::db::SupportStore::list_ticket_messages`] returns them).
 pub fn threading_for(messages: &[db::TicketMessage]) -> Threading {
     let Some(last) = messages.iter().rev().find(|m| m.rfc_message_id.is_some()) else {
         return Threading::default();

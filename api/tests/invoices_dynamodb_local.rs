@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use toolbox::app;
 use toolbox::auth::{AuthInfo, Membership};
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::graphql;
 use toolbox::mockmail;

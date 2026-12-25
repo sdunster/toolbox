@@ -15,7 +15,7 @@ use toolbox::app;
 use toolbox::app::HasDb as _;
 use toolbox::base_url::api_base_url;
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::graphql::{self, ClientIp};
 use toolbox::mcp;

@@ -33,7 +33,7 @@ use tracing::{info, warn};
 
 use crate::app::{HasDb, HasMail, HasQueue};
 use crate::broadcast;
-use crate::db::{self, Handler as _};
+use crate::db::{self, prelude::*};
 use crate::mail::Handler as _;
 use crate::queue::{Handler as _, Job};
 use crate::suppression;

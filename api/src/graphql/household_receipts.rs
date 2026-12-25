@@ -11,7 +11,7 @@ use base64::prelude::BASE64_STANDARD;
 
 use crate::app::{App, HasDb, HasStorage};
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 use crate::error::ApiError;
 use crate::finance;
 use crate::household::receipt;

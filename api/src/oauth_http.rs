@@ -22,7 +22,7 @@ use crate::auth::{AuthError, fetch_update_user_auth_info, hash_token};
 use crate::base_url::{api_base_url, web_base_url};
 use crate::clock::now_sec;
 use crate::db;
-use crate::db::Handler;
+use crate::db::prelude::*;
 use crate::oauth::{self, ACCESS_TOKEN_LIFETIME_S, DEFAULT_SCOPE};
 
 /// A framework-agnostic HTTP response: enough for the three plain-JSON endpoints

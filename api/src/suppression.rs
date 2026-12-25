@@ -36,7 +36,7 @@ use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use crate::app::HasDb;
-use crate::db::{self, Handler as _};
+use crate::db::{self, prelude::*};
 use crate::ses_events::{EventType, SesEvent};
 
 /// Longest `detail` stored — SES diagnostic codes are normally one SMTP line,

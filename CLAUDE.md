@@ -463,7 +463,7 @@ unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift f
     `UpdateItem`/`DeleteItem` grant, and there is no `ConditionCheck`, so `infra/iam.tf` needs no
     change; adding one would need `dynamodb:ConditionCheckItem`), conditioned on the
     invoice still being `draft` at the `version` the caller last read — the first use of DynamoDB
-    transactions in this codebase (`dynamodb.rs`'s `transact_write` helper). `finalizeInvoice`
+    transactions in this codebase (`dynamodb/mod.rs`'s `transact_write` helper). `finalizeInvoice`
     freezes everything the invoice prints (seller/bill-to/reference, sorted lines, totals, GST
     flag, currency, payment text, number, issue date) into a JSON `snapshot`
     (`finance::snapshot::build_snapshot`, `schema_version: 4`) via one `TransactWriteItems` of
@@ -479,7 +479,7 @@ unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift f
     (`CONFLICT` otherwise). For importing existing invoices, `finalizeInvoice` takes an optional
     **owner-only** `number` that takes exactly that number instead of the next in sequence — any
     number no invoice in the instance already has, lower than the counter included
-    (`db::Handler::invoice_number_used`: the reservation row). A number above the counter moves
+    (`db::FinanceStore::invoice_number_used`: the reservation row). A number above the counter moves
     the counter up to it first (`set_last_invoice_number`, forward-only), so the automatic sequence
     never runs into a claimed number. What actually rules out a duplicate is the reservation row's
     condition inside the finalize transaction, which every finalize — automatic or explicit — writes.
@@ -510,7 +510,7 @@ unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift f
     the same "can't diverge from what was frozen" guarantee finalization gives the web preview
     extends to the PDF. The rendered bytes are cached once, at
     `invoices/{instance_id}/{invoice_id}/Invoice-{displayNumber}.pdf` (`db::Invoice.pdf_s3_key`,
-    `db::Handler::set_invoice_pdf_key`, conditioned on `status = finalized`), and every later call
+    `db::FinanceStore::set_invoice_pdf_key`, conditioned on `status = finalized`), and every later call
     just presigns that key instead of re-rendering. Rendering is deterministic from the snapshot —
     same content, same layout, same page count, every time — so two callers racing the first render
     just overwrite each other with an equally correct rendering of the same invoice: not a race the
@@ -544,7 +544,7 @@ unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift f
     claimed back, so ex-GST only when that GST comes back) plus an optional markup
     (basis points, `finance::parse_markup_basis_points`), dated like the expense. The item's
     `source_expense_id` and the expense's `billable_item_id` are written together in one
-    transaction (`db::Handler::rebill_expense`), conditioned on the expense not already being
+    transaction (`db::FinanceStore::rebill_expense`), conditioned on the expense not already being
     re-billed, and cleared together when the item is deleted (`delete_billable_item` with its
     `source_expense_id`) — so an expense is billed at most once, and a re-billed expense can't be
     deleted (`CONFLICT`) while its item exists.
@@ -833,7 +833,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     date (`householdFxRate`, `get_fx_rate`) and returns the rate's own date. Import
     (`importHouseholdFxRates`, `import_fx_rates`, `cli household fx-import`) is **owner-only**
     (`InstanceOwner`); any member reads. Writes go through the reusable `BatchWriteItem` helper
-    (`dynamodb.rs`'s `batch_put_items`, 25 per request, bounded retry of unprocessed items).
+    (`dynamodb/mod.rs`'s `batch_put_items`, 25 per request, bounded retry of unprocessed items).
     Never commit the real RBA file; tests use short synthetic CSVs.
   - **Statement imports (`household/import.rs`, `nab.rs`, `ofx.rs`, `apple.rs`, `capital_one.rs`,
     `statement.rs`).** One bank export into

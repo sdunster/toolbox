@@ -31,7 +31,7 @@ use crate::auth::{
 };
 use crate::clock::now_sec;
 use crate::db;
-use crate::db::Handler;
+use crate::db::prelude::*;
 
 pub const ACCESS_TOKEN_PREFIX: &str = "mtoa_";
 pub const REFRESH_TOKEN_PREFIX: &str = "mtor_";

@@ -12,7 +12,7 @@ use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
 use crate::app::{App, HasDb};
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 use crate::finance::{self, report};
 
 use super::ProjectId;

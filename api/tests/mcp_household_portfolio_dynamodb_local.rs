@@ -22,7 +22,7 @@ mod common;
 
 use common::mcp::*;
 use serde_json::{Value, json};
-use toolbox::db::{self, Handler as _};
+use toolbox::db::{self, prelude::*};
 
 struct World {
     f: Fixture,

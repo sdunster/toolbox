@@ -29,7 +29,7 @@ use std::sync::Arc;
 use async_graphql::{Request, Variables};
 use serde_json::json;
 use toolbox::app;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::graphql;
 use toolbox::mockmail;

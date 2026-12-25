@@ -23,7 +23,7 @@ mod common;
 
 use common::mcp::*;
 use serde_json::{Value, json};
-use toolbox::db::{self, Handler as _};
+use toolbox::db::{self, prelude::*};
 
 const STATEMENT: &str = "\
 Date,Amount,Account Number,,Transaction Type,Transaction Details,Balance,Category,Merchant Name,Processed On

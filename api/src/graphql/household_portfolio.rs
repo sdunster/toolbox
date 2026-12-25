@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow};
 use async_graphql::{Context, Enum, ID, InputObject, SimpleObject};
 
 use crate::app::{App, HasDb, HasStorage};
-use crate::db::{self, Handler as _, HoldingEventDetail as Detail, HouseholdHolding};
+use crate::db::{self, HoldingEventDetail as Detail, HouseholdHolding, prelude::*};
 use crate::error::ApiError;
 use crate::finance::{self, tax_year::FinancialYear};
 use crate::household::portfolio::{self as pf, EventKind, Timeline};

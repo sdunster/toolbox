@@ -42,7 +42,7 @@ use tracing::{info, warn};
 
 use crate::app::{App, HasDb, HasMail};
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 use crate::mail;
 use crate::mail::Handler as _;
 use crate::suppression;

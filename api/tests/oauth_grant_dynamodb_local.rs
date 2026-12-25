@@ -29,7 +29,7 @@
 use toolbox::app;
 use toolbox::auth::{self, AuthError, AuthInfo};
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::mockmail;
 use toolbox::mockqueue;

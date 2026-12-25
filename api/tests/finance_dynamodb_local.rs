@@ -39,7 +39,7 @@ use toolbox::app;
 use toolbox::app::HasDb as _;
 use toolbox::auth::{AuthInfo, Membership};
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 use toolbox::dynamodb;
 use toolbox::graphql;
 use toolbox::mockmail;

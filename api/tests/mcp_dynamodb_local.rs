@@ -27,7 +27,7 @@ mod common;
 use common::mcp::*;
 use serde_json::{Value, json};
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 
 fn header<'a>(reply: &'a toolbox::oauth_http::HttpReply, name: &str) -> Option<&'a str> {
     reply

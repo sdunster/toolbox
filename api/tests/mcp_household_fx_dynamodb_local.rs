@@ -25,7 +25,7 @@ mod common;
 
 use common::mcp::*;
 use serde_json::{Value, json};
-use toolbox::db::{self, Handler as _};
+use toolbox::db::{self, prelude::*};
 
 /// A short, made-up F11.1 file in the published layout (BOM, metadata rows,
 /// `Series ID` header, trailing blank lines). Thu 5 Jan, Fri 6 Jan, Mon 9 Jan

@@ -339,7 +339,7 @@ async fn events_are_records_a_transaction_names_by_id() {
 /// migrate-events` moves them onto the event's id.
 #[tokio::test]
 async fn names_stored_before_events_had_ids_are_migrated() {
-    use toolbox::db::Handler as _;
+    use toolbox::db::prelude::*;
     use toolbox::household::event::migrate_stored_names;
     let Some(w) = world().await else { return };
     let [salary, transfer, groceries, _notice] = &w.txns[..] else {

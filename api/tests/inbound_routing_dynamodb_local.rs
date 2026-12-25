@@ -19,7 +19,7 @@
 //! so `cargo test` and CI (which never brings up DynamoDB Local for the
 //! `api-check` job) stay green with no local stack running.
 
-use toolbox::db::{self, Handler as _};
+use toolbox::db::{self, prelude::*};
 use toolbox::dynamodb;
 use toolbox::inbound::routing;
 

@@ -38,7 +38,7 @@
 //!
 //! SQS delivers at least once and the worker can die at any point, so a
 //! message is *claimed* before the work and *completed* after it, in the
-//! `processed_message` row (`db::Handler::claim_processed_message`):
+//! `processed_message` row (`db::SupportStore::claim_processed_message`):
 //!
 //! - **Until it is stored, it is retried.** An attempt that fails gives its
 //!   claim up; one that crashes leaves a claim that runs out
@@ -58,7 +58,7 @@ use mail_parser::{Message, MessagePart, PartKind};
 
 use crate::app::{App, HasDb, HasMail, HasStorage};
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 use crate::inbound::{attachments, resolution, routing};
 use crate::mail::Handler as _;
 use crate::mailloop::{self, DropReason};
@@ -923,7 +923,7 @@ fn all_addresses(addr: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
 /// rewritten form, and the `<{id}>` this pipeline stamps on an arriving
 /// message — see `arriving_message_id` above) keeps them. Re-wrapping here is
 /// what makes `resolution::candidate_message_ids`' output line up with what
-/// `db::Handler::get_ticket_id_by_rfc_message_id` actually has stored;
+/// `db::SupportStore::get_ticket_id_by_rfc_message_id` actually has stored;
 /// without it, every `In-Reply-To`/`References` lookup would silently miss.
 fn message_id_list(ids: Option<mail_parser::TextList<'_>>) -> Option<String> {
     let ids: Vec<String> = ids?.iter().map(|id| format!("<{id}>")).collect();

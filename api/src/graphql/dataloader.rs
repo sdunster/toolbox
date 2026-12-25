@@ -18,7 +18,7 @@ use async_graphql::dataloader::Loader;
 
 use crate::app::{App, HasDb};
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
 

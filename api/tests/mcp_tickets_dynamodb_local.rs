@@ -24,7 +24,7 @@ mod common;
 use common::mcp::*;
 use serde_json::{Value, json};
 use toolbox::db;
-use toolbox::db::Handler as _;
+use toolbox::db::prelude::*;
 
 struct World {
     f: Fixture,

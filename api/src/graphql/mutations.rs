@@ -21,7 +21,7 @@ use crate::auth::{self, AuthInfo};
 use crate::broadcast;
 use crate::broadcast_send;
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 use crate::error::ApiError;
 use crate::finance;
 use crate::inbound::{attachments, routing};
@@ -345,7 +345,7 @@ async fn validate_expense<A: App + HasDb + Send + Sync>(
 /// user check before the fetch, then `NOT_FOUND` for a missing invoice and
 /// for one in an instance the caller isn't a member of alike. Superusers
 /// get no access (they don't pass a membership check). Uses
-/// [`db::Handler::get_invoice_consistent`], not the (eventually consistent)
+/// [`db::FinanceStore::get_invoice_consistent`], not the (eventually consistent)
 /// dataloader path — every caller conditions a subsequent write on the
 /// `status`/`version` this returns.
 async fn require_invoice_member<A: App + HasDb + Send + Sync>(

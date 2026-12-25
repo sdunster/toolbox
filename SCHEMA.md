@@ -21,7 +21,7 @@ table definition. All other fields are schema-free per item — they exist becau
 writes them, not because DynamoDB requires them.
 
 All IDs are exposed to the API layer as opaque strings. Conversion/validation happens inside
-`dynamodb.rs`, never in callers.
+`dynamodb/`, never in callers.
 
 **House rule (see `CLAUDE.md`): optional attributes are omitted, never written as `Null`.**
 Clearing an optional value means removing the attribute (`REMOVE` in an update expression), not
@@ -330,7 +330,7 @@ and `created_at` (N). It is created by the same `TransactWriteItems` that finali
 conditioned on `attribute_not_exists(id)` — the guarantee that no two invoices in an instance share
 a number, now that `finalizeInvoice(number:)` can take one below the counter. Never removed, like
 the finalized invoice it records. Every finalized invoice has one, and
-`db::Handler::invoice_number_used` reads only it.
+`db::FinanceStore::invoice_number_used` reads only it.
 
 **Non-obvious attributes:**
 
@@ -338,8 +338,8 @@ the finalized invoice it records. Every finalized invoice has one, and
   see "Known issues and risks" below for what happens if that rule is broken
 - `last_invoice_number` (N) — the finance counterpart: the last invoice number handed out (so
   the next is this + 1). Same atomic-`ADD`-only rule, incremented by `finalizeInvoice`
-  (`db::Handler::increment_invoice_counter`) and settable forward-only via `setNextInvoiceNumber`
-  (`db::Handler::set_last_invoice_number`, condition
+  (`db::FinanceStore::increment_invoice_counter`) and settable forward-only via `setNextInvoiceNumber`
+  (`db::FinanceStore::set_last_invoice_number`, condition
   `attribute_not_exists(last_invoice_number) OR last_invoice_number <= :new_value`). An owner's
   `finalizeInvoice(number:)` (importing an existing invoice under its original number) doesn't
   `ADD`: it moves the counter up to that number through the same forward-only write — a no-op
@@ -349,7 +349,7 @@ the finalized invoice it records. Every finalized invoice has one, and
   `this + 1`. See "Known issues and risks" for the same gap-not-duplicate reasoning as
   `next_ticket_number`.
 - `last_credit_note_number` (N) — the credit-note sequence, under exactly the same rules:
-  incremented by `issueCreditNote` (`db::Handler::increment_credit_note_counter`) before its
+  incremented by `issueCreditNote` (`db::FinanceStore::increment_credit_note_counter`) before its
   transaction, so a failed issue leaves a gap, never a duplicate; moved forward by
   `setNextCreditNoteNumber` or an owner's `issueCreditNote(input: { number })`.
 
@@ -1095,7 +1095,7 @@ page is full or the index is exhausted, and `billable_items_dynamodb_local.rs` p
   GST base unless it's `gst_free`. Finalizing refuses an invoice whose subtotal or taxable
   subtotal would go below zero (`finance::snapshot::check_discounts`).
 - `invoice_id` (S) — optional; absent means unbilled. Set by the transactional attach path
-  (`createInvoice`/`addInvoiceItems`, `db::Handler`'s `create_invoice`/`add_invoice_items` — which
+  (`createInvoice`/`addInvoiceItems`, `db::FinanceStore`'s `create_invoice`/`add_invoice_items` — which
   also `Put` a `newItems` line with it already set, in the same transaction) and
   cleared by the transactional detach path (`removeInvoiceItems`/`deleteInvoice`), always together
   with the owning `{prefix}_invoice` row's `item_ids` — see that table's entry below. `delete`
@@ -1103,7 +1103,7 @@ page is full or the index is exhausted, and `billable_items_dynamodb_local.rs` p
   (an item on any invoice, draft or finalized, can't be deleted); `update` is conditional on either
   that (unbilled) or, when the item is on a _draft_ invoice, on the invoice still being a draft
   (checked atomically in the same transaction that bumps the invoice's `version` — see
-  `db::Handler::update_billable_item`'s doc comment).
+  `db::FinanceStore::update_billable_item`'s doc comment).
 - `gst_free` (Bool) — only ever written `true`; no GST on this line even when the instance is
   GST-registered.
 - `source_expense_id` (S) — optional; set only by `rebillExpense`, together (one transaction)
@@ -1196,7 +1196,7 @@ attribute names in an `Item`/`Key`/`ExclusiveStartKey` map need no alias, same e
 - `settled_date` (S) — optional; `YYYY-MM-DD`. Absent means a balance is still owed. See below;
   never printed on the invoice itself.
 - `pdf_s3_key` (S) — optional; absent until `downloadInvoicePdf` has rendered this invoice's PDF at
-  least once. Set exactly once, by `db::Handler::set_invoice_pdf_key` (condition `status =
+  least once. Set exactly once, by `db::FinanceStore::set_invoice_pdf_key` (condition `status =
 finalized`), to `invoices/{instance_id}/{id}/Invoice-{displayNumber}.pdf` — see `storage.rs`'s
   key-layout doc comment. Rendering is deterministic from `snapshot` (content, layout and page
   count — not quite the file's raw bytes; see `api/src/finance/pdf.rs`'s doc comment for why),
@@ -1239,7 +1239,7 @@ from `gst_registered`.
 `TransactWriteItems` action; each item is authorised by the existing `PutItem`/`UpdateItem`/
 `DeleteItem` grants, and with no `ConditionCheck` no `dynamodb:ConditionCheckItem` grant is needed)
 across this table and
-`billable_item` together, via a small `transact_write` helper in `dynamodb.rs` — the first use of
+`billable_item` together, via a small `transact_write` helper in `dynamodb/mod.rs` — the first use of
 DynamoDB transactions in this codebase. `finalizeInvoice`'s write is a transaction too, but not
 with the items — by the time it runs, every item's `invoice_id` already points at this invoice
 (from the moment it was attached) — with the number's reservation row in `{prefix}_counter` (see
@@ -1679,7 +1679,7 @@ update`/a future settings-page rename). A scheme that ties `id` to the _current_
    the first rename, which is worse than not enforcing it at all.
 2. **An explicit pre-check plus a documented race**: `create_instance`'s callers (`bin/cli.rs`'s
    `instance create`, and, once instance creation is exposed there, the GraphQL layer) call
-   `get_instance_id_by_slug` first and reject a taken slug before writing. `db::Handler::create_instance`
+   `get_instance_id_by_slug` first and reject a taken slug before writing. `db::AccountStore::create_instance`
    itself does not re-check — a `PutItem` with `condition_expression("attribute_not_exists(id)")`
    only guards against an astronomically unlikely nanoid collision, not a slug collision.
 

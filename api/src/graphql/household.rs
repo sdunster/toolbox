@@ -20,7 +20,7 @@ use crate::access::is_member;
 use crate::app::{App, HasDb, HasStorage};
 use crate::auth::AuthInfo;
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 use crate::error::ApiError;
 use crate::finance;
 use crate::household::search::{self, Hit, Search};

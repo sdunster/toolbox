@@ -625,7 +625,7 @@ async fn a_receipt_is_updated_and_removed() {
 
     // The instance's transactions that have a receipt: this one, once per
     // live receipt, and nothing of another instance's.
-    use db::Handler as _;
+    use db::prelude::*;
     let with_receipts =
         w.f.db()
             .list_household_receipt_txn_ids(&w.instance)

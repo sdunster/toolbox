@@ -14,7 +14,7 @@ use tracing::warn;
 
 use crate::app::{App, HasDb};
 use crate::db;
-use crate::db::Handler as _;
+use crate::db::prelude::*;
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -41,7 +41,7 @@ pub(crate) fn classify_db_err(msg: &str, e: db::Error) -> AuthError {
 /// One membership of an [`AuthInfo::User`] in an instance.
 ///
 /// A thin, auth-time-only shape — not the `membership` table's row type, which
-/// step 4 defines in `db.rs` alongside the rest of the instance/membership domain
+/// step 4 defines in `db/account.rs` alongside the rest of the instance/membership domain
 /// and which this will eventually be built from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Membership {

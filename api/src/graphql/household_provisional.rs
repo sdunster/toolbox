@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use async_graphql::{Context, ID, InputObject, SimpleObject};
 
 use crate::app::{App, HasDb};
-use crate::db::{self, Handler as _};
+use crate::db::{self, prelude::*};
 use crate::error::ApiError;
 use crate::finance;
 use crate::household::{enrich, provisional};

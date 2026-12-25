@@ -27,7 +27,7 @@ impl Handler {
     }
 }
 
-impl db::Handler for Handler {
+impl db::AccountStore for Handler {
     // ── instance ──────────────────────────────────────────────────────────
 
     async fn get_instances<T: AsRef<str> + Sync>(
@@ -62,32 +62,6 @@ impl db::Handler for Handler {
     }
 
     async fn list_instances(&self) -> db::Result<Vec<db::Instance>> {
-        Self::unsupported()
-    }
-
-    // ── inbound_address ──────────────────────────────────────────────────────
-
-    async fn create_inbound_address(
-        &self,
-        _address: &str,
-        _instance_id: &str,
-        _kind: db::AddressKind,
-    ) -> db::Result<db::InboundAddress> {
-        Self::unsupported()
-    }
-
-    async fn get_inbound_address(&self, _address: &str) -> db::Result<Option<db::InboundAddress>> {
-        Self::unsupported()
-    }
-
-    async fn delete_inbound_address(&self, _address: &str) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn list_inbound_addresses_by_instance(
-        &self,
-        _instance_id: &str,
-    ) -> db::Result<Vec<db::InboundAddress>> {
         Self::unsupported()
     }
 
@@ -232,6 +206,117 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    // ── webauthn_credential ───────────────────────────────────────────────
+
+    async fn create_webauthn_credential(
+        &self,
+        _id: &str,
+        _user_id: &str,
+        _name: &str,
+        _passkey_json: &str,
+    ) -> db::Result<db::WebauthnCredential> {
+        Self::unsupported()
+    }
+
+    async fn get_webauthn_credential(
+        &self,
+        _id: &str,
+    ) -> db::Result<Option<db::WebauthnCredential>> {
+        Self::unsupported()
+    }
+
+    async fn list_webauthn_credentials_by_user(
+        &self,
+        _user_id: &str,
+    ) -> db::Result<Vec<db::WebauthnCredential>> {
+        Self::unsupported()
+    }
+
+    async fn count_webauthn_credentials_by_user(&self, _user_id: &str) -> db::Result<usize> {
+        Self::unsupported()
+    }
+
+    async fn update_webauthn_credential(
+        &self,
+        _id: &str,
+        _change: db::WebauthnCredentialUpdate,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn delete_webauthn_credential(&self, _id: &str) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    // ── ephemeral_state (generic) ────────────────────────────────────────────
+
+    async fn put_ephemeral_state(
+        &self,
+        _id: &str,
+        _kind: &str,
+        _payload: &str,
+        _expires_at: u64,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn get_ephemeral_state(&self, _id: &str) -> db::Result<Option<db::EphemeralState>> {
+        Self::unsupported()
+    }
+
+    async fn delete_ephemeral_state(&self, _id: &str) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    // ── WebAuthn challenge state ──────────────────────────────────────────────
+
+    async fn put_webauthn_state(
+        &self,
+        _id: &str,
+        _kind: &str,
+        _user_id: Option<&str>,
+        _state_json: &str,
+        _expires_at: u64,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn get_webauthn_state(&self, _id: &str) -> db::Result<Option<db::WebauthnState>> {
+        Self::unsupported()
+    }
+
+    async fn delete_webauthn_state(&self, _id: &str) -> db::Result<()> {
+        Self::unsupported()
+    }
+}
+
+impl db::SupportStore for Handler {
+    // ── inbound_address ──────────────────────────────────────────────────────
+
+    async fn create_inbound_address(
+        &self,
+        _address: &str,
+        _instance_id: &str,
+        _kind: db::AddressKind,
+    ) -> db::Result<db::InboundAddress> {
+        Self::unsupported()
+    }
+
+    async fn get_inbound_address(&self, _address: &str) -> db::Result<Option<db::InboundAddress>> {
+        Self::unsupported()
+    }
+
+    async fn delete_inbound_address(&self, _address: &str) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn list_inbound_addresses_by_instance(
+        &self,
+        _instance_id: &str,
+    ) -> db::Result<Vec<db::InboundAddress>> {
+        Self::unsupported()
+    }
+
     // ── api_token ─────────────────────────────────────────────────────────
 
     async fn create_api_token(
@@ -268,6 +353,297 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    // ── broadcast ─────────────────────────────────────────────────────────
+
+    async fn create_broadcast(&self, _broadcast: &db::Broadcast) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn claim_broadcast_recipient(&self, _id: &str, _index: usize) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_broadcast_progress(
+        &self,
+        _id: &str,
+        _seq: u64,
+        _next_batch_at: Option<u64>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_broadcast_send_result(
+        &self,
+        _id: &str,
+        _index: usize,
+        _result: &db::BroadcastSendResult,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_broadcast_delivery(
+        &self,
+        _id: &str,
+        _index: usize,
+        _update: &db::DeliveryUpdate,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_broadcast_engagement(
+        &self,
+        _id: &str,
+        _index: usize,
+        _engagement: db::Engagement,
+        _at: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn get_broadcast_consistent(&self, _id: &str) -> db::Result<Option<db::Broadcast>> {
+        Self::unsupported()
+    }
+
+    async fn update_broadcast_draft(&self, _broadcast: &db::Broadcast) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_broadcast_test_sent(&self, _id: &str, _at: u64) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn start_broadcast_draft(
+        &self,
+        _id: &str,
+        _recipients: &[db::BroadcastRecipient],
+        _now: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn delete_broadcast_draft(&self, _id: &str) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_broadcasts(
+        &self,
+        _instance_id: &str,
+        _limit: i32,
+    ) -> db::Result<Vec<db::Broadcast>> {
+        Self::unsupported()
+    }
+
+    async fn set_broadcast_senders(
+        &self,
+        _instance_id: &str,
+        _previous: &[db::BroadcastSender],
+        _senders: &[db::BroadcastSender],
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    // ── message_delivery ──────────────────────────────────────────────────
+
+    async fn record_message_delivery(
+        &self,
+        _ticket_id: &str,
+        _ses_message_id: &str,
+        _email: &str,
+        _update: &db::DeliveryUpdate,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn record_message_engagement(
+        &self,
+        _ticket_id: &str,
+        _ses_message_id: &str,
+        _engagement: db::Engagement,
+        _at: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_message_deliveries(
+        &self,
+        _ticket_id: &str,
+    ) -> db::Result<Vec<db::MessageDeliveryRow>> {
+        Self::unsupported()
+    }
+
+    // ── ticket ────────────────────────────────────────────────────────────
+
+    async fn get_tickets<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::Ticket>>> {
+        Self::unsupported()
+    }
+
+    async fn increment_ticket_counter(&self, _instance_id: &str) -> db::Result<u64> {
+        Self::unsupported()
+    }
+
+    async fn create_ticket(
+        &self,
+        _instance_id: &str,
+        _number: u64,
+        _subject: &str,
+        _requester_emails: &[String],
+        _cc_emails: &[String],
+    ) -> db::Result<db::Ticket> {
+        Self::unsupported()
+    }
+
+    async fn create_ticket_with_id(
+        &self,
+        _id: &str,
+        _instance_id: &str,
+        _number: u64,
+        _subject: &str,
+        _requester_emails: &[String],
+        _cc_emails: &[String],
+    ) -> db::Result<Option<db::Ticket>> {
+        Self::unsupported()
+    }
+
+    async fn update_ticket(&self, _id: &str, _change: db::TicketUpdateShape<'_>) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn list_tickets(
+        &self,
+        _instance_id: &str,
+        _filter: db::TicketListFilter,
+        _page: db::ListTicketsPage,
+    ) -> db::Result<Vec<db::Ticket>> {
+        Self::unsupported()
+    }
+
+    async fn get_ticket_id_by_instance_number(
+        &self,
+        _instance_id: &str,
+        _number: u64,
+    ) -> db::Result<Option<String>> {
+        Self::unsupported()
+    }
+
+    // ── ticket_message ───────────────────────────────────────────────────
+
+    async fn create_ticket_message(
+        &self,
+        _ticket_id: &str,
+        _kind: db::TicketMessageKind,
+        _author_user_id: Option<&str>,
+        _from_email: Option<&str>,
+        _to_emails: &[String],
+        _cc_emails: &[String],
+        _body_text: Option<&str>,
+        _body_html: Option<&str>,
+        _in_reply_to: Option<&str>,
+        _references: Option<&str>,
+    ) -> db::Result<db::TicketMessage> {
+        Self::unsupported()
+    }
+
+    async fn create_ticket_message_with_id(
+        &self,
+        _id: &str,
+        _ticket_id: &str,
+        _kind: db::TicketMessageKind,
+        _author_user_id: Option<&str>,
+        _from_email: Option<&str>,
+        _to_emails: &[String],
+        _cc_emails: &[String],
+        _body_text: Option<&str>,
+        _body_html: Option<&str>,
+        _in_reply_to: Option<&str>,
+        _references: Option<&str>,
+    ) -> db::Result<Option<db::TicketMessage>> {
+        Self::unsupported()
+    }
+
+    async fn list_ticket_messages(&self, _ticket_id: &str) -> db::Result<Vec<db::TicketMessage>> {
+        Self::unsupported()
+    }
+
+    async fn update_ticket_message(
+        &self,
+        _id: &str,
+        _change: db::TicketMessageUpdateShape<'_>,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn get_ticket_id_by_rfc_message_id(
+        &self,
+        _rfc_message_id: &str,
+    ) -> db::Result<Option<String>> {
+        Self::unsupported()
+    }
+
+    // ── processed_message ─────────────────────────────────────────────────
+
+    async fn claim_processed_message(
+        &self,
+        _ses_message_id: &str,
+        _now: u64,
+        _claimed_until: u64,
+        _expires_at: u64,
+    ) -> db::Result<db::InboundClaim> {
+        Self::unsupported()
+    }
+
+    async fn complete_processed_message(
+        &self,
+        _ses_message_id: &str,
+        _claimed_until: u64,
+        _now: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn release_processed_message(
+        &self,
+        _ses_message_id: &str,
+        _claimed_until: u64,
+        _now: u64,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    // ── email_suppression ─────────────────────────────────────────────────
+
+    async fn get_email_suppressions<T: AsRef<str> + Sync>(
+        &self,
+        _emails: &[T],
+    ) -> db::Result<Vec<Option<db::EmailSuppression>>> {
+        Self::unsupported()
+    }
+
+    async fn record_email_suppression(
+        &self,
+        _email: &str,
+        _reason: db::SuppressionReason,
+        _detail: Option<&str>,
+        _now: u64,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn delete_email_suppression(&self, _email: &str) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn scan_email_suppressions(
+        &self,
+        _cursor: Option<db::ScanCursor>,
+    ) -> db::Result<db::ScanPage<db::EmailSuppression>> {
+        Self::unsupported()
+    }
+}
+
+impl db::FinanceStore for Handler {
     // ── client ────────────────────────────────────────────────────────────
 
     async fn create_client(
@@ -298,6 +674,384 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
+    // ── project ───────────────────────────────────────────────────────────
+
+    async fn create_project(
+        &self,
+        _instance_id: &str,
+        _fields: &db::ProjectFields,
+    ) -> db::Result<db::Project> {
+        Self::unsupported()
+    }
+
+    async fn get_projects<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::Project>>> {
+        Self::unsupported()
+    }
+
+    async fn list_projects_by_instance(&self, _instance_id: &str) -> db::Result<Vec<db::Project>> {
+        Self::unsupported()
+    }
+
+    async fn update_project(
+        &self,
+        _id: &str,
+        _change: db::ProjectUpdateShape<'_>,
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    // ── billable_item ─────────────────────────────────────────────────────
+
+    async fn create_billable_item(
+        &self,
+        _item: &db::NewBillableItem<'_>,
+    ) -> db::Result<db::BillableItem> {
+        Self::unsupported()
+    }
+
+    async fn rebill_expense(
+        &self,
+        _expense_id: &str,
+        _item: &db::NewBillableItem<'_>,
+    ) -> db::Result<Option<db::BillableItem>> {
+        Self::unsupported()
+    }
+
+    async fn get_billable_items<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::BillableItem>>> {
+        Self::unsupported()
+    }
+
+    async fn update_billable_item(
+        &self,
+        _id: &str,
+        _invoice_id: Option<&str>,
+        _change: db::BillableItemUpdateShape<'_>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn delete_billable_item(
+        &self,
+        _id: &str,
+        _source_expense_id: Option<&str>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_billable_items(
+        &self,
+        _scope: db::BillableItemScope<'_>,
+        _filter: db::BillableItemFilter,
+        _page: db::ListBillableItemsPage,
+    ) -> db::Result<Vec<db::BillableItem>> {
+        Self::unsupported()
+    }
+
+    async fn get_billable_items_consistent<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::BillableItem>>> {
+        Self::unsupported()
+    }
+
+    // ── expense ───────────────────────────────────────────────────────────
+
+    async fn create_expense(
+        &self,
+        _instance_id: &str,
+        _fields: &db::ExpenseFields,
+        _created_by_user_id: &str,
+    ) -> db::Result<db::Expense> {
+        Self::unsupported()
+    }
+
+    async fn get_expenses<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::Expense>>> {
+        Self::unsupported()
+    }
+
+    async fn update_expense(&self, _id: &str, _fields: &db::ExpenseFields) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn delete_expense(&self, _id: &str) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_expense_receipts(
+        &self,
+        _id: &str,
+        _expected: &[db::ExpenseReceipt],
+        _receipts: &[db::ExpenseReceipt],
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_expenses_in_range(
+        &self,
+        _instance_id: &str,
+        _from: &str,
+        _to: &str,
+    ) -> db::Result<Vec<db::Expense>> {
+        Self::unsupported()
+    }
+
+    async fn list_all_expenses_by_project(
+        &self,
+        _project_id: &str,
+    ) -> db::Result<Vec<db::Expense>> {
+        Self::unsupported()
+    }
+
+    async fn list_expenses(
+        &self,
+        _scope: db::ExpenseScope<'_>,
+        _category: Option<db::ExpenseCategory>,
+        _brand: Option<db::BrandFilter<'_>>,
+        _page: db::ListExpensesPage,
+    ) -> db::Result<Vec<db::Expense>> {
+        Self::unsupported()
+    }
+
+    async fn sum_vehicle_km_tenths(
+        &self,
+        _instance_id: &str,
+        _user_id: &str,
+        _from: &str,
+        _to: &str,
+    ) -> db::Result<i64> {
+        Self::unsupported()
+    }
+
+    // ── invoice ───────────────────────────────────────────────────────────
+
+    async fn get_invoices<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::Invoice>>> {
+        Self::unsupported()
+    }
+
+    async fn get_invoice_consistent(&self, _id: &str) -> db::Result<Option<db::Invoice>> {
+        Self::unsupported()
+    }
+
+    async fn create_invoice(
+        &self,
+        _invoice: &db::NewInvoice<'_>,
+    ) -> db::Result<Option<db::Invoice>> {
+        Self::unsupported()
+    }
+
+    async fn update_invoice_details(
+        &self,
+        _invoice_id: &str,
+        _expected_version: u64,
+        _reference: Option<&str>,
+        _notes: Option<&str>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn add_invoice_items(
+        &self,
+        _invoice_id: &str,
+        _project_id: &str,
+        _item_ids: &[String],
+        _new_items: &[db::NewBillableItem<'_>],
+        _expected_version: u64,
+    ) -> db::Result<Option<Vec<db::BillableItem>>> {
+        Self::unsupported()
+    }
+
+    async fn remove_invoice_items(
+        &self,
+        _invoice_id: &str,
+        _item_ids: &[String],
+        _expected_version: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn delete_invoice(
+        &self,
+        _invoice_id: &str,
+        _item_ids: &[String],
+        _expected_version: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn finalize_invoice(
+        &self,
+        _instance_id: &str,
+        _invoice_id: &str,
+        _expected_version: u64,
+        _finalized: &db::FinalizeInvoice<'_>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_invoice_payments(
+        &self,
+        _invoice_id: &str,
+        _expected_version: u64,
+        _payments: &[db::InvoicePayment],
+        _settled_date: Option<&str>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_invoice_sent(
+        &self,
+        _invoice_id: &str,
+        _sent_at: u64,
+        _to: &[String],
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_all_finalized_invoices(
+        &self,
+        _scope: db::InvoiceScope<'_>,
+    ) -> db::Result<Vec<db::Invoice>> {
+        Self::unsupported()
+    }
+
+    async fn set_invoice_pdf_key(&self, _invoice_id: &str, _key: &str) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_draft_invoice_brand(
+        &self,
+        _invoice_id: &str,
+        _brand_id: Option<&str>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn increment_invoice_counter(&self, _instance_id: &str) -> db::Result<u64> {
+        Self::unsupported()
+    }
+
+    async fn get_invoice_counter(&self, _instance_id: &str) -> db::Result<u64> {
+        Self::unsupported()
+    }
+
+    async fn set_last_invoice_number(
+        &self,
+        _instance_id: &str,
+        _new_value: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn invoice_number_used(&self, _instance_id: &str, _number: u32) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn list_invoices(
+        &self,
+        _scope: db::InvoiceScope<'_>,
+        _filter: db::InvoiceListFilter,
+        _brand: Option<db::BrandFilter<'_>>,
+        _page: db::ListInvoicesPage,
+    ) -> db::Result<Vec<db::Invoice>> {
+        Self::unsupported()
+    }
+
+    // ── credit_note ───────────────────────────────────────────────────────
+
+    async fn create_credit_note(
+        &self,
+        _note: &db::CreditNote,
+        _invoice_expected_version: u64,
+        _settled_date: Option<&str>,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn get_credit_notes<T: AsRef<str> + Sync>(
+        &self,
+        _ids: &[T],
+    ) -> db::Result<Vec<Option<db::CreditNote>>> {
+        Self::unsupported()
+    }
+
+    async fn get_credit_note_consistent(&self, _id: &str) -> db::Result<Option<db::CreditNote>> {
+        Self::unsupported()
+    }
+
+    async fn list_credit_notes(
+        &self,
+        _scope: db::CreditNoteScope<'_>,
+        _brand: Option<db::BrandFilter<'_>>,
+        _page: db::ListCreditNotesPage,
+    ) -> db::Result<Vec<db::CreditNote>> {
+        Self::unsupported()
+    }
+
+    async fn list_all_credit_notes(
+        &self,
+        _scope: db::CreditNoteScope<'_>,
+    ) -> db::Result<Vec<db::CreditNote>> {
+        Self::unsupported()
+    }
+
+    async fn increment_credit_note_counter(&self, _instance_id: &str) -> db::Result<u64> {
+        Self::unsupported()
+    }
+
+    async fn get_credit_note_counter(&self, _instance_id: &str) -> db::Result<u64> {
+        Self::unsupported()
+    }
+
+    async fn set_last_credit_note_number(
+        &self,
+        _instance_id: &str,
+        _new_value: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn credit_note_number_used(&self, _instance_id: &str, _number: u32) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_credit_note_pdf_key(&self, _id: &str, _key: &str) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn set_credit_note_sent(
+        &self,
+        _id: &str,
+        _sent_at: u64,
+        _to: &[String],
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    // ── brand ─────────────────────────────────────────────────────────────
+
+    async fn set_brands(
+        &self,
+        _instance_id: &str,
+        _previous: &[db::Brand],
+        _brands: &[db::Brand],
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+}
+
+impl db::HouseholdStore for Handler {
     // ── household ─────────────────────────────────────────────────────────
 
     async fn create_household_person(
@@ -749,468 +1503,7 @@ impl db::Handler for Handler {
         Self::unsupported()
     }
 
-    // ── project ───────────────────────────────────────────────────────────
-
-    async fn create_project(
-        &self,
-        _instance_id: &str,
-        _fields: &db::ProjectFields,
-    ) -> db::Result<db::Project> {
-        Self::unsupported()
-    }
-
-    async fn get_projects<T: AsRef<str> + Sync>(
-        &self,
-        _ids: &[T],
-    ) -> db::Result<Vec<Option<db::Project>>> {
-        Self::unsupported()
-    }
-
-    async fn list_projects_by_instance(&self, _instance_id: &str) -> db::Result<Vec<db::Project>> {
-        Self::unsupported()
-    }
-
-    async fn update_project(
-        &self,
-        _id: &str,
-        _change: db::ProjectUpdateShape<'_>,
-    ) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    // ── billable_item ─────────────────────────────────────────────────────
-
-    async fn create_billable_item(
-        &self,
-        _item: &db::NewBillableItem<'_>,
-    ) -> db::Result<db::BillableItem> {
-        Self::unsupported()
-    }
-
-    async fn rebill_expense(
-        &self,
-        _expense_id: &str,
-        _item: &db::NewBillableItem<'_>,
-    ) -> db::Result<Option<db::BillableItem>> {
-        Self::unsupported()
-    }
-
-    async fn get_billable_items<T: AsRef<str> + Sync>(
-        &self,
-        _ids: &[T],
-    ) -> db::Result<Vec<Option<db::BillableItem>>> {
-        Self::unsupported()
-    }
-
-    async fn update_billable_item(
-        &self,
-        _id: &str,
-        _invoice_id: Option<&str>,
-        _change: db::BillableItemUpdateShape<'_>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn delete_billable_item(
-        &self,
-        _id: &str,
-        _source_expense_id: Option<&str>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn list_billable_items(
-        &self,
-        _scope: db::BillableItemScope<'_>,
-        _filter: db::BillableItemFilter,
-        _page: db::ListBillableItemsPage,
-    ) -> db::Result<Vec<db::BillableItem>> {
-        Self::unsupported()
-    }
-
-    async fn get_billable_items_consistent<T: AsRef<str> + Sync>(
-        &self,
-        _ids: &[T],
-    ) -> db::Result<Vec<Option<db::BillableItem>>> {
-        Self::unsupported()
-    }
-
-    // ── expense ───────────────────────────────────────────────────────────
-
-    async fn create_expense(
-        &self,
-        _instance_id: &str,
-        _fields: &db::ExpenseFields,
-        _created_by_user_id: &str,
-    ) -> db::Result<db::Expense> {
-        Self::unsupported()
-    }
-
-    async fn get_expenses<T: AsRef<str> + Sync>(
-        &self,
-        _ids: &[T],
-    ) -> db::Result<Vec<Option<db::Expense>>> {
-        Self::unsupported()
-    }
-
-    async fn update_expense(&self, _id: &str, _fields: &db::ExpenseFields) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn delete_expense(&self, _id: &str) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_expense_receipts(
-        &self,
-        _id: &str,
-        _expected: &[db::ExpenseReceipt],
-        _receipts: &[db::ExpenseReceipt],
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn list_expenses_in_range(
-        &self,
-        _instance_id: &str,
-        _from: &str,
-        _to: &str,
-    ) -> db::Result<Vec<db::Expense>> {
-        Self::unsupported()
-    }
-
-    async fn list_all_expenses_by_project(
-        &self,
-        _project_id: &str,
-    ) -> db::Result<Vec<db::Expense>> {
-        Self::unsupported()
-    }
-
-    async fn list_expenses(
-        &self,
-        _scope: db::ExpenseScope<'_>,
-        _category: Option<db::ExpenseCategory>,
-        _brand: Option<db::BrandFilter<'_>>,
-        _page: db::ListExpensesPage,
-    ) -> db::Result<Vec<db::Expense>> {
-        Self::unsupported()
-    }
-
-    async fn sum_vehicle_km_tenths(
-        &self,
-        _instance_id: &str,
-        _user_id: &str,
-        _from: &str,
-        _to: &str,
-    ) -> db::Result<i64> {
-        Self::unsupported()
-    }
-
-    // ── invoice ───────────────────────────────────────────────────────────
-
-    async fn get_invoices<T: AsRef<str> + Sync>(
-        &self,
-        _ids: &[T],
-    ) -> db::Result<Vec<Option<db::Invoice>>> {
-        Self::unsupported()
-    }
-
-    async fn get_invoice_consistent(&self, _id: &str) -> db::Result<Option<db::Invoice>> {
-        Self::unsupported()
-    }
-
-    async fn create_invoice(
-        &self,
-        _invoice: &db::NewInvoice<'_>,
-    ) -> db::Result<Option<db::Invoice>> {
-        Self::unsupported()
-    }
-
-    async fn update_invoice_details(
-        &self,
-        _invoice_id: &str,
-        _expected_version: u64,
-        _reference: Option<&str>,
-        _notes: Option<&str>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn add_invoice_items(
-        &self,
-        _invoice_id: &str,
-        _project_id: &str,
-        _item_ids: &[String],
-        _new_items: &[db::NewBillableItem<'_>],
-        _expected_version: u64,
-    ) -> db::Result<Option<Vec<db::BillableItem>>> {
-        Self::unsupported()
-    }
-
-    async fn remove_invoice_items(
-        &self,
-        _invoice_id: &str,
-        _item_ids: &[String],
-        _expected_version: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn delete_invoice(
-        &self,
-        _invoice_id: &str,
-        _item_ids: &[String],
-        _expected_version: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn finalize_invoice(
-        &self,
-        _instance_id: &str,
-        _invoice_id: &str,
-        _expected_version: u64,
-        _finalized: &db::FinalizeInvoice<'_>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_invoice_payments(
-        &self,
-        _invoice_id: &str,
-        _expected_version: u64,
-        _payments: &[db::InvoicePayment],
-        _settled_date: Option<&str>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_invoice_sent(
-        &self,
-        _invoice_id: &str,
-        _sent_at: u64,
-        _to: &[String],
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn list_all_finalized_invoices(
-        &self,
-        _scope: db::InvoiceScope<'_>,
-    ) -> db::Result<Vec<db::Invoice>> {
-        Self::unsupported()
-    }
-
-    async fn set_invoice_pdf_key(&self, _invoice_id: &str, _key: &str) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_draft_invoice_brand(
-        &self,
-        _invoice_id: &str,
-        _brand_id: Option<&str>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn increment_invoice_counter(&self, _instance_id: &str) -> db::Result<u64> {
-        Self::unsupported()
-    }
-
-    async fn get_invoice_counter(&self, _instance_id: &str) -> db::Result<u64> {
-        Self::unsupported()
-    }
-
-    async fn set_last_invoice_number(
-        &self,
-        _instance_id: &str,
-        _new_value: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn invoice_number_used(&self, _instance_id: &str, _number: u32) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn list_invoices(
-        &self,
-        _scope: db::InvoiceScope<'_>,
-        _filter: db::InvoiceListFilter,
-        _brand: Option<db::BrandFilter<'_>>,
-        _page: db::ListInvoicesPage,
-    ) -> db::Result<Vec<db::Invoice>> {
-        Self::unsupported()
-    }
-
-    // ── credit_note ───────────────────────────────────────────────────────
-
-    async fn create_credit_note(
-        &self,
-        _note: &db::CreditNote,
-        _invoice_expected_version: u64,
-        _settled_date: Option<&str>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn get_credit_notes<T: AsRef<str> + Sync>(
-        &self,
-        _ids: &[T],
-    ) -> db::Result<Vec<Option<db::CreditNote>>> {
-        Self::unsupported()
-    }
-
-    async fn get_credit_note_consistent(&self, _id: &str) -> db::Result<Option<db::CreditNote>> {
-        Self::unsupported()
-    }
-
-    async fn list_credit_notes(
-        &self,
-        _scope: db::CreditNoteScope<'_>,
-        _brand: Option<db::BrandFilter<'_>>,
-        _page: db::ListCreditNotesPage,
-    ) -> db::Result<Vec<db::CreditNote>> {
-        Self::unsupported()
-    }
-
-    async fn list_all_credit_notes(
-        &self,
-        _scope: db::CreditNoteScope<'_>,
-    ) -> db::Result<Vec<db::CreditNote>> {
-        Self::unsupported()
-    }
-
-    async fn increment_credit_note_counter(&self, _instance_id: &str) -> db::Result<u64> {
-        Self::unsupported()
-    }
-
-    async fn get_credit_note_counter(&self, _instance_id: &str) -> db::Result<u64> {
-        Self::unsupported()
-    }
-
-    async fn set_last_credit_note_number(
-        &self,
-        _instance_id: &str,
-        _new_value: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn credit_note_number_used(&self, _instance_id: &str, _number: u32) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_credit_note_pdf_key(&self, _id: &str, _key: &str) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_credit_note_sent(
-        &self,
-        _id: &str,
-        _sent_at: u64,
-        _to: &[String],
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    // ── broadcast ─────────────────────────────────────────────────────────
-
-    async fn create_broadcast(&self, _broadcast: &db::Broadcast) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn claim_broadcast_recipient(&self, _id: &str, _index: usize) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_broadcast_progress(
-        &self,
-        _id: &str,
-        _seq: u64,
-        _next_batch_at: Option<u64>,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_broadcast_send_result(
-        &self,
-        _id: &str,
-        _index: usize,
-        _result: &db::BroadcastSendResult,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_broadcast_delivery(
-        &self,
-        _id: &str,
-        _index: usize,
-        _update: &db::DeliveryUpdate,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_broadcast_engagement(
-        &self,
-        _id: &str,
-        _index: usize,
-        _engagement: db::Engagement,
-        _at: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn get_broadcast_consistent(&self, _id: &str) -> db::Result<Option<db::Broadcast>> {
-        Self::unsupported()
-    }
-
-    async fn update_broadcast_draft(&self, _broadcast: &db::Broadcast) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_broadcast_test_sent(&self, _id: &str, _at: u64) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn start_broadcast_draft(
-        &self,
-        _id: &str,
-        _recipients: &[db::BroadcastRecipient],
-        _now: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn delete_broadcast_draft(&self, _id: &str) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn list_broadcasts(
-        &self,
-        _instance_id: &str,
-        _limit: i32,
-    ) -> db::Result<Vec<db::Broadcast>> {
-        Self::unsupported()
-    }
-
-    async fn set_broadcast_senders(
-        &self,
-        _instance_id: &str,
-        _previous: &[db::BroadcastSender],
-        _senders: &[db::BroadcastSender],
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn set_brands(
-        &self,
-        _instance_id: &str,
-        _previous: &[db::Brand],
-        _brands: &[db::Brand],
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
+    // ── household_event ───────────────────────────────────────────────────
 
     async fn set_household_events(
         &self,
@@ -1218,289 +1511,6 @@ impl db::Handler for Handler {
         _previous: &[db::HouseholdEvent],
         _events: &[db::HouseholdEvent],
     ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    // ── message_delivery ──────────────────────────────────────────────────
-
-    async fn record_message_delivery(
-        &self,
-        _ticket_id: &str,
-        _ses_message_id: &str,
-        _email: &str,
-        _update: &db::DeliveryUpdate,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn record_message_engagement(
-        &self,
-        _ticket_id: &str,
-        _ses_message_id: &str,
-        _engagement: db::Engagement,
-        _at: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn list_message_deliveries(
-        &self,
-        _ticket_id: &str,
-    ) -> db::Result<Vec<db::MessageDeliveryRow>> {
-        Self::unsupported()
-    }
-
-    // ── ticket ────────────────────────────────────────────────────────────
-
-    async fn get_tickets<T: AsRef<str> + Sync>(
-        &self,
-        _ids: &[T],
-    ) -> db::Result<Vec<Option<db::Ticket>>> {
-        Self::unsupported()
-    }
-
-    async fn increment_ticket_counter(&self, _instance_id: &str) -> db::Result<u64> {
-        Self::unsupported()
-    }
-
-    async fn create_ticket(
-        &self,
-        _instance_id: &str,
-        _number: u64,
-        _subject: &str,
-        _requester_emails: &[String],
-        _cc_emails: &[String],
-    ) -> db::Result<db::Ticket> {
-        Self::unsupported()
-    }
-
-    async fn create_ticket_with_id(
-        &self,
-        _id: &str,
-        _instance_id: &str,
-        _number: u64,
-        _subject: &str,
-        _requester_emails: &[String],
-        _cc_emails: &[String],
-    ) -> db::Result<Option<db::Ticket>> {
-        Self::unsupported()
-    }
-
-    async fn update_ticket(&self, _id: &str, _change: db::TicketUpdateShape<'_>) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn list_tickets(
-        &self,
-        _instance_id: &str,
-        _filter: db::TicketListFilter,
-        _page: db::ListTicketsPage,
-    ) -> db::Result<Vec<db::Ticket>> {
-        Self::unsupported()
-    }
-
-    async fn get_ticket_id_by_instance_number(
-        &self,
-        _instance_id: &str,
-        _number: u64,
-    ) -> db::Result<Option<String>> {
-        Self::unsupported()
-    }
-
-    // ── ticket_message ───────────────────────────────────────────────────
-
-    async fn create_ticket_message(
-        &self,
-        _ticket_id: &str,
-        _kind: db::TicketMessageKind,
-        _author_user_id: Option<&str>,
-        _from_email: Option<&str>,
-        _to_emails: &[String],
-        _cc_emails: &[String],
-        _body_text: Option<&str>,
-        _body_html: Option<&str>,
-        _in_reply_to: Option<&str>,
-        _references: Option<&str>,
-    ) -> db::Result<db::TicketMessage> {
-        Self::unsupported()
-    }
-
-    async fn create_ticket_message_with_id(
-        &self,
-        _id: &str,
-        _ticket_id: &str,
-        _kind: db::TicketMessageKind,
-        _author_user_id: Option<&str>,
-        _from_email: Option<&str>,
-        _to_emails: &[String],
-        _cc_emails: &[String],
-        _body_text: Option<&str>,
-        _body_html: Option<&str>,
-        _in_reply_to: Option<&str>,
-        _references: Option<&str>,
-    ) -> db::Result<Option<db::TicketMessage>> {
-        Self::unsupported()
-    }
-
-    async fn list_ticket_messages(&self, _ticket_id: &str) -> db::Result<Vec<db::TicketMessage>> {
-        Self::unsupported()
-    }
-
-    async fn update_ticket_message(
-        &self,
-        _id: &str,
-        _change: db::TicketMessageUpdateShape<'_>,
-    ) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn get_ticket_id_by_rfc_message_id(
-        &self,
-        _rfc_message_id: &str,
-    ) -> db::Result<Option<String>> {
-        Self::unsupported()
-    }
-
-    // ── processed_message ─────────────────────────────────────────────────
-
-    async fn claim_processed_message(
-        &self,
-        _ses_message_id: &str,
-        _now: u64,
-        _claimed_until: u64,
-        _expires_at: u64,
-    ) -> db::Result<db::InboundClaim> {
-        Self::unsupported()
-    }
-
-    async fn complete_processed_message(
-        &self,
-        _ses_message_id: &str,
-        _claimed_until: u64,
-        _now: u64,
-    ) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn release_processed_message(
-        &self,
-        _ses_message_id: &str,
-        _claimed_until: u64,
-        _now: u64,
-    ) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    // ── email_suppression ─────────────────────────────────────────────────
-
-    async fn get_email_suppressions<T: AsRef<str> + Sync>(
-        &self,
-        _emails: &[T],
-    ) -> db::Result<Vec<Option<db::EmailSuppression>>> {
-        Self::unsupported()
-    }
-
-    async fn record_email_suppression(
-        &self,
-        _email: &str,
-        _reason: db::SuppressionReason,
-        _detail: Option<&str>,
-        _now: u64,
-    ) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn delete_email_suppression(&self, _email: &str) -> db::Result<bool> {
-        Self::unsupported()
-    }
-
-    async fn scan_email_suppressions(
-        &self,
-        _cursor: Option<db::ScanCursor>,
-    ) -> db::Result<db::ScanPage<db::EmailSuppression>> {
-        Self::unsupported()
-    }
-
-    // ── webauthn_credential ───────────────────────────────────────────────
-
-    async fn create_webauthn_credential(
-        &self,
-        _id: &str,
-        _user_id: &str,
-        _name: &str,
-        _passkey_json: &str,
-    ) -> db::Result<db::WebauthnCredential> {
-        Self::unsupported()
-    }
-
-    async fn get_webauthn_credential(
-        &self,
-        _id: &str,
-    ) -> db::Result<Option<db::WebauthnCredential>> {
-        Self::unsupported()
-    }
-
-    async fn list_webauthn_credentials_by_user(
-        &self,
-        _user_id: &str,
-    ) -> db::Result<Vec<db::WebauthnCredential>> {
-        Self::unsupported()
-    }
-
-    async fn count_webauthn_credentials_by_user(&self, _user_id: &str) -> db::Result<usize> {
-        Self::unsupported()
-    }
-
-    async fn update_webauthn_credential(
-        &self,
-        _id: &str,
-        _change: db::WebauthnCredentialUpdate,
-    ) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn delete_webauthn_credential(&self, _id: &str) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    // ── ephemeral_state (generic) ────────────────────────────────────────────
-
-    async fn put_ephemeral_state(
-        &self,
-        _id: &str,
-        _kind: &str,
-        _payload: &str,
-        _expires_at: u64,
-    ) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn get_ephemeral_state(&self, _id: &str) -> db::Result<Option<db::EphemeralState>> {
-        Self::unsupported()
-    }
-
-    async fn delete_ephemeral_state(&self, _id: &str) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    // ── WebAuthn challenge state ──────────────────────────────────────────────
-
-    async fn put_webauthn_state(
-        &self,
-        _id: &str,
-        _kind: &str,
-        _user_id: Option<&str>,
-        _state_json: &str,
-        _expires_at: u64,
-    ) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn get_webauthn_state(&self, _id: &str) -> db::Result<Option<db::WebauthnState>> {
-        Self::unsupported()
-    }
-
-    async fn delete_webauthn_state(&self, _id: &str) -> db::Result<()> {
         Self::unsupported()
     }
 }
