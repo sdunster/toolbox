@@ -1,16 +1,17 @@
 import { Suspense, useMemo, useState } from "react";
 import { graphql } from "react-relay";
 import { useSearchParams } from "react-router";
-import type {
-  ExpenseCategoryType,
-  ExpenseListPageQuery,
-} from "./__generated__/ExpenseListPageQuery.graphql";
+import type { ExpenseListPageQuery } from "./__generated__/ExpenseListPageQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { inputBase } from "../../components/ui/inputStyles";
-import { localToday } from "../../lib/dates";
-import { EXPENSE_CATEGORIES, financialYearOf } from "../../lib/expenses";
+import {
+  EXPENSE_CATEGORIES,
+  expenseCategoryFromParam,
+  type ExpenseCategory,
+} from "../../lib/expenses";
+import { expenseListQuery, vehicleKmYear } from "./pageQueries";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { InstanceBrandFilter } from "./BrandSelect";
 import { ExpenseList } from "./ExpenseList";
@@ -59,13 +60,6 @@ const expenseListPageQuery = graphql`
 `;
 /* eslint-enable relay/unused-fields */
 
-function categoryFromParam(param: string | null): ExpenseCategoryType | null {
-  return (
-    EXPENSE_CATEGORIES.find((c) => c.value === param?.toUpperCase())?.value ??
-    null
-  );
-}
-
 function Content({
   instanceId,
   slug,
@@ -74,7 +68,7 @@ function Content({
 }: {
   instanceId: string;
   slug: string;
-  category: ExpenseCategoryType | null;
+  category: ExpenseCategory | null;
   brandId: string | null;
 }) {
   // Captured once per mount; later filter changes refetch through
@@ -84,7 +78,13 @@ function Content({
   const [refreshKey, setRefreshKey] = useState(0);
   const data = useRetryableLazyLoadQuery<ExpenseListPageQuery>(
     expenseListPageQuery,
-    { instanceId, slug, category: initialCategory, brandId: initialBrandId },
+    expenseListQuery.variables({
+      instanceId,
+      slug,
+      category: initialCategory,
+      brandId: initialBrandId,
+    }),
+    { fetchPolicy: expenseListQuery.fetchPolicy },
   );
   const currency = data.instance?.financeSettings?.currency ?? "AUD";
   const gstRegistered = data.instance?.financeSettings?.gstRegistered ?? false;
@@ -97,7 +97,6 @@ function Content({
     () => allProjects.filter((p) => !p.archived),
     [allProjects],
   );
-  const financialYear = financialYearOf(localToday()) ?? 0;
   const bump = () => setRefreshKey((k) => k + 1);
 
   return (
@@ -106,7 +105,7 @@ function Content({
         <Suspense fallback={<LoadingIndicator />}>
           <VehicleKmSummary
             instanceId={instanceId}
-            financialYear={financialYear}
+            financialYear={vehicleKmYear()}
             refreshKey={refreshKey}
           />
         </Suspense>
@@ -149,7 +148,7 @@ function Content({
  */
 export function ExpenseListPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const category = categoryFromParam(searchParams.get("category"));
+  const category = expenseCategoryFromParam(searchParams.get("category"));
   const brandId = searchParams.get("brand");
   const setParam = (key: string, value: string | null) =>
     setSearchParams(

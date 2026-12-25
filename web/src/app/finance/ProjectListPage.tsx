@@ -6,6 +6,7 @@ import type { ProjectListPageQuery } from "./__generated__/ProjectListPageQuery.
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
+import { projectListQuery } from "./pageQueries";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { CreateProjectForm } from "./CreateProjectForm";
 
@@ -32,14 +33,10 @@ function ProjectList({
   includeArchived: boolean;
 }) {
   const paths = useInstancePaths();
-  // `store-and-network`: `projects` is a plain list, not a `@connection`, so
-  // a project created (or archived) elsewhere isn't spliced into a cached
-  // copy of it — coming back to this page shows the cached list instantly
-  // and then refreshes it.
   const data = useRetryableLazyLoadQuery<ProjectListPageQuery>(
     projectListPageQuery,
-    { instanceId, includeArchived },
-    { fetchPolicy: "store-and-network" },
+    projectListQuery.variables({ instanceId, includeArchived }),
+    { fetchPolicy: projectListQuery.fetchPolicy },
   );
 
   if (data.projects.length === 0) {

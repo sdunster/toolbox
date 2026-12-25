@@ -52,6 +52,17 @@ function toSection(segment: string | undefined): Section | null {
 }
 
 /**
+ * The section an `/app/…` pathname is in, as far as the path alone can tell:
+ * for code that can't wait for the user's instances. `resolveAppLocation` is
+ * what decides.
+ */
+export function sectionOfPath(pathname: string): Section | null {
+  const [first, second] = segmentsOf(pathname);
+  if (first === undefined || APP_OWN.has(first.toLowerCase())) return null;
+  return toSection(second) ?? toSection(first);
+}
+
+/**
  * Reads an `/app/…` pathname. The first segment is an instance's slug only
  * when it is one of the user's *and* what follows is nothing or a section.
  * The second half is what keeps an instance whose slug is `household` or
@@ -92,6 +103,11 @@ export function defaultInstance(
 /** A legacy pathname, under the instance it is to be shown in. */
 export function legacyPathIn(slug: string, pathname: string): string {
   return `/app/${[slug, ...segmentsOf(pathname)].join("/")}`;
+}
+
+/** What follows the slug in an instance's pathname: `/tickets/open`. */
+export function pathInInstance(pathname: string): string {
+  return `/${segmentsOf(pathname).slice(1).join("/")}`;
 }
 
 /** An instance's pathname with another instance's slug in place of its own. */

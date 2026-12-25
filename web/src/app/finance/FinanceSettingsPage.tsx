@@ -4,6 +4,7 @@ import type { FinanceSettingsPageQuery } from "./__generated__/FinanceSettingsPa
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
+import { financeSettingsQuery } from "./pageQueries";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { FinanceSettingsForm } from "./FinanceSettingsForm";
 import { InvoiceNumberingForm } from "./InvoiceNumberingForm";
@@ -25,7 +26,8 @@ const financeSettingsPageQuery = graphql`
 function Content({ slug }: { slug: string }) {
   const data = useRetryableLazyLoadQuery<FinanceSettingsPageQuery>(
     financeSettingsPageQuery,
-    { slug },
+    financeSettingsQuery.variables({ slug }),
+    { fetchPolicy: financeSettingsQuery.fetchPolicy },
   );
 
   if (!data.instance) {

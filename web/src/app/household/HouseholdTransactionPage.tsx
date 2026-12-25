@@ -11,6 +11,7 @@ import type { HouseholdTransactionPageInvoiceQuery } from "./__generated__/House
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
+import { transactionQuery } from "./pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { HouseholdReceiptList } from "./HouseholdReceiptList";
 import { HouseholdTxnEditor } from "./HouseholdTxnEditor";
@@ -382,8 +383,8 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
   const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<HouseholdTransactionPageQuery>(
     householdTransactionPageQuery,
-    { instanceId, ids: [txnId] },
-    { fetchPolicy: "store-and-network" },
+    transactionQuery.variables({ instanceId, txnId }),
+    { fetchPolicy: transactionQuery.fetchPolicy },
   );
   const [editing, setEditing] = useState(false);
   const t = data.householdTransactionsById[0];

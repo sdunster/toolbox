@@ -12,6 +12,7 @@ import { LinkedContext } from "./txnDetails";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
+import { exploreQuery } from "./pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import {
@@ -26,6 +27,7 @@ import {
   categoryGroup,
   crossTab,
   DIMENSIONS,
+  exploreView,
   filterLines,
   groupBy,
   lineAmount,
@@ -42,6 +44,7 @@ import {
   type Dimension,
   type ExploreFilters,
   type ExploreLine,
+  type ExploreView,
   type Group,
   type MonthTotal,
   type PeriodId,
@@ -142,13 +145,6 @@ const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
 const td = "px-3 py-2 align-top text-sm text-ink";
 const linkButton =
   "text-sm text-accent underline-offset-2 hover:underline focus-visible:underline";
-
-/** When a payment that covers a period is counted. */
-type Basis = "SPREAD" | "PAID";
-
-function isPeriod(id: string | null): id is PeriodId {
-  return PERIODS.some((p) => p.id === id);
-}
 
 /** What the page calls each dimension in a filter chip. */
 const DIMENSION_LABELS: Record<Dimension, string> = {
@@ -595,7 +591,7 @@ function Content({
 }: {
   instanceId: string;
   period: PeriodId;
-  basis: Basis;
+  basis: ExploreView["basis"];
   filters: ExploreFilters;
   setParam: (key: Dimension | "kind", value: string | undefined) => void;
   /** Several filters in one step; `undefined` removes one. */
@@ -609,10 +605,8 @@ function Content({
   const range = periodRange(period, today);
   const data = useRetryableLazyLoadQuery<HouseholdExplorePageQuery>(
     householdExplorePageQuery,
-    // Two years of rates (the most the API reads at once), for the AUD
-    // equivalent of a linked transaction in an opened row.
-    { instanceId, ...range, basis, fxFrom: isoDaysAgo(730), fxTo: today },
-    { fetchPolicy: "store-and-network" },
+    exploreQuery.variables({ instanceId, period, basis, today }),
+    { fetchPolicy: exploreQuery.fetchPolicy },
   );
   const [shown, setShown] = useState(PAGE);
   // The lines whose details are showing.
@@ -1393,9 +1387,7 @@ function Content({
  */
 export function HouseholdExplorePage() {
   const [params, setParams] = useSearchParams();
-  const periodParam = params.get("period");
-  const period: PeriodId = isPeriod(periodParam) ? periodParam : "12m";
-  const basis: Basis = params.get("basis") === "paid" ? "PAID" : "SPREAD";
+  const { period, basis } = exploreView(params);
   const filters: ExploreFilters = {};
   for (const d of DIMENSIONS) {
     const v = params.get(d);

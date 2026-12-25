@@ -5,6 +5,7 @@ import type {
   TicketListPageQuery,
   TicketStatusFilterType,
 } from "./__generated__/TicketListPageQuery.graphql";
+import { ticketListQuery } from "../support/pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { useCurrentUser } from "../../auth/useCurrentUser";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
@@ -59,7 +60,12 @@ function Content({
 
   const data = useRetryableLazyLoadQuery<TicketListPageQuery>(
     ticketListPageQuery,
-    { instanceId, status: initialStatus, assignedTo: initialAssignedTo },
+    ticketListQuery.variables({
+      instanceId,
+      status: initialStatus,
+      assignedTo: initialAssignedTo,
+    }),
+    { fetchPolicy: ticketListQuery.fetchPolicy },
   );
 
   return (

@@ -1,6 +1,30 @@
-import { lazy, type ComponentType } from "react";
+import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 
 const RELOAD_FLAG_PREFIX = "lazy-reload:";
+
+/**
+ * A chunk that couldn't be loaded, even after a reload. React keeps the
+ * failure for the life of the page, so only another reload can recover:
+ * `PageErrorFallback` offers that in place of "Try again".
+ */
+export class ChunkLoadError extends Error {
+  constructor(name: string, cause: unknown) {
+    super(
+      `Failed to load "${name}": ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "ChunkLoadError";
+  }
+}
+
+export type LazyChunk<T extends ComponentType<unknown>> =
+  LazyExoticComponent<T> & {
+    /** Starts the download ahead of rendering. A failure is left for the
+     * render to meet: it tries again, and reloads if that fails too. */
+    preload: () => void;
+    /** Whether the code has arrived, so rendering it won't suspend for long. */
+    isLoaded: () => boolean;
+  };
 
 /**
  * Wraps React.lazy so that a failed dynamic import (typically a stale chunk
@@ -12,11 +36,28 @@ const RELOAD_FLAG_PREFIX = "lazy-reload:";
 export function lazyWithReload<T extends ComponentType<unknown>>(
   name: string,
   factory: () => Promise<{ default: T }>,
-) {
+): LazyChunk<T> {
   const flagKey = `${RELOAD_FLAG_PREFIX}${name}`;
-  return lazy(async () => {
+  let loading: Promise<{ default: T }> | null = null;
+  let loaded = false;
+
+  function load(): Promise<{ default: T }> {
+    loading ??= factory().then(
+      (mod) => {
+        loaded = true;
+        return mod;
+      },
+      (error: unknown) => {
+        loading = null;
+        throw error;
+      },
+    );
+    return loading;
+  }
+
+  const component = lazy(async () => {
     try {
-      const mod = await factory();
+      const mod = await load();
       // Loaded successfully; clear any prior reload marker.
       sessionStorage.removeItem(flagKey);
       return mod;
@@ -30,7 +71,12 @@ export function lazyWithReload<T extends ComponentType<unknown>>(
         return new Promise<{ default: T }>(() => {});
       }
       // Already reloaded once and still failing — surface the error.
-      throw error;
+      throw new ChunkLoadError(name, error);
     }
+  });
+
+  return Object.assign(component, {
+    preload: () => void load().catch(() => {}),
+    isLoaded: () => loaded,
   });
 }

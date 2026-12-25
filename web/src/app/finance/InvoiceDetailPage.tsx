@@ -7,6 +7,7 @@ import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoad
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { ButtonLink } from "../../components/ui/Button";
+import { invoiceDetailQuery } from "./pageQueries";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { InvoicePreview } from "./InvoicePreview";
 import { InvoiceDraftPanel } from "./InvoiceDraftPanel";
@@ -41,7 +42,8 @@ function Content({ id, isOwner }: { id: string; isOwner: boolean }) {
   const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<InvoiceDetailPageQuery>(
     invoiceDetailPageQuery,
-    { id },
+    invoiceDetailQuery.variables({ id }),
+    { fetchPolicy: invoiceDetailQuery.fetchPolicy },
   );
 
   const elsewhere = useOwnerLocation(data.invoice?.project.instance.slug);

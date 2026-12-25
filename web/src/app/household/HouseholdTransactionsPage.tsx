@@ -11,10 +11,7 @@ import { graphql } from "react-relay";
 import { Link, useSearchParams } from "react-router";
 import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdTransactionsPageNamesQuery } from "./__generated__/HouseholdTransactionsPageNamesQuery.graphql";
-import type {
-  HouseholdTransactionsPageQuery,
-  HouseholdTransactionFilter,
-} from "./__generated__/HouseholdTransactionsPageQuery.graphql";
+import type { HouseholdTransactionsPageQuery } from "./__generated__/HouseholdTransactionsPageQuery.graphql";
 import {
   Aud,
   DisclosureButton,
@@ -31,6 +28,7 @@ import {
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
+import { transactionNamesQuery, transactionsQuery } from "./pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import { accountLabel, isoDaysAgo, KIND_LABELS } from "../../lib/household";
@@ -80,7 +78,7 @@ const namesQuery = graphql`
   }
 `;
 
-const transactionsQuery = graphql`
+const transactionsPageQuery = graphql`
   query HouseholdTransactionsPageQuery(
     $instanceId: ID!
     $accountId: ID
@@ -297,8 +295,8 @@ function Filters({
 }) {
   const data = useRetryableLazyLoadQuery<HouseholdTransactionsPageNamesQuery>(
     namesQuery,
-    { instanceId },
-    { fetchPolicy: "store-and-network" },
+    transactionNamesQuery.variables({ instanceId }),
+    { fetchPolicy: transactionNamesQuery.fetchPolicy },
   );
   const v = (k: string) => params.get(k) ?? "";
   const on = (k: string) => (value: string) =>
@@ -608,23 +606,10 @@ function Results({
   setFrom: (from: string) => void;
 }) {
   const paths = useInstancePaths();
-  const rateFrom = new Date(
-    Date.parse(`${query.from}T00:00:00Z`) - 14 * 86_400_000,
-  )
-    .toISOString()
-    .slice(0, 10);
   const data = useRetryableLazyLoadQuery<HouseholdTransactionsPageQuery>(
-    transactionsQuery,
-    {
-      instanceId,
-      accountId: query.accountId,
-      from: query.from,
-      to: query.to,
-      rateFrom,
-      filter: query.filter as HouseholdTransactionFilter,
-      search: query.filter.search ?? null,
-    },
-    { fetchPolicy: "store-and-network" },
+    transactionsPageQuery,
+    transactionsQuery.variables({ instanceId, query }),
+    { fetchPolicy: transactionsQuery.fetchPolicy },
   );
   const [shown, setShown] = useState(PAGE);
   // The rows whose details are showing.
@@ -844,7 +829,8 @@ function Content({
 }) {
   const data = useRetryableLazyLoadQuery<HouseholdTransactionsPageNamesQuery>(
     namesQuery,
-    { instanceId },
+    transactionNamesQuery.variables({ instanceId }),
+    // The filters above keep them fresh.
     { fetchPolicy: "store-or-network" },
   );
   const names: Names = useMemo(

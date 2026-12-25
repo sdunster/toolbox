@@ -313,10 +313,23 @@ delete-suppressed-destination` command for SES's own list).
     them to the last-used instance of the right kind, and the ticket, project and invoice pages
     then move to the record's own instance (`useOwnerLocation`). A new record page whose query can
     read its instance's slug should do the same.
-  - **A new section goes in `SECTION_KINDS`** (`appLocation.ts`) as well as the routes. The first
-    segment is a slug only if what follows is a section, which is what lets an instance be called
+  - **A new section goes in `SECTION_KINDS`** (`appLocation.ts`) as well as its product's routes. The
+    first segment is a slug only if what follows is a section, which is what lets an instance be called
     `household` or `tickets`; `settings`, `admin` and `oauth` are always the app's own, so an
     instance with one of those slugs can't be opened.
+  - **Each product is its own chunk** (`web/src/app/products.ts`: `support/SupportRoutes.tsx`,
+    `finance/FinanceRoutes.tsx`, `household/HouseholdRoutes.tsx`). It imports nothing from another
+    product, and the shell nothing from any; `productSplit.test.ts` fails otherwise. Shared code
+    goes in `components/`, `lib/` or `app/`.
+  - **A page's query is described once, in its product's `pageQueries.ts`** (variables, fetch
+    policy), read by the page and by what preloads it: the page's data is asked for while its code
+    downloads, and when a link to it is pointed at or pressed. The answer waits underneath Relay
+    (`lib/preloadedResponses.ts`) and is used once, so the page's fetch policy, retry and refresh
+    are unaffected. A new page adds an entry to `pagePreloads` there and a row to
+    `pagePreloads.test.tsx`, which counts the requests: variables worked out separately in the page
+    would send two.
+  - **`InstanceRoute` remounts everything under it when the instance changes**, so a page needn't
+    reset its own state.
 
 - **Two senders, deliberately.** System mail (login codes — anything not scoped to an instance)
   sends from `MAIL_FROM`. Instance mail (replies, notifications) sends from that instance's own

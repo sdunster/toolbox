@@ -7,6 +7,7 @@ import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoad
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { ButtonLink } from "../../components/ui/Button";
+import { projectDetailQuery } from "./pageQueries";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { ProjectEditForm } from "./ProjectEditForm";
 import { ProjectBillableItems } from "./ProjectBillableItems";
@@ -47,7 +48,8 @@ function Content({ id }: { id: string }) {
   const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<ProjectDetailPageQuery>(
     projectDetailPageQuery,
-    { id },
+    projectDetailQuery.variables({ id }),
+    { fetchPolicy: projectDetailQuery.fetchPolicy },
   );
 
   const elsewhere = useOwnerLocation(data.project?.instance.slug);

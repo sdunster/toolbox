@@ -118,6 +118,16 @@ export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number]["value"];
 
 export const VEHICLE_KM = "VEHICLE_KM" satisfies ExpenseCategory;
 
+/** The category a `?category=` names, in any case; `null` if none. */
+export function expenseCategoryFromParam(
+  param: string | null,
+): ExpenseCategory | null {
+  return (
+    EXPENSE_CATEGORIES.find((c) => c.value === param?.toUpperCase())?.value ??
+    null
+  );
+}
+
 export function categoryLabel(value: string): string {
   return EXPENSE_CATEGORIES.find((c) => c.value === value)?.label ?? value;
 }

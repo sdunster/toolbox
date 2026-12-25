@@ -13,6 +13,7 @@ import { Card } from "../../components/ui/Card";
 import { Button } from "../../components/ui/Button";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
 import { clientInput, initialClientValues } from "../../lib/clients";
+import { clientListQuery } from "./pageQueries";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { ClientFields } from "./ClientFields";
 
@@ -171,11 +172,10 @@ function ClientList({
   instanceId: string;
   includeArchived: boolean;
 }) {
-  // `store-and-network`, as on the projects page: `clients` is a plain list.
   const data = useRetryableLazyLoadQuery<ClientListPageQuery>(
     clientListPageQuery,
-    { instanceId, includeArchived },
-    { fetchPolicy: "store-and-network" },
+    clientListQuery.variables({ instanceId, includeArchived }),
+    { fetchPolicy: clientListQuery.fetchPolicy },
   );
   if (data.clients.length === 0) {
     return (

@@ -2,6 +2,7 @@ import { graphql } from "react-relay";
 import type { VehicleKmSummaryQuery } from "./__generated__/VehicleKmSummaryQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import { kmCapStatus } from "../../lib/expenses";
+import { vehicleKmQuery } from "./pageQueries";
 
 const vehicleKmSummaryQuery = graphql`
   query VehicleKmSummaryQuery($instanceId: ID!, $financialYear: Int!)
@@ -42,8 +43,8 @@ export function VehicleKmSummary({
 }) {
   const data = useRetryableLazyLoadQuery<VehicleKmSummaryQuery>(
     vehicleKmSummaryQuery,
-    { instanceId, financialYear },
-    { fetchKey: refreshKey, fetchPolicy: "store-and-network" },
+    vehicleKmQuery.variables({ instanceId, financialYear }),
+    { fetchKey: refreshKey, fetchPolicy: vehicleKmQuery.fetchPolicy },
   );
   const summary = data.vehicleKmSummary;
   const total = Number(summary.totalKm);

@@ -11,6 +11,7 @@ import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoad
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { Button } from "../../components/ui/Button";
+import { holdingQuery } from "./pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { localToday } from "../../lib/dates";
 import { formatCents } from "../../lib/money";
@@ -133,8 +134,8 @@ function Content({
   // can move this one's figures.
   const data = useRetryableLazyLoadQuery<HouseholdHoldingPageQuery>(
     householdHoldingPageQuery,
-    { instanceId, id: holdingId },
-    { fetchKey: refresh, fetchPolicy: "store-and-network" },
+    holdingQuery.variables({ instanceId, holdingId }),
+    { fetchKey: refresh, fetchPolicy: holdingQuery.fetchPolicy },
   );
   /** Which form is open: a new entry, one being corrected, or the details. */
   const [open, setOpen] = useState<"new" | "details" | { edit: string } | null>(

@@ -4,8 +4,15 @@ import {
   RecordSource,
   Store,
   type FetchFunction,
+  type GraphQLResponse,
+  type RequestParameters,
+  type Variables,
 } from "relay-runtime";
 import { fetchGraphQL } from "./graphql";
+import {
+  PreloadedResponses,
+  setPreloadedResponses,
+} from "./preloadedResponses";
 
 type GetTokenFn = () => Promise<string>;
 
@@ -19,6 +26,9 @@ type GetTokenFn = () => Promise<string>;
  * token exists). `onUnauthorized` fires on a definitive 401 from the server
  * (expired/revoked token).
  *
+ * A query whose answer was fetched ahead of its page (`preloadQueries`) is
+ * given that answer instead of a second request — see `PreloadedResponses`.
+ *
  * Step 8b adds a third, requester-token environment for the public submit
  * form (`/submit/:slug`) alongside this one and the unauthenticated
  * singleton below — same shape, a fixed capability token instead of a
@@ -29,7 +39,10 @@ export function createAuthenticatedGraphQLEnvironment(
   onTokenError: () => void,
   onUnauthorized: () => void,
 ): Environment {
-  const _fetchGraphQL: FetchFunction = async (request, variables) => {
+  const send = async (
+    request: RequestParameters,
+    variables: Variables,
+  ): Promise<GraphQLResponse> => {
     let token: string;
     try {
       token = await getToken();
@@ -45,10 +58,26 @@ export function createAuthenticatedGraphQLEnvironment(
     });
   };
 
-  return new Environment({
+  const preloaded = new PreloadedResponses(send);
+  const _fetchGraphQL: FetchFunction = async (request, variables) => {
+    if (request.operationKind !== "mutation") {
+      return await (preloaded.take(request, variables) ??
+        send(request, variables));
+    }
+    try {
+      return await send(request, variables);
+    } finally {
+      // Anything fetched ahead may be from before this change.
+      preloaded.clear();
+    }
+  };
+
+  const environment = new Environment({
     network: Network.create(_fetchGraphQL),
     store: new Store(new RecordSource()),
   });
+  setPreloadedResponses(environment, preloaded);
+  return environment;
 }
 
 /**

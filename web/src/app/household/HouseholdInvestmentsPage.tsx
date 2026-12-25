@@ -7,6 +7,7 @@ import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoad
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { Button } from "../../components/ui/Button";
+import { investmentsQuery } from "./pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { localToday } from "../../lib/dates";
 import { formatBps, ownersLabel } from "../../lib/householdPortfolio";
@@ -102,8 +103,8 @@ function Content({ instanceId }: { instanceId: string }) {
   );
   const data = useRetryableLazyLoadQuery<HouseholdInvestmentsPageQuery>(
     householdInvestmentsPageQuery,
-    { instanceId },
-    { fetchKey: refresh, fetchPolicy: "store-and-network" },
+    investmentsQuery.variables({ instanceId }),
+    { fetchKey: refresh, fetchPolicy: investmentsQuery.fetchPolicy },
   );
   const { holdings, groups, totals, problems } = data.householdPortfolio;
   const people = data.householdPeople;

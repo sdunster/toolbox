@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { BrowserRouter, Routes, Route } from "react-router";
 import { ErrorBoundary } from "react-error-boundary";
 
+import { loadProductAt } from "./app/products";
 import { lazyWithReload } from "./lib/lazyWithReload";
 import LoadingIndicator from "./components/LoadingIndicator";
 import PageErrorFallback from "./components/PageErrorFallback";
@@ -11,7 +12,12 @@ import Home from "./home/Home";
 
 // Everything else is its own lazily-loaded chunk.
 const LoginRoute = lazyWithReload("login", () => import("./auth/LoginRoute"));
-const AppRoute = lazyWithReload("app", () => import("./app/AppRoute"));
+const AppRoute = lazyWithReload("app", () => {
+  // The product's code is needed as soon as the shell knows who is signed in,
+  // so it downloads alongside the shell instead of after that.
+  loadProductAt(window.location.pathname);
+  return import("./app/AppRoute");
+});
 const SubmitRoute = lazyWithReload(
   "submit",
   () => import("./submit/SubmitRoute"),

@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { graphql } from "react-relay";
 import { Navigate, useParams } from "react-router";
+import { ticketThreadQuery } from "../support/pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { useInstancePaths, useOwnerLocation } from "../SelectedInstanceContext";
 import type { TicketThreadPageQuery } from "./__generated__/TicketThreadPageQuery.graphql";
@@ -26,7 +27,8 @@ function Content({ id }: { id: string }) {
   const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<TicketThreadPageQuery>(
     ticketThreadPageQuery,
-    { id },
+    ticketThreadQuery.variables({ id }),
+    { fetchPolicy: ticketThreadQuery.fetchPolicy },
   );
 
   const elsewhere = useOwnerLocation(data.ticket?.instance.slug);

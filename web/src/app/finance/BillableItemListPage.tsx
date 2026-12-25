@@ -10,6 +10,12 @@ import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { BillableItemList } from "./BillableItemList";
+import {
+  BILLABLE_ITEM_FILTERS,
+  billableItemFilterFromParam,
+  type BillableItemFilter,
+} from "./filters";
+import { billableItemListQuery } from "./pageQueries";
 
 const billableItemListPageQuery = graphql`
   query BillableItemListPageQuery(
@@ -28,31 +34,6 @@ const billableItemListPageQuery = graphql`
   }
 `;
 
-const FILTERS: Array<{
-  value: BillableItemFilterType;
-  param: string;
-  label: string;
-  empty: string;
-}> = [
-  { value: "ALL", param: "all", label: "All", empty: "No billable items yet." },
-  {
-    value: "UNBILLED",
-    param: "unbilled",
-    label: "Unbilled",
-    empty: "Nothing unbilled — every item is on an invoice.",
-  },
-  {
-    value: "BILLED",
-    param: "billed",
-    label: "Billed",
-    empty: "No items are on an invoice yet.",
-  },
-];
-
-function filterFromParam(param: string | null) {
-  return FILTERS.find((f) => f.param === param) ?? FILTERS[0];
-}
-
 /**
  * All / Unbilled / Billed. Buttons with `aria-pressed` rather than a
  * tablist — they filter one list in place, they don't switch panels.
@@ -70,7 +51,7 @@ function FilterTabs({
       aria-label="Filter billable items"
       className="inline-flex rounded-md border border-line bg-surface p-0.5"
     >
-      {FILTERS.map((f) => {
+      {BILLABLE_ITEM_FILTERS.map((f) => {
         const active = f.value === current;
         return (
           <button
@@ -100,7 +81,7 @@ function Content({
 }: {
   instanceId: string;
   slug: string;
-  filter: (typeof FILTERS)[number];
+  filter: BillableItemFilter;
 }) {
   // Captured once per mount (per instance, via the `key` below); later
   // filter changes go through `BillableItemList`'s own refetch, like the
@@ -108,7 +89,12 @@ function Content({
   const [initialFilter] = useState(filter.value);
   const data = useRetryableLazyLoadQuery<BillableItemListPageQuery>(
     billableItemListPageQuery,
-    { instanceId, slug, filter: initialFilter },
+    billableItemListQuery.variables({
+      instanceId,
+      slug,
+      filter: initialFilter,
+    }),
+    { fetchPolicy: billableItemListQuery.fetchPolicy },
   );
   const currency = data.instance?.financeSettings?.currency ?? "AUD";
 
@@ -132,7 +118,7 @@ function Content({
  */
 export function BillableItemListPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const filter = filterFromParam(searchParams.get("filter"));
+  const filter = billableItemFilterFromParam(searchParams.get("filter"));
 
   return (
     <RequireFinanceInstance purpose="see its billable items">

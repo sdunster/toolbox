@@ -10,6 +10,7 @@ import {
 } from "./appLocation";
 import { InstanceSwitcher } from "./InstanceSwitcher";
 import { instancePaths } from "./paths";
+import { usePreloadLinks } from "./usePreloadLinks";
 import { SelectedInstanceContext } from "./SelectedInstanceContext";
 import {
   getStoredSelectedInstanceId,
@@ -100,6 +101,7 @@ export default function AppShell() {
   const logout = useLogout();
   const navigate = useNavigate();
   const { pathname } = useLocation();
+  const preloadLinks = usePreloadLinks();
   const [lastUsedId, setLastUsedId] = useState(getStoredSelectedInstanceId);
 
   const instances = toInstances(user.memberships);
@@ -144,7 +146,7 @@ export default function AppShell() {
 
   return (
     <SelectedInstanceContext value={selected}>
-      <div className="flex min-h-screen flex-col bg-surface">
+      <div className="flex min-h-screen flex-col bg-surface" {...preloadLinks}>
         <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6">
           <div className="flex items-center gap-4">
             <span className="text-lg font-semibold text-ink-strong">

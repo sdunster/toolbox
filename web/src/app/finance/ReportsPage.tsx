@@ -22,11 +22,12 @@ import { formatDate, localToday } from "../../lib/dates";
 import { formatCents } from "../../lib/money";
 import { presetPeriods } from "../../lib/periods";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
+import { gstReportQuery, initialReport, receivablesQuery } from "./pageQueries";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { InstanceBrandFilter } from "./BrandSelect";
 import { TaxWorkbookCard } from "./TaxWorkbookCard";
 
-const gstQuery = graphql`
+const gstReportPageQuery = graphql`
   query ReportsPageGstQuery(
     $instanceId: ID!
     $from: String!
@@ -57,7 +58,7 @@ const gstQuery = graphql`
   }
 `;
 
-const receivablesQuery = graphql`
+const receivablesPageQuery = graphql`
   query ReportsPageReceivablesQuery($instanceId: ID!, $brandId: ID)
   @throwOnFieldError {
     receivables(instanceId: $instanceId, brandId: $brandId) {
@@ -151,9 +152,9 @@ function GstReport({
   brandId: string | null;
 }) {
   const data = useRetryableLazyLoadQuery<ReportsPageGstQuery>(
-    gstQuery,
-    { instanceId, from, to, basis, brandId },
-    { fetchPolicy: "network-only" },
+    gstReportPageQuery,
+    gstReportQuery.variables({ instanceId, from, to, basis, brandId }),
+    { fetchPolicy: gstReportQuery.fetchPolicy },
   );
   const r = data.gstReport;
   return (
@@ -211,9 +212,9 @@ function Receivables({
 }) {
   const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<ReportsPageReceivablesQuery>(
-    receivablesQuery,
-    { instanceId, brandId },
-    { fetchPolicy: "store-and-network" },
+    receivablesPageQuery,
+    receivablesQuery.variables({ instanceId, brandId }),
+    { fetchPolicy: receivablesQuery.fetchPolicy },
   );
   const r = data.receivables;
   const buckets = [
@@ -397,10 +398,11 @@ function Exports({
 function Content({ instanceId, slug }: { instanceId: string; slug: string }) {
   const presets = presetPeriods(localToday());
   // `null` is every brand — the business's whole figures.
-  const [brandId, setBrandId] = useState<string | null>(null);
-  const [from, setFrom] = useState(presets[1].from);
-  const [to, setTo] = useState(presets[1].to);
-  const [basis, setBasis] = useState<ReportBasisType>("CASH");
+  const [initial] = useState(initialReport);
+  const [brandId, setBrandId] = useState(initial.brandId);
+  const [from, setFrom] = useState(initial.from);
+  const [to, setTo] = useState(initial.to);
+  const [basis, setBasis] = useState(initial.basis);
 
   return (
     <div className="flex max-w-5xl flex-col gap-6">

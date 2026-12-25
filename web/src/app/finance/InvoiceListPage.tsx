@@ -11,6 +11,12 @@ import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireFinanceInstance } from "./RequireFinanceInstance";
 import { InvoiceList } from "./InvoiceList";
 import { InstanceBrandFilter } from "./BrandSelect";
+import {
+  INVOICE_FILTERS,
+  invoiceFilterFromParam,
+  type InvoiceFilter,
+} from "./filters";
+import { invoiceListQuery } from "./pageQueries";
 
 const invoiceListPageQuery = graphql`
   query InvoiceListPageQuery(
@@ -22,43 +28,6 @@ const invoiceListPageQuery = graphql`
       @arguments(instanceId: $instanceId, filter: $filter, brandId: $brandId)
   }
 `;
-
-const FILTERS: Array<{
-  value: InvoiceFilterType;
-  param: string;
-  label: string;
-  empty: string;
-}> = [
-  { value: "ALL", param: "all", label: "All", empty: "No invoices yet." },
-  {
-    value: "DRAFT",
-    param: "draft",
-    label: "Draft",
-    empty: "No drafts — start one from a project's billable items.",
-  },
-  {
-    value: "UNPAID",
-    param: "unpaid",
-    label: "Unpaid",
-    empty: "Nothing unpaid — every finalized invoice is settled.",
-  },
-  {
-    value: "OVERDUE",
-    param: "overdue",
-    label: "Overdue",
-    empty: "Nothing overdue.",
-  },
-  {
-    value: "PAID",
-    param: "paid",
-    label: "Paid",
-    empty: "No invoices marked paid yet.",
-  },
-];
-
-function filterFromParam(param: string | null) {
-  return FILTERS.find((f) => f.param === param) ?? FILTERS[0];
-}
 
 /**
  * All / Draft / Unpaid / Overdue / Paid. Buttons with `aria-pressed` rather than a
@@ -78,7 +47,7 @@ function FilterTabs({
       aria-label="Filter invoices"
       className="inline-flex rounded-md border border-line bg-surface p-0.5"
     >
-      {FILTERS.map((f) => {
+      {INVOICE_FILTERS.map((f) => {
         const active = f.value === current;
         return (
           <button
@@ -107,21 +76,21 @@ function Content({
   brandId,
 }: {
   instanceId: string;
-  filter: (typeof FILTERS)[number];
+  filter: InvoiceFilter;
   brandId: string | null;
 }) {
   // Captured once per mount (per instance, via the `key` below); later
   // filter changes go through `InvoiceList`'s own refetch.
   const [initialFilter] = useState(filter.value);
   const [initialBrandId] = useState(brandId);
-  // `store-and-network`, same reasoning as `ProjectListPage`: `invoices` is
-  // read through a paginated `@connection`, so a draft created (or
-  // finalized) elsewhere isn't spliced into a cached copy of it — coming
-  // back to this page shows the cached list instantly and then refreshes it.
   const data = useRetryableLazyLoadQuery<InvoiceListPageQuery>(
     invoiceListPageQuery,
-    { instanceId, filter: initialFilter, brandId: initialBrandId },
-    { fetchPolicy: "store-and-network" },
+    invoiceListQuery.variables({
+      instanceId,
+      filter: initialFilter,
+      brandId: initialBrandId,
+    }),
+    { fetchPolicy: invoiceListQuery.fetchPolicy },
   );
 
   return (
@@ -144,7 +113,7 @@ function Content({
  */
 export function InvoiceListPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const filter = filterFromParam(searchParams.get("filter"));
+  const filter = invoiceFilterFromParam(searchParams.get("filter"));
   const brandId = searchParams.get("brand");
   const setParam = (key: string, value: string | null) =>
     setSearchParams(

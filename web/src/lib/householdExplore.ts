@@ -264,6 +264,21 @@ export const PERIODS: readonly { id: PeriodId; label: string }[] = [
   { id: "last-year", label: "Last calendar year" },
 ];
 
+/** What the explore page asks the API for, before any narrowing. */
+export interface ExploreView {
+  period: PeriodId;
+  /** When a payment that covers a period is counted. */
+  basis: "SPREAD" | "PAID";
+}
+
+/** That, from the page's URL parameters. */
+export function exploreView(params: URLSearchParams): ExploreView {
+  return {
+    period: PERIODS.find((p) => p.id === params.get("period"))?.id ?? "12m",
+    basis: params.get("basis") === "paid" ? "PAID" : "SPREAD",
+  };
+}
+
 function firstOfMonth(year: number, month: number): string {
   // `month` is 1-based and may run outside 1..12.
   const d = new Date(Date.UTC(year, month - 1, 1));

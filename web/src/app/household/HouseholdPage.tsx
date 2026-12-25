@@ -4,6 +4,7 @@ import type { HouseholdPageQuery } from "./__generated__/HouseholdPageQuery.grap
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
+import { FX_DAYS, householdQuery, MAX_DAYS, TXN_DAYS } from "./pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { Link } from "react-router";
 import { useInstancePaths } from "../SelectedInstanceContext";
@@ -206,15 +207,6 @@ const householdPageQuery = graphql`
 const link =
   "text-accent underline-offset-2 hover:underline focus-visible:underline";
 
-/** How many days of exchange rates the page lists. */
-const FX_DAYS = 30;
-
-/** How many days the spending summary covers. */
-const TXN_DAYS = 60;
-
-/** How far back events' totals reach: the most the API reads at once. */
-const EVENT_DAYS = 730;
-
 const th = "px-3 py-2 text-left text-xs font-medium uppercase text-ink-muted";
 const td = "px-3 py-2 align-top text-sm text-ink";
 
@@ -283,16 +275,11 @@ function balanceCheckLabel(i: ChecklistItem): string {
 function Content({ instanceId }: { instanceId: string }) {
   const paths = useInstancePaths();
   // Fixed for the life of the page so the query's variables stay stable.
-  const [fxRange] = useState(() => ({
-    fxFrom: isoDaysAgo(FX_DAYS),
-    fxTo: isoDaysAgo(0),
-    txnFrom: isoDaysAgo(TXN_DAYS),
-    eventsFrom: isoDaysAgo(EVENT_DAYS),
-  }));
+  const [variables] = useState(() => householdQuery.variables({ instanceId }));
   const data = useRetryableLazyLoadQuery<HouseholdPageQuery>(
     householdPageQuery,
-    { instanceId, ...fxRange },
-    { fetchPolicy: "store-and-network" },
+    variables,
+    { fetchPolicy: householdQuery.fetchPolicy },
   );
 
   const eventName = new Map(data.householdEvents.map((e) => [e.id, e.name]));
@@ -581,7 +568,7 @@ function Content({ instanceId }: { instanceId: string }) {
                       <Link
                         to={paths.householdTransactions({
                           event: e.id,
-                          from: isoDaysAgo(EVENT_DAYS),
+                          from: isoDaysAgo(MAX_DAYS),
                         })}
                         className={link}
                         title="The transactions in this event"
@@ -810,7 +797,7 @@ function Content({ instanceId }: { instanceId: string }) {
                       to={paths.householdTransactions({
                         category: g.key,
                         kind: "SPEND",
-                        from: fxRange.txnFrom,
+                        from: variables.txnFrom,
                       })}
                       className={link}
                     >

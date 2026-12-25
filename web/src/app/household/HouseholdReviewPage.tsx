@@ -31,10 +31,11 @@ import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { Button } from "../../components/ui/Button";
 import TextInput from "../../components/ui/TextInput";
+import { reviewQuery } from "./pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
-import { accountLabel, FIELD_LABELS, isoDaysAgo } from "../../lib/household";
+import { accountLabel, FIELD_LABELS } from "../../lib/household";
 import {
   chunks,
   groupForReview,
@@ -358,16 +359,12 @@ function TxnTable({
 }
 
 function Content({ instanceId }: { instanceId: string }) {
-  // Fixed for the life of the page so the query's variables stay stable:
-  // two years of rates, the most the API reads at once.
-  const [fxRange] = useState(() => ({
-    fxFrom: isoDaysAgo(730),
-    fxTo: isoDaysAgo(0),
-  }));
+  // Fixed for the life of the page so the query's variables stay stable.
+  const [variables] = useState(() => reviewQuery.variables({ instanceId }));
   const data = useRetryableLazyLoadQuery<HouseholdReviewPageQuery>(
     householdReviewPageQuery,
-    { instanceId, ...fxRange },
-    { fetchPolicy: "store-and-network" },
+    variables,
+    { fetchPolicy: reviewQuery.fetchPolicy },
   );
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");

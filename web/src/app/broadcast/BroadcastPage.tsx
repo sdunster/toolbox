@@ -5,6 +5,7 @@ import type { BroadcastPageDraftQuery } from "./__generated__/BroadcastPageDraft
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
+import { broadcastQuery } from "../support/pageQueries";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { useCurrentUser } from "../../auth/useCurrentUser";
 import { Button } from "../../components/ui/Button";
@@ -125,8 +126,8 @@ function Content({ slug }: { slug: string }) {
   const [sentNotice, setSentNotice] = useState(false);
   const data = useRetryableLazyLoadQuery<BroadcastPageQuery>(
     broadcastPageQuery,
-    { slug },
-    { fetchKey, fetchPolicy: "store-and-network" },
+    broadcastQuery.variables({ slug }),
+    { fetchKey, fetchPolicy: broadcastQuery.fetchPolicy },
   );
 
   // A broadcast goes out in batches over minutes or hours: keep its progress

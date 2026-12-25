@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { FallbackProps } from "react-error-boundary";
+import { ChunkLoadError } from "../lib/lazyWithReload";
 import { Button } from "./ui/Button";
 
 interface PageErrorFallbackProps extends FallbackProps {
@@ -9,7 +10,8 @@ interface PageErrorFallbackProps extends FallbackProps {
    * again" (`resetErrorBoundary`). Use this wherever the boundary can't
    * guarantee a retry actually refetches — see `RelayErrorBoundary`'s
    * `canRetry` — since a full reload always recovers, but a boundary reset
-   * can silently redisplay the exact same cached error.
+   * can silently redisplay the exact same cached error. Code that failed to
+   * load always gets it, whatever the boundary can do for a query.
    */
   reloadInstead?: boolean;
 }
@@ -35,7 +37,7 @@ export default function PageErrorFallback({
         </pre>
       ) : null}
       <div className="flex flex-wrap justify-center gap-2">
-        {reloadInstead ? (
+        {reloadInstead || error instanceof ChunkLoadError ? (
           <Button onClick={() => window.location.reload()}>Reload page</Button>
         ) : (
           <Button onClick={resetErrorBoundary}>Try again</Button>
