@@ -617,6 +617,26 @@ async fn credit_notes_are_numbered_capped_and_settle_invoices() {
         )
         .await;
     assert_eq!(data(&r, "creditNotes.edges").as_array().unwrap().len(), 3);
+    // The same three a page at a time, each once and in the same order.
+    let mut paged = Vec::new();
+    let mut after = Value::Null;
+    for _ in 0..3 {
+        let r = w
+            .run(
+                "query($i: ID!, $after: String) { creditNotes(instanceId: $i, first: 1, after: $after) {
+                    edges { node { displayNumber } } pageInfo { endCursor } } }",
+                json!({ "i": w.instance_id, "after": after }),
+            )
+            .await;
+        let page = data(&r, "creditNotes");
+        paged.extend(page["edges"].as_array().unwrap().clone());
+        after = page["pageInfo"]["endCursor"].clone();
+    }
+    let numbers: Vec<_> = paged
+        .iter()
+        .map(|e| e["node"]["displayNumber"].as_str().unwrap())
+        .collect();
+    assert_eq!(numbers, ["CN-003", "CN-002", "CN-001"]);
     let r =
         w.s.run(
             "query($id: ID!) { creditNote(id: $id) { id } }",

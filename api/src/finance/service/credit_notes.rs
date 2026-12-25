@@ -272,11 +272,9 @@ pub async fn list(
     Ok(Page::new(notes, page_size, has_after, encode_cursor))
 }
 
-/// `{created_at}:{id}` — but [`decode_cursor`] reads the first part as a
-/// `list_key`, so resuming from one skips the rest of the list. Unchanged
-/// from before this was a service; the fix is to encode `n.list_key`.
+/// `{list_key}:{id}`, the position in the index the list is read from.
 fn encode_cursor(n: &db::CreditNote) -> String {
-    format!("{}:{}", n.created_at, n.id)
+    format!("{}:{}", n.list_key, n.id)
 }
 
 fn decode_cursor(cursor: &str) -> Result<db::CreditNoteCursor> {

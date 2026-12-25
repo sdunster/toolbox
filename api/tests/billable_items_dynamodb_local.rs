@@ -402,6 +402,34 @@ async fn an_agent_can_create_update_list_and_delete_items() {
     assert_eq!(updated["quantity"], "2");
     assert_eq!(updated["amountCents"], 80_000);
 
+    // The response has the new unit and kind, not the ones from before.
+    for (unit, kind, amount_cents) in [
+        (json!("hrs"), "CHARGE", 80_000),
+        (Value::Null, "DISCOUNT", -40_000),
+        (Value::Null, "CHARGE", 80_000),
+    ] {
+        let quantity = if kind == "DISCOUNT" { "1" } else { "2" };
+        let mut input = item_input("2026-08-20", "Labour", quantity, 40_000);
+        input["unit"] = unit.clone();
+        input["kind"] = json!(kind);
+        let r = schema
+            .execute(
+                Request::new(
+                    "mutation($id: ID!, $input: BillableItemInput!) {
+                        updateBillableItem(id: $id, input: $input) { unit kind amountCents } }",
+                )
+                .variables(Variables::from_json(
+                    json!({ "id": item_id, "input": input }),
+                ))
+                .data(auth()),
+            )
+            .await;
+        assert_eq!(
+            expect_data(&r, "updateBillableItem"),
+            json!({ "unit": unit, "kind": kind, "amountCents": amount_cents })
+        );
+    }
+
     let listed = list(
         &schema,
         json!({ "instanceId": instance_id, "filter": "ALL" }),

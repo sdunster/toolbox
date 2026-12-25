@@ -5117,6 +5117,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
             description: fields.description,
             quantity_hundredths: fields.quantity_hundredths,
             unit_price_cents: fields.unit_price_cents,
+            unit: fields.unit,
+            discount: fields.discount,
             gst_free: input.gst_free,
             updated_at: crate::clock::now_sec(),
             ..item
