@@ -8,6 +8,7 @@ import {
 } from "react";
 import { graphql, useMutation } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdReviewPageQuery } from "./__generated__/HouseholdReviewPageQuery.graphql";
 import type { HouseholdReviewPageConfirmMutation } from "./__generated__/HouseholdReviewPageConfirmMutation.graphql";
 import type { HouseholdReviewPageFlagMutation } from "./__generated__/HouseholdReviewPageFlagMutation.graphql";
@@ -33,12 +34,7 @@ import TextInput from "../../components/ui/TextInput";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
-import {
-  accountLabel,
-  FIELD_LABELS,
-  isoDaysAgo,
-  txnPath,
-} from "../../lib/household";
+import { accountLabel, FIELD_LABELS, isoDaysAgo } from "../../lib/household";
 import {
   chunks,
   groupForReview,
@@ -271,6 +267,7 @@ function TxnTable({
   actions: (t: Txn) => ReactNode;
   extra?: { heading: string; cell: (t: Txn) => ReactNode };
 }) {
+  const paths = useInstancePaths();
   const { receipts, instanceId } = use(LinkedContext);
   // The rows whose details are showing.
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
@@ -313,7 +310,7 @@ function TxnTable({
                     {accountLabel(names.account, t.accountId)}
                   </td>
                   <td className={td}>
-                    <Link to={txnPath(t.id)} className={txnLink}>
+                    <Link to={paths.householdTxn(t.id)} className={txnLink}>
                       {t.description}
                     </Link>
                     {count > 0 && (
@@ -754,7 +751,7 @@ function Content({ instanceId }: { instanceId: string }) {
 }
 
 /**
- * `/app/household/review` — the one place the web app writes household
+ * `/app/:slug/household/review` — the one place the web app writes household
  * data: a person confirms what was proposed for their transactions
  * (`confirmHouseholdEnrichment`, with no values — "what's there is right"),
  * or flags them for follow-up so an AI client asks about them

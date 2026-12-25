@@ -1,6 +1,7 @@
 import { Suspense, useDeferredValue, useState } from "react";
 import { graphql, useFragment, useMutation } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { ClientListPageQuery } from "./__generated__/ClientListPageQuery.graphql";
 import type { ClientListPage_client$key } from "./__generated__/ClientListPage_client.graphql";
 import type { ClientListPageUpdateMutation } from "./__generated__/ClientListPageUpdateMutation.graphql";
@@ -52,6 +53,7 @@ const clientFragment = graphql`
  * into the list with no updater.
  */
 function ClientRow({ client }: { client: ClientListPage_client$key }) {
+  const paths = useInstancePaths();
   const data = useFragment(clientFragment, client);
   const [editing, setEditing] = useState(false);
   const [values, setValues] = useState(() => initialClientValues(data));
@@ -110,7 +112,7 @@ function ClientRow({ client }: { client: ClientListPage_client$key }) {
               {data.projects.map((p, i) => (
                 <span key={p.id}>
                   {i > 0 && ", "}
-                  <Link to={`/app/projects/${p.id}`}>{p.name}</Link>
+                  <Link to={paths.project(p.id)}>{p.name}</Link>
                 </span>
               ))}
             </span>
@@ -293,7 +295,7 @@ function Content({ instanceId }: { instanceId: string }) {
 }
 
 /**
- * `/app/clients` — who the selected finance instance bills: each client's
+ * `/app/:slug/clients` — who the selected finance instance bills: each client's
  * "Invoice to" details, email and payment terms, and its projects. Every
  * project belongs to one client.
  */

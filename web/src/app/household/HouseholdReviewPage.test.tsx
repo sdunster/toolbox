@@ -107,7 +107,7 @@ function pageData(over: Record<string, unknown> = {}) {
 function renderPage() {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={["/app/household/review"]}>
+    <MemoryRouter initialEntries={["/app/home/household/review"]}>
       <RelayEnvironmentProvider environment={environment}>
         <SelectedInstanceContext value={instance}>
           <HouseholdReviewPage />
@@ -480,10 +480,10 @@ describe("HouseholdReviewPage", () => {
     });
     expect(purchase.closest("span")).toHaveTextContent(/^Refund of: Everyday/);
     // Each linked transaction, and each row, leads to that transaction.
-    expect(purchase).toHaveAttribute("href", "/app/household/txn/bought");
+    expect(purchase).toHaveAttribute("href", "/app/home/household/txn/bought");
     expect(screen.getByRole("link", { name: "SHOP REFUND" })).toHaveAttribute(
       "href",
-      "/app/household/txn/back",
+      "/app/home/household/txn/back",
     );
     expect(asked).toEqual({ instanceId: "inst-home", ids: ["bought"] });
     expect(

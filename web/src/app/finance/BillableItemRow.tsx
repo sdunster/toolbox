@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { graphql, useFragment, useMutation } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { BillableItemRow_item$key } from "./__generated__/BillableItemRow_item.graphql";
 import type { BillableItemRowUpdateMutation } from "./__generated__/BillableItemRowUpdateMutation.graphql";
 import type { BillableItemRowDeleteMutation } from "./__generated__/BillableItemRowDeleteMutation.graphql";
@@ -176,6 +177,7 @@ export function BillableItemRow({
    * to untick, and submitting it fails `NOT_FOUND`. */
   onDeleted?: (id: string) => void;
 }) {
+  const paths = useInstancePaths();
   const data = useFragment(billableItemRowFragment, item);
   const [editing, setEditing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -268,7 +270,7 @@ export function BillableItemRow({
           </span>
           {showProject && (
             <Link
-              to={`/app/projects/${data.project.id}`}
+              to={paths.project(data.project.id)}
               className="min-w-0 truncate text-sm text-accent hover:underline lg:order-2"
               title={data.project.name}
             >
@@ -278,7 +280,7 @@ export function BillableItemRow({
         </div>
         {data.invoice ? (
           <Link
-            to={`/app/invoices/${data.invoice.id}`}
+            to={paths.invoice(data.invoice.id)}
             className={`${itemStatusBadgeBase} ${itemStatusBadge[data.status] ?? ""} self-start hover:underline lg:order-7 lg:justify-self-start`}
           >
             {itemStatusLabel[data.status] ?? data.status.toLowerCase()}

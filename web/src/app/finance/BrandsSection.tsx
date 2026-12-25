@@ -70,7 +70,7 @@ function inputOf(draft: BrandDraft) {
 /**
  * The names this finance instance issues under (`Instance.brands`) —
  * owner-or-superuser to change (`addBrand`/`updateBrand`), shown on
- * `/app/finance-settings` beside the business details, which are the
+ * `/app/:slug/finance-settings` beside the business details, which are the
  * default brand. A brand's blank contact/payment fields fall back to the
  * business details when an invoice is printed. There is no delete: an
  * archived brand can't be picked for a new project or expense but stays

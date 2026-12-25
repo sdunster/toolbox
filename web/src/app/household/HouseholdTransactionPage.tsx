@@ -2,6 +2,7 @@ import { Suspense, useState, type ReactNode } from "react";
 import { graphql, useLazyLoadQuery } from "react-relay";
 import { ErrorBoundary } from "react-error-boundary";
 import { Link, useParams } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdTransactionPageQuery } from "./__generated__/HouseholdTransactionPageQuery.graphql";
 import type { HouseholdTransactionPageLinkedQuery } from "./__generated__/HouseholdTransactionPageLinkedQuery.graphql";
 import type { HouseholdTransactionPageRateQuery } from "./__generated__/HouseholdTransactionPageRateQuery.graphql";
@@ -24,7 +25,6 @@ import {
   KIND_LABELS,
   sourceLabel,
   spreadLabel,
-  txnPath,
 } from "../../lib/household";
 
 const householdTransactionPageQuery = graphql`
@@ -240,6 +240,7 @@ function LinkedTransactions({
   links: readonly { label: string; id: string }[];
   accountName: ReadonlyMap<string, string>;
 }) {
+  const paths = useInstancePaths();
   const data = useLazyLoadQuery<HouseholdTransactionPageLinkedQuery>(
     graphql`
       query HouseholdTransactionPageLinkedQuery(
@@ -267,7 +268,7 @@ function LinkedTransactions({
           <li key={`${label}:${id}`}>
             <span className="text-ink-muted">{label}: </span>
             {t ? (
-              <Link to={txnPath(id)} className={linkClass}>
+              <Link to={paths.householdTxn(id)} className={linkClass}>
                 {t.postedDate} · {accountLabel(accountName, t.accountId)} ·{" "}
                 {money(t.amountCents, t.currency)} · {t.description}
               </Link>
@@ -378,6 +379,7 @@ function History({ txnId }: { txnId: string }) {
 }
 
 function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
+  const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<HouseholdTransactionPageQuery>(
     householdTransactionPageQuery,
     { instanceId, ids: [txnId] },
@@ -389,7 +391,7 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
     return (
       <p className={muted}>
         There is no such transaction in this household.{" "}
-        <Link to="/app/household" className={linkClass}>
+        <Link to={paths.household()} className={linkClass}>
           Back to the household
         </Link>
       </p>
@@ -571,7 +573,10 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
                   t.eventId && (
                     <>
                       <Link
-                        to={`/app/household/explore?period=24m&event=${encodeURIComponent(t.eventId)}`}
+                        to={paths.householdExplore({
+                          period: "24m",
+                          event: t.eventId,
+                        })}
                         className={linkClass}
                       >
                         {event?.name ?? t.eventId}
@@ -751,7 +756,7 @@ function Content({ instanceId, txnId }: { instanceId: string; txnId: string }) {
 }
 
 /**
- * `/app/household/txn/:txnId` — one transaction, read-only: what the bank
+ * `/app/:slug/household/txn/:txnId` — one transaction, read-only: what the bank
  * said, what it has been taken to mean and who said so, its split, what it
  * is linked to (each a link to that transaction's own page), and every
  * change made to it. Where the other household pages point when they name

@@ -43,7 +43,7 @@ const retail = {
 function renderPage() {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={["/app/clients"]}>
+    <MemoryRouter initialEntries={["/app/ledger/clients"]}>
       <RelayEnvironmentProvider environment={environment}>
         <SelectedInstanceContext value={instance}>
           <ClientListPage />
@@ -69,7 +69,7 @@ describe("ClientListPage", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: "Website Redesign" }),
-    ).toHaveAttribute("href", "/app/projects/proj-1");
+    ).toHaveAttribute("href", "/app/ledger/projects/proj-1");
   });
 
   it("creates a client, sending blank terms as null", async () => {

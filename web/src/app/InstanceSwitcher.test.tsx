@@ -1,21 +1,18 @@
-import { Suspense, useState } from "react";
+import { Suspense } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import UserEvent from "@testing-library/user-event";
 import { setupServer } from "msw/node";
 import { HttpResponse } from "msw";
 import { graphql as mswGraphql } from "msw/graphql";
-import {
-  graphql,
-  useLazyLoadQuery,
-  RelayEnvironmentProvider,
-} from "react-relay";
-import { MemoryRouter, useLocation } from "react-router";
+import { RelayEnvironmentProvider } from "react-relay";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { getGraphQLEndpoint } from "../lib/api";
 import { createUnauthenticatedGraphQLEnvironment } from "../lib/environments";
-import { InstanceSwitcher } from "./InstanceSwitcher";
-import type { SelectedInstance } from "./selectedInstance";
-import type { InstanceSwitcherTestQuery } from "./__generated__/InstanceSwitcherTestQuery.graphql";
+import { CurrentUserProvider } from "../auth/CurrentUserProvider";
+import { LogoutContext } from "../auth/useLogout";
+import AppShell from "./AppShell";
+import { useSelectedInstance } from "./SelectedInstanceContext";
 
 const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
 const server = setupServer();
@@ -26,14 +23,6 @@ afterEach(() => {
   localStorage.clear();
 });
 afterAll(() => server.close());
-
-const harnessQuery = graphql`
-  query InstanceSwitcherTestQuery @throwOnFieldError {
-    me {
-      ...InstanceSwitcher_user
-    }
-  }
-`;
 
 const SUPPORT_MEMBERSHIPS = [
   {
@@ -77,44 +66,56 @@ const HOUSEHOLD_MEMBERSHIP = {
 };
 
 function meResponse(memberships: unknown[] = SUPPORT_MEMBERSHIPS) {
-  return { data: { me: { id: "user-1", memberships } } };
+  return {
+    data: {
+      me: {
+        id: "user-1",
+        email: "agent@example.com",
+        name: "Adrian Agent",
+        enabled: true,
+        isSuperuser: false,
+        memberships,
+      },
+    },
+  };
 }
 
 function mockMe(memberships?: unknown[]) {
   server.use(
-    relayEndpoint.query("InstanceSwitcherTestQuery", () =>
+    relayEndpoint.query("CurrentUserProviderQuery", () =>
       HttpResponse.json(meResponse(memberships)),
     ),
   );
 }
 
-function LocationProbe() {
-  return <p data-testid="location">{useLocation().pathname}</p>;
-}
-
-function Harness() {
-  const data = useLazyLoadQuery<InstanceSwitcherTestQuery>(harnessQuery, {});
-  const [selected, setSelected] = useState<SelectedInstance | null>(null);
+/** Stands in for the page: which address, and which instance it is given. */
+function PageProbe() {
+  const { pathname, search } = useLocation();
   return (
     <>
-      <InstanceSwitcher
-        user={data.me}
-        selected={selected}
-        onChange={setSelected}
-      />
-      <p data-testid="selected-kind">{selected?.kind ?? ""}</p>
+      <p data-testid="location">{pathname + search}</p>
+      <p data-testid="selected-kind">{useSelectedInstance()?.kind ?? ""}</p>
     </>
   );
 }
 
-function renderHarness(initialPath = "/app/tickets/open") {
+/** The switcher as the app has it: inside the shell, which decides both what
+ * is selected and where picking another goes. */
+function renderHarness(initialPath = "/app/acme/tickets/open") {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
     <MemoryRouter initialEntries={[initialPath]}>
       <RelayEnvironmentProvider environment={environment}>
         <Suspense fallback="loading">
-          <Harness />
-          <LocationProbe />
+          <CurrentUserProvider>
+            <LogoutContext value={() => {}}>
+              <Routes>
+                <Route element={<AppShell />}>
+                  <Route path="*" element={<PageProbe />} />
+                </Route>
+              </Routes>
+            </LogoutContext>
+          </CurrentUserProvider>
         </Suspense>
       </RelayEnvironmentProvider>
     </MemoryRouter>,
@@ -124,7 +125,7 @@ function renderHarness(initialPath = "/app/tickets/open") {
 describe("InstanceSwitcher", () => {
   it("defaults to the first membership when nothing is stored", async () => {
     mockMe();
-    renderHarness();
+    renderHarness("/app/settings");
 
     const select = await screen.findByRole("combobox", { name: "Instance" });
     await waitFor(() => expect(select).toHaveValue("inst-acme"));
@@ -143,11 +144,26 @@ describe("InstanceSwitcher", () => {
 
     unmount();
 
-    renderHarness();
+    // An address that names no instance falls back to the last one used.
+    renderHarness("/app/settings");
     const secondSelect = await screen.findByRole("combobox", {
       name: "Instance",
     });
     await waitFor(() => expect(secondSelect).toHaveValue("inst-ridge"));
+  });
+
+  it("goes by the address, whatever was used last", async () => {
+    localStorage.setItem("mt_selected_instance_id", "inst-acme");
+    mockMe();
+    renderHarness("/app/ridgeline/tickets/open");
+
+    const select = await screen.findByRole("combobox", { name: "Instance" });
+    expect(select).toHaveValue("inst-ridge");
+    await waitFor(() =>
+      expect(localStorage.getItem("mt_selected_instance_id")).toBe(
+        "inst-ridge",
+      ),
+    );
   });
 
   it("renders a flat list when every instance is the same kind", async () => {
@@ -179,7 +195,7 @@ describe("InstanceSwitcher", () => {
   it("groups all three kinds, and a household goes to its own home", async () => {
     mockMe([HOUSEHOLD_MEMBERSHIP, FINANCE_MEMBERSHIP, ...SUPPORT_MEMBERSHIPS]);
     const user = UserEvent.setup();
-    renderHarness("/app/tickets/all");
+    renderHarness("/app/home/household/review");
 
     const select = await screen.findByRole("combobox", { name: "Instance" });
     await waitFor(() => expect(select).toHaveValue("inst-home"));
@@ -193,14 +209,16 @@ describe("InstanceSwitcher", () => {
     await user.selectOptions(select, "inst-acme");
     await user.selectOptions(select, "inst-home");
     expect(screen.getByTestId("selected-kind")).toHaveTextContent("HOUSEHOLD");
-    expect(screen.getByTestId("location")).toHaveTextContent("/app/household");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/app/home/household",
+    );
   });
 
   it("takes the kind from membership data, not storage", async () => {
     // Only the id was ever stored — including by builds that predate kinds.
     localStorage.setItem("mt_selected_instance_id", "inst-ledger");
     mockMe([...SUPPORT_MEMBERSHIPS, FINANCE_MEMBERSHIP]);
-    renderHarness("/app/projects");
+    renderHarness("/app/settings");
 
     const select = await screen.findByRole("combobox", { name: "Instance" });
     await waitFor(() => expect(select).toHaveValue("inst-ledger"));
@@ -210,23 +228,25 @@ describe("InstanceSwitcher", () => {
   it("navigates to the other kind's home when switching kind", async () => {
     mockMe([...SUPPORT_MEMBERSHIPS, FINANCE_MEMBERSHIP]);
     const user = UserEvent.setup();
-    renderHarness("/app/tickets/all");
+    renderHarness("/app/acme/tickets/all");
 
     const select = await screen.findByRole("combobox", { name: "Instance" });
     await waitFor(() => expect(select).toHaveValue("inst-acme"));
 
-    // Same kind: stays on the current page.
+    // Same kind: stays on the current page, of the other instance.
     await user.selectOptions(select, "inst-ridge");
     expect(screen.getByTestId("location")).toHaveTextContent(
-      "/app/tickets/all",
+      "/app/ridgeline/tickets/all",
     );
 
     await user.selectOptions(select, "inst-ledger");
-    expect(screen.getByTestId("location")).toHaveTextContent("/app/invoices");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/app/ledger/invoices",
+    );
 
     await user.selectOptions(select, "inst-acme");
     expect(screen.getByTestId("location")).toHaveTextContent(
-      "/app/tickets/open",
+      "/app/acme/tickets/open",
     );
   });
 
@@ -241,5 +261,17 @@ describe("InstanceSwitcher", () => {
     await user.selectOptions(select, "inst-ledger");
     expect(screen.getByTestId("selected-kind")).toHaveTextContent("FINANCE");
     expect(screen.getByTestId("location")).toHaveTextContent("/app/settings");
+  });
+
+  it("leaves a record for its list, without the old instance's filters", async () => {
+    mockMe();
+    const user = UserEvent.setup();
+    renderHarness("/app/acme/tickets/t1?q=printer");
+
+    const select = await screen.findByRole("combobox", { name: "Instance" });
+    await user.selectOptions(select, "inst-ridge");
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/app/ridgeline/tickets/open",
+    );
   });
 });

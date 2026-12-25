@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { homePathForKind, kindLabel, toInstanceKind } from "./selectedInstance";
+import { kindLabel, toInstanceKind } from "./selectedInstance";
 
 describe("instance kinds", () => {
   it("narrows known kinds and treats anything else as support", () => {
@@ -9,12 +9,9 @@ describe("instance kinds", () => {
     expect(toInstanceKind("SOME_NEW_KIND")).toBe("SUPPORT");
   });
 
-  it("names each kind and its home page", () => {
+  it("names each kind", () => {
     expect(kindLabel("HOUSEHOLD")).toBe("Household");
     expect(kindLabel("FINANCE")).toBe("Finance");
     expect(kindLabel("SUPPORT")).toBe("Support");
-    expect(homePathForKind("HOUSEHOLD")).toBe("/app/household");
-    expect(homePathForKind("FINANCE")).toBe("/app/invoices");
-    expect(homePathForKind("SUPPORT")).toBe("/app/tickets/open");
   });
 });

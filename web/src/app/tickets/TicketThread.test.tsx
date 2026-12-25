@@ -12,6 +12,8 @@ import {
 } from "react-relay";
 import { MemoryRouter } from "react-router";
 import { getGraphQLEndpoint } from "../../lib/api";
+import { SelectedInstanceContext } from "../SelectedInstanceContext";
+import { ACME } from "../testInstances";
 import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
 import { CurrentUserContext } from "../../auth/CurrentUserContext";
 import { TicketThread } from "./TicketThread";
@@ -130,13 +132,15 @@ function renderHarness() {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
     <MemoryRouter>
-      <CurrentUserContext value={fakeCurrentUser}>
-        <RelayEnvironmentProvider environment={environment}>
-          <Suspense fallback="loading">
-            <Harness id="ticket-1" />
-          </Suspense>
-        </RelayEnvironmentProvider>
-      </CurrentUserContext>
+      <SelectedInstanceContext value={ACME}>
+        <CurrentUserContext value={fakeCurrentUser}>
+          <RelayEnvironmentProvider environment={environment}>
+            <Suspense fallback="loading">
+              <Harness id="ticket-1" />
+            </Suspense>
+          </RelayEnvironmentProvider>
+        </CurrentUserContext>
+      </SelectedInstanceContext>
     </MemoryRouter>,
   );
 }

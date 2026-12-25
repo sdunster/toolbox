@@ -1,6 +1,7 @@
 import { Fragment, Suspense, useMemo, useState, type ReactNode } from "react";
 import { graphql } from "react-relay";
 import { Link, useSearchParams } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdExplorePageQuery } from "./__generated__/HouseholdExplorePageQuery.graphql";
 import {
   DisclosureButton,
@@ -18,7 +19,6 @@ import {
   daysInclusive,
   isoDaysAgo,
   KIND_LABELS,
-  txnPath,
 } from "../../lib/household";
 import {
   axisLabel,
@@ -602,6 +602,7 @@ function Content({
   setFilters: (patch: Partial<Record<Dimension, string | undefined>>) => void;
   clearFilters: () => void;
 }) {
+  const paths = useInstancePaths();
   // Today is fixed for the life of the page so the query's variables stay
   // stable.
   const [today] = useState(() => isoDaysAgo(0));
@@ -1280,7 +1281,10 @@ function Content({
                         </td>
                         <td className={`${td} whitespace-nowrap`}>{l.date}</td>
                         <td className={td}>
-                          <Link to={txnPath(l.txnId)} className={linkButton}>
+                          <Link
+                            to={paths.householdTxn(l.txnId)}
+                            className={linkButton}
+                          >
                             {t?.description ?? l.txnId}
                           </Link>
                           {receipts > 0 && (
@@ -1378,7 +1382,7 @@ function Content({
 }
 
 /**
- * `/app/household/explore` — the household's spending, to look around in:
+ * `/app/:slug/household/explore` — the household's spending, to look around in:
  * by month (baseline and one-off events), category, event, merchant,
  * beneficiary and account, each list a set of buttons that narrow all the
  * others, with the transactions behind whatever is selected underneath.

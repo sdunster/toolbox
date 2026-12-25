@@ -12,6 +12,8 @@ import {
 } from "react-relay";
 import { MemoryRouter } from "react-router";
 import { getGraphQLEndpoint } from "../../lib/api";
+import { SelectedInstanceContext } from "../SelectedInstanceContext";
+import { LEDGER } from "../testInstances";
 import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
 import { BillableItemList } from "./BillableItemList";
 import type {
@@ -117,9 +119,11 @@ function renderHarness({ editable = false } = {}) {
   }
   return render(
     <MemoryRouter>
-      <RelayEnvironmentProvider environment={environment}>
-        <Wrapper />
-      </RelayEnvironmentProvider>
+      <SelectedInstanceContext value={LEDGER}>
+        <RelayEnvironmentProvider environment={environment}>
+          <Wrapper />
+        </RelayEnvironmentProvider>
+      </SelectedInstanceContext>
     </MemoryRouter>,
   );
 }
@@ -140,7 +144,7 @@ describe("BillableItemList", () => {
     expect(within(row).getByText("19/08/2026")).toBeInTheDocument();
     expect(
       within(row).getByRole("link", { name: "Website Redesign" }),
-    ).toHaveAttribute("href", "/app/projects/proj-1");
+    ).toHaveAttribute("href", "/app/ledger/projects/proj-1");
     expect(within(row).getByText("12.5")).toBeInTheDocument();
     expect(within(row).getByText("98.76")).toBeInTheDocument();
     expect(within(row).getByText("1,234.50")).toBeInTheDocument();

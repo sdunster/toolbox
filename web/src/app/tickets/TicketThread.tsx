@@ -1,5 +1,6 @@
 import { graphql, useFragment } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { TicketThread_ticket$key } from "./__generated__/TicketThread_ticket.graphql";
 import { MessageItem } from "./MessageItem";
 import { StatusControl } from "./StatusControl";
@@ -33,11 +34,15 @@ const ticketThreadFragment = graphql`
  * nothing to paginate against; see the step 8b report.
  */
 export function TicketThread({ ticket }: { ticket: TicketThread_ticket$key }) {
+  const paths = useInstancePaths();
   const data = useFragment(ticketThreadFragment, ticket);
 
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-6">
-      <Link to="/app/tickets/open" className="text-sm text-ink-muted underline">
+      <Link
+        to={paths.tickets("open")}
+        className="text-sm text-ink-muted underline"
+      >
         ← Back to tickets
       </Link>
 

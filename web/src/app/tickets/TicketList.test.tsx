@@ -12,6 +12,8 @@ import {
 } from "react-relay";
 import { MemoryRouter } from "react-router";
 import { getGraphQLEndpoint } from "../../lib/api";
+import { SelectedInstanceContext } from "../SelectedInstanceContext";
+import { ACME } from "../testInstances";
 import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
 import { TicketList } from "./TicketList";
 import type { TicketListHarnessQuery } from "./__generated__/TicketListHarnessQuery.graphql";
@@ -106,9 +108,11 @@ function renderHarness(initialStatus: string) {
   }
   return render(
     <MemoryRouter>
-      <RelayEnvironmentProvider environment={environment}>
-        <Wrapper />
-      </RelayEnvironmentProvider>
+      <SelectedInstanceContext value={ACME}>
+        <RelayEnvironmentProvider environment={environment}>
+          <Wrapper />
+        </RelayEnvironmentProvider>
+      </SelectedInstanceContext>
     </MemoryRouter>,
   );
 }

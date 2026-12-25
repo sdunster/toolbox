@@ -100,7 +100,11 @@ function invoiceResponse(
             email: "accounts@retail.example",
             effectivePaymentTermsDays: 30,
           },
-          instance: { __typename: "Instance", id: "inst-ledger" },
+          instance: {
+            __typename: "Instance",
+            id: "inst-ledger",
+            slug: "ledger",
+          },
         },
         title: gstRegistered ? "Tax Invoice" : "Invoice",
         issueDate: overrides.issueDate ?? null,
@@ -146,11 +150,14 @@ function invoiceResponse(
 function renderPage() {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={["/app/invoices/inv-1"]}>
+    <MemoryRouter initialEntries={["/app/ledger/invoices/inv-1"]}>
       <RelayEnvironmentProvider environment={environment}>
         <SelectedInstanceContext value={instance}>
           <Routes>
-            <Route path="/app/invoices/:id" element={<InvoiceDetailPage />} />
+            <Route
+              path="/app/:slug/invoices/:id"
+              element={<InvoiceDetailPage />}
+            />
           </Routes>
         </SelectedInstanceContext>
       </RelayEnvironmentProvider>
@@ -302,7 +309,7 @@ describe("InvoiceDetailPage — draft", () => {
     );
     expect(
       screen.getByRole("link", { name: "Business settings" }),
-    ).toHaveAttribute("href", "/app/finance-settings");
+    ).toHaveAttribute("href", "/app/ledger/finance-settings");
   });
 
   it("deletes the draft and navigates to the invoices list", async () => {

@@ -84,7 +84,11 @@ function invoiceResponse(status: string) {
             email: null,
             effectivePaymentTermsDays: 14,
           },
-          instance: { __typename: "Instance", id: "inst-ledger" },
+          instance: {
+            __typename: "Instance",
+            id: "inst-ledger",
+            slug: "ledger",
+          },
         },
         title: "Invoice",
         issueDate: status === "FINALIZED" ? "2026-08-19" : null,
@@ -131,11 +135,14 @@ function invoiceResponse(status: string) {
 function renderPage() {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={["/app/invoices/inv-1"]}>
+    <MemoryRouter initialEntries={["/app/ledger/invoices/inv-1"]}>
       <RelayEnvironmentProvider environment={environment}>
         <SelectedInstanceContext value={instance}>
           <Routes>
-            <Route path="/app/invoices/:id" element={<InvoiceDetailPage />} />
+            <Route
+              path="/app/:slug/invoices/:id"
+              element={<InvoiceDetailPage />}
+            />
           </Routes>
         </SelectedInstanceContext>
       </RelayEnvironmentProvider>

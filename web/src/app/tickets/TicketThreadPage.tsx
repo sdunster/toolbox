@@ -1,6 +1,8 @@
 import { Suspense } from "react";
 import { graphql } from "react-relay";
-import { useParams } from "react-router";
+import { Navigate, useParams } from "react-router";
+import { RequireInstanceKind } from "../RequireInstanceKind";
+import { useInstancePaths, useOwnerLocation } from "../SelectedInstanceContext";
 import type { TicketThreadPageQuery } from "./__generated__/TicketThreadPageQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
@@ -12,16 +14,22 @@ const ticketThreadPageQuery = graphql`
   query TicketThreadPageQuery($id: ID!) @throwOnFieldError {
     ticket(id: $id) {
       id
+      instance {
+        slug
+      }
       ...TicketThread_ticket
     }
   }
 `;
 
 function Content({ id }: { id: string }) {
+  const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<TicketThreadPageQuery>(
     ticketThreadPageQuery,
     { id },
   );
+
+  const elsewhere = useOwnerLocation(data.ticket?.instance.slug);
 
   if (!data.ticket) {
     return (
@@ -30,27 +38,37 @@ function Content({ id }: { id: string }) {
         <p className="mt-1 text-sm">
           It may not exist, or you may not have access to it.
         </p>
-        <ButtonLink to="/app/tickets/open" variant="secondary" className="mt-4">
+        <ButtonLink
+          to={paths.tickets("open")}
+          variant="secondary"
+          className="mt-4"
+        >
           Back to tickets
         </ButtonLink>
       </div>
     );
   }
 
+  if (elsewhere) return <Navigate to={elsewhere} replace />;
+
   return <TicketThread ticket={data.ticket} />;
 }
 
-/** `/app/tickets/:id` — the thread view. */
+/** `/app/:slug/tickets/:id` — the thread view. */
 export function TicketThreadPage() {
   const { id } = useParams<{ id: string }>();
 
   if (!id) return null;
 
   return (
-    <RelayErrorBoundary canRetry>
-      <Suspense fallback={<LoadingIndicator />}>
-        <Content id={id} />
-      </Suspense>
-    </RelayErrorBoundary>
+    <RequireInstanceKind kind="SUPPORT" purpose="see its tickets">
+      {() => (
+        <RelayErrorBoundary canRetry>
+          <Suspense fallback={<LoadingIndicator />}>
+            <Content id={id} />
+          </Suspense>
+        </RelayErrorBoundary>
+      )}
+    </RequireInstanceKind>
   );
 }

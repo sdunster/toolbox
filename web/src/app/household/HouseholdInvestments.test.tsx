@@ -130,11 +130,11 @@ function renderAt(path: string) {
         <MemoryRouter initialEntries={[path]}>
           <Routes>
             <Route
-              path="/app/household/investments"
+              path="/app/:slug/household/investments"
               element={<HouseholdInvestmentsPage />}
             />
             <Route
-              path="/app/household/investments/:holdingId"
+              path="/app/:slug/household/investments/:holdingId"
               element={<HouseholdHoldingPage />}
             />
           </Routes>
@@ -191,13 +191,13 @@ function capture(operation: string, data: Record<string, unknown>) {
 describe("HouseholdInvestmentsPage", () => {
   it("groups holdings by who owns them", async () => {
     usePortfolio();
-    renderAt("/app/household/investments");
+    renderAt("/app/home/household/investments");
     const joint = await screen.findByRole("region", {
       name: "Rae & Sam (joint)",
     });
     expect(within(joint).getByRole("link", { name: "VAS.AX" })).toHaveAttribute(
       "href",
-      "/app/household/investments/h-joint",
+      "/app/home/household/investments/h-joint",
     );
     expect(within(joint).getAllByText("42.9%")).toHaveLength(2);
     expect(screen.getByRole("region", { name: "Sam" })).toBeInTheDocument();
@@ -212,7 +212,7 @@ describe("HouseholdInvestmentsPage", () => {
       addHouseholdHoldingEvents: [],
     });
     const user = userEvent.setup();
-    renderAt("/app/household/investments");
+    renderAt("/app/home/household/investments");
     await user.click(
       await screen.findByRole("button", { name: "Residency change" }),
     );
@@ -250,7 +250,7 @@ describe("HouseholdInvestmentsPage", () => {
       downloadHouseholdInvestmentWorkbook: "https://s3.example/inv.xlsx",
     });
     const user = userEvent.setup();
-    renderAt("/app/household/investments");
+    renderAt("/app/home/household/investments");
     await user.selectOptions(await screen.findByLabelText("For"), "rae");
     await user.click(screen.getByRole("button", { name: /Download workbook/ }));
     await waitFor(() =>
@@ -277,7 +277,7 @@ describe("HouseholdHoldingPage", () => {
 
   it("shows each owner's cost base and what was recorded", async () => {
     useHolding();
-    renderAt("/app/household/investments/h-joint");
+    renderAt("/app/home/household/investments/h-joint");
     expect(await screen.findByText(/100 units for 8,000.00 AUD/)).toBeVisible();
     expect(screen.getByText("42.9%, 12.3% a year")).toBeInTheDocument();
     expect(screen.getAllByText("3,003.75")).toHaveLength(2);
@@ -295,7 +295,7 @@ describe("HouseholdHoldingPage", () => {
         }),
       ),
     );
-    renderAt("/app/household/investments/h-joint");
+    renderAt("/app/home/household/investments/h-joint");
     await user.click(
       await screen.findByRole("button", { name: "Record an entry" }),
     );
@@ -339,7 +339,7 @@ describe("HouseholdHoldingPage", () => {
         id: "h-joint",
       },
     });
-    renderAt("/app/household/investments/h-joint");
+    renderAt("/app/home/household/investments/h-joint");
     await user.click(await screen.findByRole("button", { name: "Edit" }));
     const units = screen.getByLabelText("Units");
     expect(units).toHaveValue("100");
@@ -360,7 +360,7 @@ describe("HouseholdHoldingPage", () => {
 
   it("says when there is no such holding", async () => {
     useHolding(null);
-    renderAt("/app/household/investments/nope");
+    renderAt("/app/home/household/investments/nope");
     expect(
       await screen.findByText("There is no such holding."),
     ).toBeInTheDocument();

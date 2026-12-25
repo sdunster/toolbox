@@ -2,6 +2,7 @@ import { Suspense, use, useState, type ReactNode } from "react";
 import { graphql, useLazyLoadQuery, useRelayEnvironment } from "react-relay";
 import { ErrorBoundary } from "react-error-boundary";
 import { Link, useHref } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdTxnDetailsByIdQuery } from "./__generated__/HouseholdTxnDetailsByIdQuery.graphql";
 import type { HouseholdTxnDetailsInvoiceQuery } from "./__generated__/HouseholdTxnDetailsInvoiceQuery.graphql";
 import type { HouseholdTxnDetailsReceiptsQuery } from "./__generated__/HouseholdTxnDetailsReceiptsQuery.graphql";
@@ -16,7 +17,6 @@ import {
   exactAudCents,
   EXACT_AUD_HINT,
   FIELD_LABELS,
-  txnPath,
 } from "../../lib/household";
 import {
   fieldValues,
@@ -71,11 +71,12 @@ const byIdQuery = graphql`
 `;
 
 function LinkedSummary({ label, t }: { label: string; t: Txn }) {
+  const paths = useInstancePaths();
   const { account } = use(LinkedContext);
   return (
     <span className={detail}>
       {label}:{" "}
-      <Link to={txnPath(t.id)} className={txnLink}>
+      <Link to={paths.householdTxn(t.id)} className={txnLink}>
         {accountLabel(account, t.accountId)} · {t.postedDate} ·{" "}
         <span className="font-mono">
           {formatCents(t.amountCents)}
@@ -206,8 +207,9 @@ export function ReceiptMark({
   txnId: string;
   count: number;
 }) {
+  const paths = useInstancePaths();
   const environment = useRelayEnvironment();
-  const txnPage = useHref(txnPath(txnId));
+  const txnPage = useHref(paths.householdTxn(txnId));
   const label = count === 1 ? "Open receipt" : `Open receipt (1 of ${count})`;
   const open = () => {
     const tab = openPendingTab();
@@ -270,6 +272,7 @@ function PanelSection({
  * bank said, what it is linked to, and its receipts.
  */
 export function TxnPanel({ t, names }: { t: Txn; names: Names }) {
+  const paths = useInstancePaths();
   const { receipts, instanceId } = use(LinkedContext);
   const [editing, setEditing] = useState(false);
   const values = fieldValues(t, names);
@@ -423,7 +426,7 @@ export function TxnPanel({ t, names }: { t: Txn; names: Names }) {
           </ErrorBoundary>
         </PanelSection>
       )}
-      <Link to={txnPath(t.id)} className={`${txnLink} text-xs`}>
+      <Link to={paths.householdTxn(t.id)} className={`${txnLink} text-xs`}>
         Its own page, with its history
       </Link>
     </div>

@@ -1,6 +1,7 @@
 import { Suspense, useState } from "react";
 import { graphql, useMutation } from "react-relay";
 import { Link, useNavigate, useParams } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdHoldingPageQuery } from "./__generated__/HouseholdHoldingPageQuery.graphql";
 import type { HouseholdHoldingPageAddMutation } from "./__generated__/HouseholdHoldingPageAddMutation.graphql";
 import type { HouseholdHoldingPageUpdateMutation } from "./__generated__/HouseholdHoldingPageUpdateMutation.graphql";
@@ -125,6 +126,7 @@ function Content({
   instanceId: string;
   holdingId: string;
 }) {
+  const paths = useInstancePaths();
   const navigate = useNavigate();
   const [refresh, setRefresh] = useState(0);
   // Always from the API: a change to another holding (a residency change)
@@ -251,7 +253,7 @@ function Content({
     <div className="flex flex-col gap-8">
       <div>
         <p className={muted}>
-          <Link to="/app/household/investments" className={link}>
+          <Link to={paths.householdInvestments()} className={link}>
             Investments
           </Link>
         </p>
@@ -279,7 +281,7 @@ function Content({
                 deleteHolding({
                   variables: { id: h.id },
                   onCompleted: () =>
-                    void navigate("/app/household/investments"),
+                    void navigate(paths.householdInvestments()),
                   onError: failed,
                 })
               }
@@ -482,7 +484,7 @@ function Content({
 }
 
 /**
- * `/app/household/investments/:holdingId` — one holding: what it cost and
+ * `/app/:slug/household/investments/:holdingId` — one holding: what it cost and
  * returned, the parcels left with each owner's cost base, and its history,
  * where entries (buys, sales, splits, residency changes…) are recorded,
  * corrected and removed. Every figure is worked out by the API from that

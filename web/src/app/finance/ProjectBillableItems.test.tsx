@@ -15,6 +15,8 @@ import { graphql as mswGraphql } from "msw/graphql";
 import { RelayEnvironmentProvider } from "react-relay";
 import { MemoryRouter } from "react-router";
 import { getGraphQLEndpoint } from "../../lib/api";
+import { SelectedInstanceContext } from "../SelectedInstanceContext";
+import { LEDGER } from "../testInstances";
 import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
 import { localToday } from "../../lib/dates";
 import {
@@ -251,17 +253,19 @@ describe("ProjectBillableItems — new invoice", () => {
     const user = UserEvent.setup();
     render(
       <MemoryRouter>
-        <RelayEnvironmentProvider
-          environment={createUnauthenticatedGraphQLEnvironment()}
-        >
-          <ProjectBillableItems
-            instanceId="inst-1"
-            projectId="proj-1"
-            currency="AUD"
-            archived={false}
-            defaultPrice="120.00"
-          />
-        </RelayEnvironmentProvider>
+        <SelectedInstanceContext value={LEDGER}>
+          <RelayEnvironmentProvider
+            environment={createUnauthenticatedGraphQLEnvironment()}
+          >
+            <ProjectBillableItems
+              instanceId="inst-1"
+              projectId="proj-1"
+              currency="AUD"
+              archived={false}
+              defaultPrice="120.00"
+            />
+          </RelayEnvironmentProvider>
+        </SelectedInstanceContext>
       </MemoryRouter>,
     );
 
@@ -341,16 +345,18 @@ describe("ProjectBillableItems — create invoice from selected", () => {
     const user = UserEvent.setup();
     render(
       <MemoryRouter>
-        <RelayEnvironmentProvider
-          environment={createUnauthenticatedGraphQLEnvironment()}
-        >
-          <ProjectBillableItems
-            instanceId="inst-1"
-            projectId="proj-1"
-            currency="AUD"
-            archived={false}
-          />
-        </RelayEnvironmentProvider>
+        <SelectedInstanceContext value={LEDGER}>
+          <RelayEnvironmentProvider
+            environment={createUnauthenticatedGraphQLEnvironment()}
+          >
+            <ProjectBillableItems
+              instanceId="inst-1"
+              projectId="proj-1"
+              currency="AUD"
+              archived={false}
+            />
+          </RelayEnvironmentProvider>
+        </SelectedInstanceContext>
       </MemoryRouter>,
     );
 

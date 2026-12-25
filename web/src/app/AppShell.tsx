@@ -1,63 +1,79 @@
-import { useState } from "react";
-import { NavLink, Outlet } from "react-router";
+import { useEffect, useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useCurrentUser } from "../auth/useCurrentUser";
 import { useLogout } from "../auth/useLogout";
 import { Button } from "../components/ui/Button";
+import {
+  defaultInstance,
+  pathAfterSwitch,
+  resolveAppLocation,
+} from "./appLocation";
 import { InstanceSwitcher } from "./InstanceSwitcher";
+import { instancePaths } from "./paths";
 import { SelectedInstanceContext } from "./SelectedInstanceContext";
-import type { SelectedInstance } from "./selectedInstance";
+import {
+  getStoredSelectedInstanceId,
+  setStoredSelectedInstanceId,
+  toInstances,
+  type SelectedInstance,
+} from "./selectedInstance";
 
-// Absolute paths: a bare "settings" resolves relative to whichever child
-// route is currently active (e.g. `/app/tickets/open` → `/app/tickets/open/settings`),
-// not to this shell's own level — verified against the running dev server.
-const BASE_NAV_ITEMS = [
-  { to: "/app/tickets/open", label: "Open" },
-  { to: "/app/tickets/closed", label: "Closed" },
-  { to: "/app/tickets/all", label: "All" },
-  { to: "/app/tickets/mine", label: "Mine" },
-];
-const SETTINGS_NAV_ITEM = { to: "/app/settings", label: "Settings" };
-// `status: DELETED` is owner-only in the API (`tickets` resolver) — hiding
-// this tab from an agent is convenience, not the security boundary; a
-// non-owner who navigates to the URL directly still gets FORBIDDEN from the
-// server, surfaced by the page's own error boundary.
-const DELETED_NAV_ITEM = { to: "/app/tickets/deleted", label: "Deleted" };
-// `sendBroadcast` is owner-only in the API — hidden from an agent as a
-// convenience, like `DELETED_NAV_ITEM`; the page also explains it.
-const BROADCAST_NAV_ITEM = { to: "/app/broadcast", label: "Broadcast" };
-// Every `admin*` query/mutation is superuser-only in the API — hiding this
-// item for anyone else is convenience, the same as `DELETED_NAV_ITEM` above;
-// a non-superuser who navigates to `/app/admin/*` directly still gets
-// FORBIDDEN from the server on every field it would try to read.
-const ADMIN_NAV_ITEM = { to: "/app/admin", label: "Admin" };
-// Finance instances get their own nav.
-const FINANCE_NAV_ITEMS = [
-  { to: "/app/invoices", label: "Invoices" },
-  { to: "/app/clients", label: "Clients" },
-  { to: "/app/projects", label: "Projects" },
-  { to: "/app/billable-items", label: "Billable items" },
-  { to: "/app/expenses", label: "Expenses" },
-  { to: "/app/reports", label: "Reports" },
-];
-// Household instances: a view of the data the MCP tools write — for
-// checking what's in the database, with a per-transaction editor — the
-// transactions list (every transaction, filtered), the explore page (spending by month, category, event…, also read-only), and
-// the review page, where a person confirms or flags what was proposed, and
-// investments, where holdings and their history are entered.
-const HOUSEHOLD_NAV_ITEMS = [
-  { to: "/app/household", label: "Accounts" },
-  { to: "/app/household/transactions", label: "Transactions" },
-  { to: "/app/household/explore", label: "Explore" },
-  { to: "/app/household/review", label: "Review" },
-  { to: "/app/household/investments", label: "Investments" },
-];
-// `updateFinanceSettings` is owner-or-superuser in the API — hidden from an
-// agent as a convenience only, like `DELETED_NAV_ITEM`; the page itself also
-// explains that only an owner can change these.
-const BUSINESS_SETTINGS_NAV_ITEM = {
-  to: "/app/finance-settings",
-  label: "Business settings",
-};
+interface NavItem {
+  /** Absolute: a bare "settings" would resolve relative to whichever child
+   * route is currently active, not to this shell's own level. */
+  to: string;
+  label: string;
+  /** Active only on exactly this page, not on the ones below it. */
+  end?: boolean;
+}
+
+/** The part of the nav that depends on the instance: its kind's pages. */
+function instanceNavItems({ slug, kind, role }: SelectedInstance): NavItem[] {
+  const paths = instancePaths(slug);
+  const isOwner = role === "OWNER";
+  switch (kind) {
+    case "FINANCE":
+      return [
+        { to: paths.invoices(), label: "Invoices" },
+        { to: paths.clients(), label: "Clients" },
+        { to: paths.projects(), label: "Projects" },
+        { to: paths.billableItems(), label: "Billable items" },
+        { to: paths.expenses(), label: "Expenses" },
+        { to: paths.reports(), label: "Reports" },
+      ];
+    // A view of the data the MCP tools write — for checking what's in the
+    // database, with a per-transaction editor — the transactions list (every
+    // transaction, filtered), the explore page (spending by month, category,
+    // event…, also read-only), the review page, where a person confirms or
+    // flags what was proposed, and investments, where holdings and their
+    // history are entered.
+    case "HOUSEHOLD":
+      return [
+        { to: paths.household(), label: "Accounts", end: true },
+        { to: paths.householdTransactions(), label: "Transactions" },
+        { to: paths.householdExplore(), label: "Explore" },
+        { to: paths.householdReview(), label: "Review" },
+        { to: paths.householdInvestments(), label: "Investments" },
+      ];
+    case "SUPPORT":
+      return [
+        { to: paths.tickets("open"), label: "Open" },
+        { to: paths.tickets("closed"), label: "Closed" },
+        { to: paths.tickets("all"), label: "All" },
+        { to: paths.tickets("mine"), label: "Mine" },
+        // `status: DELETED` and `sendBroadcast` are owner-only in the API —
+        // hiding these from an agent is convenience, not the security
+        // boundary; one who navigates there directly still gets FORBIDDEN
+        // from the server, or an explanation from the page.
+        ...(isOwner
+          ? [
+              { to: paths.tickets("deleted"), label: "Deleted" },
+              { to: paths.broadcast(), label: "Broadcast" },
+            ]
+          : []),
+      ];
+  }
+}
 
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   [
@@ -74,29 +90,57 @@ const navLinkClass = ({ isActive }: { isActive: boolean }) =>
  * Projects and Business settings for a finance one, Accounts for a
  * household one (Settings and Admin in all).
  * Child routes render into the `<Outlet/>`.
+ *
+ * The selected instance is the one the address names. Settings and the admin
+ * area name none, so there it is the last one used: kept here for this tab,
+ * and in `localStorage` for the next visit.
  */
 export default function AppShell() {
   const user = useCurrentUser();
   const logout = useLogout();
-  const [selected, setSelected] = useState<SelectedInstance | null>(null);
-  const isOwner = selected?.role === "OWNER";
-  const adminItems = user.isSuperuser ? [ADMIN_NAV_ITEM] : [];
-  const navItems =
-    selected?.kind === "FINANCE"
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const [lastUsedId, setLastUsedId] = useState(getStoredSelectedInstanceId);
+
+  const instances = toInstances(user.memberships);
+  const location = resolveAppLocation(pathname, instances);
+  const named = location.type === "instance" ? location.instance : null;
+  // Remembered while rendering, not in an effect, so leaving for a page that
+  // names no instance never shows a frame of an older one.
+  if (named && named.id !== lastUsedId) setLastUsedId(named.id);
+  useEffect(() => {
+    if (lastUsedId) setStoredSelectedInstanceId(lastUsedId);
+  }, [lastUsedId]);
+
+  const selected = named ?? defaultInstance(instances, lastUsedId);
+
+  function selectInstance(next: SelectedInstance) {
+    if (location.type === "app") {
+      // Settings and admin are the same page whichever instance is picked.
+      setLastUsedId(next.id);
+    } else {
+      void navigate(pathAfterSwitch(pathname, next));
+    }
+  }
+
+  const navItems: NavItem[] = [
+    ...(selected ? instanceNavItems(selected) : []),
+    { to: "/app/settings", label: "Settings" },
+    // `updateFinanceSettings` is owner-or-superuser in the API — hidden from
+    // an agent as a convenience only; the page itself also explains that only
+    // an owner can change these.
+    ...(selected?.kind === "FINANCE" && selected.role === "OWNER"
       ? [
-          ...FINANCE_NAV_ITEMS,
-          SETTINGS_NAV_ITEM,
-          ...(isOwner ? [BUSINESS_SETTINGS_NAV_ITEM] : []),
-          ...adminItems,
+          {
+            to: instancePaths(selected.slug).financeSettings(),
+            label: "Business settings",
+          },
         ]
-      : selected?.kind === "HOUSEHOLD"
-        ? [...HOUSEHOLD_NAV_ITEMS, SETTINGS_NAV_ITEM, ...adminItems]
-        : [
-            ...BASE_NAV_ITEMS,
-            ...(isOwner ? [DELETED_NAV_ITEM, BROADCAST_NAV_ITEM] : []),
-            SETTINGS_NAV_ITEM,
-            ...adminItems,
-          ];
+      : []),
+    // Every `admin*` query/mutation is superuser-only in the API — hiding
+    // this for anyone else is convenience too.
+    ...(user.isSuperuser ? [{ to: "/app/admin", label: "Admin" }] : []),
+  ];
 
   return (
     <SelectedInstanceContext value={selected}>
@@ -107,9 +151,9 @@ export default function AppShell() {
               Toolbox
             </span>
             <InstanceSwitcher
-              user={user}
+              instances={instances}
               selected={selected}
-              onChange={setSelected}
+              onSelect={selectInstance}
             />
           </div>
           <div className="flex items-center gap-3 text-sm text-ink-muted">
@@ -125,9 +169,7 @@ export default function AppShell() {
             <NavLink
               key={item.to}
               to={item.to}
-              // "Accounts" is /app/household; without `end` it would also
-              // light up on /app/household/review.
-              end={item.to === "/app/household"}
+              end={item.end}
               className={navLinkClass}
             >
               {item.label}

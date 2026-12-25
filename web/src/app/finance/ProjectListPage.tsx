@@ -1,6 +1,7 @@
 import { Suspense, useDeferredValue, useState } from "react";
 import { graphql } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { ProjectListPageQuery } from "./__generated__/ProjectListPageQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
@@ -30,6 +31,7 @@ function ProjectList({
   instanceId: string;
   includeArchived: boolean;
 }) {
+  const paths = useInstancePaths();
   // `store-and-network`: `projects` is a plain list, not a `@connection`, so
   // a project created (or archived) elsewhere isn't spliced into a cached
   // copy of it — coming back to this page shows the cached list instantly
@@ -55,7 +57,7 @@ function ProjectList({
       {data.projects.map((project) => (
         <li key={project.id}>
           <Link
-            to={`/app/projects/${project.id}`}
+            to={paths.project(project.id)}
             className="flex flex-wrap items-center justify-between gap-2 p-3 no-underline transition-colors hover:bg-surface-raised"
           >
             <div className="flex flex-col">
@@ -123,7 +125,7 @@ function Content({ instanceId, slug }: { instanceId: string; slug: string }) {
 }
 
 /**
- * `/app/projects` — the selected finance instance's projects (jobs, each
+ * `/app/:slug/projects` — the selected finance instance's projects (jobs, each
  * billed to one client), sorted by name, plus the create form. Archived projects are hidden
  * unless "Show archived" is ticked, which re-runs `projects` with
  * `includeArchived: true`.

@@ -136,7 +136,7 @@ function Content({
 }
 
 /**
- * `/app/invoices` — every invoice in the selected finance instance,
+ * `/app/:slug/invoices` — every invoice in the selected finance instance,
  * newest first, filterable by status (`?filter=` `draft`/`unpaid`/`overdue`/`paid`,
  * so a filtered view can be bookmarked) and, once the instance has more
  * than one brand, by brand (`?brand=…`). Invoices are created from a

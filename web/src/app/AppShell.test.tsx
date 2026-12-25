@@ -51,6 +51,7 @@ function meResponse(
 function renderShell(
   isSuperuser: boolean,
   memberships: ReturnType<typeof membership>[] = [],
+  at = "/app",
 ) {
   server.use(
     relayEndpoint.query("CurrentUserProviderQuery", () =>
@@ -59,13 +60,13 @@ function renderShell(
   );
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={["/app"]}>
+    <MemoryRouter initialEntries={[at]}>
       <RelayEnvironmentProvider environment={environment}>
         <Suspense fallback="loading">
           <CurrentUserProvider>
             <LogoutContext value={() => {}}>
               <Routes>
-                <Route path="/app" element={<AppShell />} />
+                <Route path="/app/*" element={<AppShell />} />
               </Routes>
             </LogoutContext>
           </CurrentUserProvider>
@@ -101,7 +102,6 @@ function navLinkNames() {
 describe("AppShell — kind-aware nav", () => {
   it("shows the ticket queues for a support instance", async () => {
     renderShell(false, [membership("OWNER", "SUPPORT")]);
-    // Owner-only, so it appears once the switcher publishes its selection.
     await screen.findByRole("link", { name: "Deleted" });
     expect(navLinkNames()).toEqual([
       "Open",
@@ -142,5 +142,26 @@ describe("AppShell — kind-aware nav", () => {
       "Reports",
       "Settings",
     ]);
+  });
+
+  it("links to the pages of the instance in the address", async () => {
+    // Not the first membership, and not the last one used either.
+    localStorage.setItem("mt_selected_instance_id", "inst-acme");
+    renderShell(
+      false,
+      [membership("OWNER", "SUPPORT"), membership("AGENT", "FINANCE")],
+      "/app/ledger/projects",
+    );
+    const projects = await screen.findByRole("link", { name: "Projects" });
+    expect(projects).toHaveAttribute("href", "/app/ledger/projects");
+    expect(projects).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Invoices" })).toHaveAttribute(
+      "href",
+      "/app/ledger/invoices",
+    );
+    expect(screen.getByRole("link", { name: "Settings" })).toHaveAttribute(
+      "href",
+      "/app/settings",
+    );
   });
 });

@@ -138,7 +138,7 @@ function Where() {
 function renderPage(search = "") {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={[`/app/household/explore${search}`]}>
+    <MemoryRouter initialEntries={[`/app/home/household/explore${search}`]}>
       <RelayEnvironmentProvider environment={environment}>
         <SelectedInstanceContext value={instance}>
           <HouseholdExplorePage />
@@ -198,7 +198,7 @@ describe("HouseholdExplorePage", () => {
     // The transactions behind the figure, each a link to its own page.
     expect(screen.getByRole("link", { name: "ROW shop" })).toHaveAttribute(
       "href",
-      "/app/household/txn/shop",
+      "/app/home/household/txn/shop",
     );
     expect(screen.queryByRole("link", { name: "ROW flight" })).toBeNull();
     // The event list is narrowed too: nothing in Food belongs to the trip.

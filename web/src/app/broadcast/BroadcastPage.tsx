@@ -5,7 +5,7 @@ import type { BroadcastPageDraftQuery } from "./__generated__/BroadcastPageDraft
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
-import { useSelectedInstance } from "../SelectedInstanceContext";
+import { RequireInstanceKind } from "../RequireInstanceKind";
 import { useCurrentUser } from "../../auth/useCurrentUser";
 import { Button } from "../../components/ui/Button";
 import { formatTimestamp } from "../../lib/dates";
@@ -285,43 +285,37 @@ function Content({ slug }: { slug: string }) {
 }
 
 /**
- * `/app/broadcast` — email an announcement to a list of addresses from the
+ * `/app/:slug/broadcast` — email an announcement to a list of addresses from the
  * selected support instance. Owner-only (`sendBroadcast` and
  * `Instance.broadcasts` are `InstanceOwner` in the API; the nav link is
  * hidden from agents as a convenience). Each recipient gets their own copy,
  * and each reply opens its own new ticket — see CLAUDE.md's "Broadcasts".
  */
 export function BroadcastPage() {
-  const instance = useSelectedInstance();
-
-  if (!instance || instance.kind !== "SUPPORT") {
-    return (
-      <div className="rounded-lg border border-dashed border-line p-10 text-center text-ink-muted">
-        Pick a support instance to send a broadcast from.
-      </div>
-    );
-  }
-
   return (
-    <div className="flex max-w-3xl flex-col gap-6">
-      <div>
-        <h1 className="text-xl font-semibold text-ink-strong">Broadcast</h1>
-        <p className="mt-1 text-sm text-ink-muted">
-          Email an announcement from {instance.name}. Each recipient gets their
-          own copy, and every reply opens a new ticket.
-        </p>
-      </div>
-      {instance.role === "OWNER" ? (
-        <RelayErrorBoundary canRetry>
-          <Suspense fallback={<LoadingIndicator />}>
-            <Content key={instance.id} slug={instance.slug} />
-          </Suspense>
-        </RelayErrorBoundary>
-      ) : (
-        <div className="rounded-lg border border-dashed border-line p-10 text-center text-ink-muted">
-          Only an owner of {instance.name} can send a broadcast.
+    <RequireInstanceKind kind="SUPPORT" purpose="send a broadcast from">
+      {(instance) => (
+        <div className="flex max-w-3xl flex-col gap-6">
+          <div>
+            <h1 className="text-xl font-semibold text-ink-strong">Broadcast</h1>
+            <p className="mt-1 text-sm text-ink-muted">
+              Email an announcement from {instance.name}. Each recipient gets
+              their own copy, and every reply opens a new ticket.
+            </p>
+          </div>
+          {instance.role === "OWNER" ? (
+            <RelayErrorBoundary canRetry>
+              <Suspense fallback={<LoadingIndicator />}>
+                <Content key={instance.id} slug={instance.slug} />
+              </Suspense>
+            </RelayErrorBoundary>
+          ) : (
+            <div className="rounded-lg border border-dashed border-line p-10 text-center text-ink-muted">
+              Only an owner of {instance.name} can send a broadcast.
+            </div>
+          )}
         </div>
       )}
-    </div>
+    </RequireInstanceKind>
   );
 }

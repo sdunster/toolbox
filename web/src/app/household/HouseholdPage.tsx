@@ -6,8 +6,9 @@ import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import { formatCents } from "../../lib/money";
-import { isoDaysAgo, transactionsPath } from "../../lib/household";
+import { isoDaysAgo } from "../../lib/household";
 
 const householdPageQuery = graphql`
   query HouseholdPageQuery(
@@ -280,6 +281,7 @@ function balanceCheckLabel(i: ChecklistItem): string {
 }
 
 function Content({ instanceId }: { instanceId: string }) {
+  const paths = useInstancePaths();
   // Fixed for the life of the page so the query's variables stay stable.
   const [fxRange] = useState(() => ({
     fxFrom: isoDaysAgo(FX_DAYS),
@@ -308,11 +310,14 @@ function Content({ instanceId }: { instanceId: string }) {
         can be edited from its details; anything else is changed through an AI
         client connected to Toolbox. Follow an account, person, event or
         statement to its{" "}
-        <Link to={transactionsPath()} className={link}>
+        <Link to={paths.householdTransactions()} className={link}>
           transactions
         </Link>
         , or see{" "}
-        <Link to={transactionsPath({ from: isoDaysAgo(365) })} className={link}>
+        <Link
+          to={paths.householdTransactions({ from: isoDaysAgo(365) })}
+          className={link}
+        >
           what needs attention
         </Link>{" "}
         over the last year.
@@ -342,7 +347,7 @@ function Content({ instanceId }: { instanceId: string }) {
               <tr key={a.id} className={a.closedOn ? "opacity-60" : undefined}>
                 <td className={`${td} font-medium`}>
                   <Link
-                    to={transactionsPath({ account: a.id })}
+                    to={paths.householdTransactions({ account: a.id })}
                     className={link}
                     title="This account's transactions"
                   >
@@ -379,7 +384,7 @@ function Content({ instanceId }: { instanceId: string }) {
               <tr key={p.id}>
                 <td className={`${td} font-medium`}>
                   <Link
-                    to={transactionsPath({ person: p.id })}
+                    to={paths.householdTransactions({ person: p.id })}
                     className={link}
                     title="Transactions for this person"
                   >
@@ -459,7 +464,7 @@ function Content({ instanceId }: { instanceId: string }) {
               <tr key={c.accountId}>
                 <td className={`${td} font-medium`}>
                   <Link
-                    to={transactionsPath({ account: c.accountId })}
+                    to={paths.householdTransactions({ account: c.accountId })}
                     className={link}
                   >
                     {c.accountName}
@@ -498,7 +503,7 @@ function Content({ instanceId }: { instanceId: string }) {
                 <td className={td}>
                   {c.postedDate ? (
                     <Link
-                      to={transactionsPath({
+                      to={paths.householdTransactions({
                         account: c.accountId,
                         from: c.postedDate,
                         to: c.postedDate,
@@ -557,7 +562,10 @@ function Content({ instanceId }: { instanceId: string }) {
                   <tr key={e.id} className={e.archived ? "opacity-50" : ""}>
                     <td className={`${td} font-medium`}>
                       <Link
-                        to={`/app/household/explore?period=24m&event=${encodeURIComponent(e.id)}`}
+                        to={paths.householdExplore({
+                          period: "24m",
+                          event: e.id,
+                        })}
                         className={link}
                       >
                         {e.name}
@@ -571,7 +579,7 @@ function Content({ instanceId }: { instanceId: string }) {
                     </td>
                     <td className={td}>
                       <Link
-                        to={transactionsPath({
+                        to={paths.householdTransactions({
                           event: e.id,
                           from: isoDaysAgo(EVENT_DAYS),
                         })}
@@ -720,7 +728,7 @@ function Content({ instanceId }: { instanceId: string }) {
                 <td className={td}>{accountName.get(b.accountId)}</td>
                 <td className={td}>
                   <Link
-                    to={transactionsPath({
+                    to={paths.householdTransactions({
                       batch: b.id,
                       account: b.accountId,
                       from: b.rangeStart,
@@ -799,7 +807,7 @@ function Content({ instanceId }: { instanceId: string }) {
                 <td className={td}>
                   {g.key ? (
                     <Link
-                      to={transactionsPath({
+                      to={paths.householdTransactions({
                         category: g.key,
                         kind: "SPEND",
                         from: fxRange.txnFrom,
@@ -852,7 +860,7 @@ function Content({ instanceId }: { instanceId: string }) {
 }
 
 /**
- * `/app/household` — the selected household instance's accounts (closed
+ * `/app/:slug/household` — the selected household instance's accounts (closed
  * ones dimmed), people (archived ones included), import coverage, open
  * conflicts and balance checks, events with what each has cost, statement
  * imports and the last month of AUD/USD rates — each account, person,

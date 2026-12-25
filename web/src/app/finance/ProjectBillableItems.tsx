@@ -1,6 +1,7 @@
 import { Suspense, useCallback, useMemo, useState } from "react";
 import { graphql, useMutation } from "react-relay";
 import { useNavigate } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { ProjectBillableItemsQuery } from "./__generated__/ProjectBillableItemsQuery.graphql";
 import type { ProjectBillableItemsCreateMutation } from "./__generated__/ProjectBillableItemsCreateMutation.graphql";
 import type { ProjectBillableItemsCreateInvoiceMutation } from "./__generated__/ProjectBillableItemsCreateInvoiceMutation.graphql";
@@ -152,6 +153,7 @@ function CreateInvoiceButton({
   projectId: string;
   selectedIds: ReadonlySet<string>;
 }) {
+  const paths = useInstancePaths();
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
   const [commit, isCreating] =
@@ -179,7 +181,7 @@ function CreateInvoiceButton({
           commit({
             variables: { projectId, itemIds: Array.from(selectedIds) },
             onCompleted: (data) => {
-              navigate(`/app/invoices/${data.createInvoice.id}`);
+              navigate(paths.invoice(data.createInvoice.id));
             },
             onError: (err) =>
               setError(
@@ -217,6 +219,7 @@ function NewInvoiceForm({
   defaultPrice: string;
   onCancel: () => void;
 }) {
+  const paths = useInstancePaths();
   const navigate = useNavigate();
   const [error, setError] = useState<string | null>(null);
   const [commit, isCreating] =
@@ -258,7 +261,7 @@ function NewInvoiceForm({
           commit({
             variables: { projectId, input },
             onCompleted: (data) => {
-              navigate(`/app/invoices/${data.createInvoice.id}`);
+              navigate(paths.invoice(data.createInvoice.id));
             },
             onError: (err) =>
               setError(

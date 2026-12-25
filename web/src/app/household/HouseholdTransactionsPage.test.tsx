@@ -154,7 +154,7 @@ function renderPage(url: string) {
         <SelectedInstanceContext value={instance}>
           <Routes>
             <Route
-              path="/app/household/transactions"
+              path="/app/:slug/household/transactions"
               element={<HouseholdTransactionsPage />}
             />
           </Routes>
@@ -169,7 +169,7 @@ describe("HouseholdTransactionsPage", () => {
     const calls: Record<string, unknown>[] = [];
     usePage(calls);
     renderPage(
-      "/app/household/transactions?batch=b1&account=acc-1&from=2026-11-01&to=2026-11-30",
+      "/app/home/household/transactions?batch=b1&account=acc-1&from=2026-11-01&to=2026-11-30",
     );
     const t2 = await screen.findByRole("link", { name: "SHOP T2" });
     const t1 = screen.getByRole("link", { name: "SHOP T1" });
@@ -193,7 +193,9 @@ describe("HouseholdTransactionsPage", () => {
   it("opens a row's details behind its triangle", async () => {
     const calls: Record<string, unknown>[] = [];
     usePage(calls);
-    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    renderPage(
+      "/app/home/household/transactions?from=2026-11-01&to=2026-11-30",
+    );
     await screen.findByRole("link", { name: "SHOP T1" });
     const row = screen.getByRole("link", { name: "SHOP T1" }).closest("tr")!;
     expect(
@@ -210,7 +212,9 @@ describe("HouseholdTransactionsPage", () => {
   it("searches after typing stops", async () => {
     const calls: Record<string, unknown>[] = [];
     usePage(calls);
-    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    renderPage(
+      "/app/home/household/transactions?from=2026-11-01&to=2026-11-30",
+    );
     await screen.findByRole("link", { name: "SHOP T1" });
     await userEvent.type(screen.getByLabelText("Search"), "t2");
     await waitFor(() =>
@@ -229,7 +233,7 @@ describe("HouseholdTransactionsPage", () => {
     const calls: Record<string, unknown>[] = [];
     usePage(calls);
     renderPage(
-      "/app/household/transactions?q=drill&from=2026-11-01&to=2026-11-30",
+      "/app/home/household/transactions?q=drill&from=2026-11-01&to=2026-11-30",
     );
     const row = (await screen.findByRole("link", { name: "SHOP T1" })).closest(
       "tr",
@@ -252,7 +256,9 @@ describe("HouseholdTransactionsPage", () => {
   it("lists what needs attention and narrows to it", async () => {
     const calls: Record<string, unknown>[] = [];
     usePage(calls);
-    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    renderPage(
+      "/app/home/household/transactions?from=2026-11-01&to=2026-11-30",
+    );
     const button = await screen.findByRole("button", {
       name: "Missing receipts (2)",
     });
@@ -304,7 +310,9 @@ describe("HouseholdTransactionsPage", () => {
         });
       }),
     );
-    renderPage("/app/household/transactions?from=2026-11-01&to=2026-11-30");
+    renderPage(
+      "/app/home/household/transactions?from=2026-11-01&to=2026-11-30",
+    );
     await screen.findByRole("link", { name: "SHOP T1" });
     await userEvent.click(
       screen.getByRole("button", { name: "Details of SHOP T1" }),
@@ -331,7 +339,9 @@ describe("HouseholdTransactionsPage", () => {
 
   it("says what is wrong with the range instead of asking", async () => {
     usePage([]);
-    renderPage("/app/household/transactions?from=2026-12-01&to=2026-11-01");
+    renderPage(
+      "/app/home/household/transactions?from=2026-12-01&to=2026-11-01",
+    );
     expect(
       await screen.findByText("The start date is after the end date."),
     ).toBeInTheDocument();

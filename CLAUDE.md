@@ -300,6 +300,24 @@ delete-suppressed-destination` command for SES's own list).
   who sees no instances, because a resolver looked the instance up by id and found nothing. There
   is a regression test in `tests/inbound_routing_dynamodb_local.rs`.
 
+- **The web app's instance is in the URL: `/app/:slug/<section>…`.** Never in state or in what the
+  browser last selected, so a link shows the same thing to everyone. `useSelectedInstance()` is
+  derived from the slug, matched against the user's memberships (`web/src/app/appLocation.ts`);
+  only `/app`, `/app/settings`, `/app/admin/*` and `/app/oauth/authorize` name no instance, and
+  there it is the last one used (`localStorage`, an id, nothing but that default). An unknown slug
+  and one the user isn't a member of say the same "Page not found".
+  - **Build every per-instance link with `useInstancePaths()`** (`web/src/app/paths.ts`), or
+    `instancePaths(slug)` for another instance's record. Don't write `"/app/…"` out by hand.
+  - **The addresses from before (`/app/tickets/:id`, `/app/household/review`) must keep working**:
+    they are in emails already sent, and staff notices still use them. `InstanceRoute` redirects
+    them to the last-used instance of the right kind, and the ticket, project and invoice pages
+    then move to the record's own instance (`useOwnerLocation`). A new record page whose query can
+    read its instance's slug should do the same.
+  - **A new section goes in `SECTION_KINDS`** (`appLocation.ts`) as well as the routes. The first
+    segment is a slug only if what follows is a section, which is what lets an instance be called
+    `household` or `tickets`; `settings`, `admin` and `oauth` are always the app's own, so an
+    instance with one of those slugs can't be opened.
+
 - **Two senders, deliberately.** System mail (login codes — anything not scoped to an instance)
   sends from `MAIL_FROM`. Instance mail (replies, notifications) sends from that instance's own
   primary inbound address, which is what makes a reply thread back to the right tenant. The
@@ -673,7 +691,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
   path already filters on `kind == Support`, and every finance-only path on `Finance`.
   - **MCP first.** The household feature is driven by AI clients through `mcp/household.rs`;
     the web app is mostly for seeing what's in the database, and writes in exactly **three
-    places**. One is `/app/household/review`, where a person confirms
+    places**. One is `/app/:slug/household/review`, where a person confirms
     what was proposed (`confirmHouseholdEnrichment` with no values — "what's there is right",
     a whole group of identical proposals at a time) or flags it for follow-up (below).
     **A group says what a yes accepts**: proposals are grouped by their values _and_ by
@@ -698,13 +716,13 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     `confirmHouseholdEnrichment` (`lib/householdEdit.ts`'s `buildConfirmation`: a changed
     value is set, an emptied one cleared, the rest not sent), so **saving also confirms
     every value left as it was**, and the form says so. **The third is
-    `/app/household/investments`** (see "Investments" below). Links, splits, receipts, exact AUD
+    `/app/:slug/household/investments`** (see "Investments" below). Links, splits, receipts, exact AUD
     amounts, events, merchants and rules are still made through an AI client: don't add
     forms for them without the user asking — add a tool.
-  - **The read-only pages are four.** `/app/household` lists what is in the database
+  - **The read-only pages are four.** `/app/:slug/household` lists what is in the database
     (events with what each has cost over the last two years) — but not transactions:
     each account, person, event, statement import and spending category links into
-    `/app/household/transactions`, the one list of transactions. That list is
+    `/app/:slug/household/transactions`, the one list of transactions. That list is
     chronological, its every filter a URL parameter (`lib/householdTransactions.ts`:
     `account`, `q`, `kind`, `category` — an id, or a group for all of it — `merchant`,
     `event`, `person`, `batch`, `dir`, `min`/`max`, `receipt`, `unconfirmed`, `flagged`,
@@ -727,7 +745,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     business spending with no finance link. The category lists and thresholds live in
     that module only (the web's `ISSUES` help text describes them in words). **A check
     is dismissed by a tag** — `no-link`, `no-receipt`, `no-spread` — so nothing new is
-    stored. `/app/household/explore`
+    stored. `/app/:slug/household/explore`
     is for looking around in the spending: by month (baseline and one-off events
     stacked), category, event, merchant, beneficiary and account, each a list of buttons
     that narrows all the others, a person-by-category table, and the lines behind the
@@ -744,7 +762,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     conversion or a spread's shares in the web: a spread payment arrives as one line per
     month it covers, and the page groups by the line's `date`, never the transaction's. Its
     "Count" control (`?basis=paid`) asks the API for the other basis; it doesn't recompute.
-    `/app/household/txn/:txnId` is one transaction — the bank's
+    `/app/:slug/household/txn/:txnId` is one transaction — the bank's
     facts (or, for a provisional one, what was entered, and whether it is still open,
     matched or voided), the meaning with who set each field, its split, its receipts (what
     each says, its lines, and the file — a short-lived link fetched on click, never
@@ -1210,7 +1228,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     every day in between: a balance is `UNCHECKED`, never wrong, because of transactions nobody
     has imported. Balances are signed like amounts (money owed is negative).
   - **The import checklist (`household/checklist.rs`, `householdImportChecklist`, MCP
-    `get_household_import_checklist`, "Next imports" on `/app/household`): what to export from
+    `get_household_import_checklist`, "Next imports" on `/app/:slug/household`): what to export from
     each bank now.** Derived on every read from coverage and balance checks, never stored: per
     account a status (`NEVER_IMPORTED`, `DUE` when its imports end more than `dueAfterDays` —
     default 7 — before today, `UP_TO_DATE`), the days to export (from `OVERLAP_DAYS` (7) before
@@ -1256,7 +1274,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       shares `finance::workbook`'s table writer. Its Summary repeats `person_year`'s arithmetic as
       live formulas with the values cached: change both together.
     - **Prices are entered, never fetched** (`setHouseholdPrices`, by symbol, for everybody's
-      holding of it). **Web**: `/app/household/investments` (by owner; add a holding, update prices,
+      holding of it). **Web**: `/app/:slug/household/investments` (by owner; add a holding, update prices,
       record one person's residency change on all their holdings at once, export a year) and
       `/investments/:id` (parcels, history, gains; record, correct and remove entries). The user
       asked for these forms.

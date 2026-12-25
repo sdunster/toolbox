@@ -39,11 +39,6 @@ export function accountLabel(
   return names.get(accountId) ?? accountId;
 }
 
-/** `/app/household/txn/{id}` — one transaction, everything known about it. */
-export function txnPath(id: string): string {
-  return `/app/household/txn/${encodeURIComponent(id)}`;
-}
-
 /** `YYYY-MM-DD` of `daysAgo` days before now (UTC, like the rates' own dates). */
 export function isoDaysAgo(daysAgo: number): string {
   return new Date(Date.now() - daysAgo * 86_400_000).toISOString().slice(0, 10);
@@ -158,20 +153,4 @@ export function spreadLabel(spread: Spread, postedDate: string): string {
   }
   if (spread.to === postedDate) return `Spread over the ${months} to payment`;
   return `Spread over ${spread.from} to ${spread.to}`;
-}
-
-/**
- * `/app/household/transactions` narrowed by `filters` — the URL parameters
- * the transactions list reads (`account`, `event`, `batch`, `from`, `to`…);
- * an empty or missing value is left out.
- */
-export function transactionsPath(
-  filters: Readonly<Record<string, string | null | undefined>> = {},
-): string {
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(filters)) {
-    if (value) params.set(key, value);
-  }
-  const query = params.toString();
-  return `/app/household/transactions${query ? `?${query}` : ""}`;
 }

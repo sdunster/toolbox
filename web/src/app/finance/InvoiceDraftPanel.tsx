@@ -1,6 +1,7 @@
 import { Suspense, useState } from "react";
 import { graphql, useFragment, useMutation } from "react-relay";
 import { Link, useNavigate } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { InvoiceDraftPanel_invoice$key } from "./__generated__/InvoiceDraftPanel_invoice.graphql";
 import type { InvoiceDraftPanelRemoveMutation } from "./__generated__/InvoiceDraftPanelRemoveMutation.graphql";
 import type { InvoiceDraftPanelDeleteMutation } from "./__generated__/InvoiceDraftPanelDeleteMutation.graphql";
@@ -289,6 +290,7 @@ export function InvoiceDraftPanel({
   instanceId: string;
   isOwner: boolean;
 }) {
+  const paths = useInstancePaths();
   const data = useFragment(invoiceDraftPanelFragment, invoice);
   const navigate = useNavigate();
   const [showAdd, setShowAdd] = useState(false);
@@ -420,12 +422,12 @@ export function InvoiceDraftPanel({
         }
         // The invoice list(s) this draft appeared in aren't reachable from
         // here (no connection id) — invalidate so the next store-or-network
-        // read of them (the /app/invoices page we're about to land on)
+        // read of them (the invoices page we're about to land on)
         // fetches fresh instead of serving a stale cached copy.
         store.invalidateStore();
       },
       onCompleted: () => {
-        navigate("/app/invoices");
+        navigate(paths.invoices());
       },
       onError: (err) => {
         setConfirmingDelete(false);
@@ -698,7 +700,7 @@ export function InvoiceDraftPanel({
             <>
               {" "}
               An owner can complete them in{" "}
-              <Link to="/app/finance-settings" className="underline">
+              <Link to={paths.financeSettings()} className="underline">
                 Business settings
               </Link>
               .

@@ -51,11 +51,6 @@ export const TREATMENT_LABELS: Record<string, string> = {
   FOREIGN_RESIDENT: "Foreign resident, not counted",
 };
 
-/** `/app/household/investments/{id}` */
-export function holdingPath(id: string): string {
-  return `/app/household/investments/${encodeURIComponent(id)}`;
-}
-
 /** Basis points as a percentage: `1234` → `"12.3%"`. */
 export function formatBps(bps: number | null | undefined): string {
   return bps == null ? "–" : `${(bps / 100).toFixed(1)}%`;

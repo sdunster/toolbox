@@ -16,6 +16,8 @@ import { graphql as mswGraphql } from "msw/graphql";
 import { RelayEnvironmentProvider } from "react-relay";
 import { MemoryRouter } from "react-router";
 import { getGraphQLEndpoint } from "../../lib/api";
+import { SelectedInstanceContext } from "../SelectedInstanceContext";
+import { ACME } from "../testInstances";
 import { createUnauthenticatedGraphQLEnvironment } from "../../lib/environments";
 import { TicketSearchForm, TicketSearchResults } from "./TicketSearch";
 
@@ -51,17 +53,19 @@ function renderResults(result: object) {
   );
   render(
     <MemoryRouter>
-      <RelayEnvironmentProvider
-        environment={createUnauthenticatedGraphQLEnvironment()}
-      >
-        <Suspense fallback="loading">
-          <TicketSearchResults
-            instanceId="inst-1"
-            query="printer"
-            status="ALL"
-          />
-        </Suspense>
-      </RelayEnvironmentProvider>
+      <SelectedInstanceContext value={ACME}>
+        <RelayEnvironmentProvider
+          environment={createUnauthenticatedGraphQLEnvironment()}
+        >
+          <Suspense fallback="loading">
+            <TicketSearchResults
+              instanceId="inst-1"
+              query="printer"
+              status="ALL"
+            />
+          </Suspense>
+        </RelayEnvironmentProvider>
+      </SelectedInstanceContext>
     </MemoryRouter>,
   );
 }

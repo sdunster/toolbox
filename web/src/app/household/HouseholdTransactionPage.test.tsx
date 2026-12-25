@@ -171,12 +171,12 @@ function usePage(
 function renderPage() {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={["/app/household/txn/t1"]}>
+    <MemoryRouter initialEntries={["/app/home/household/txn/t1"]}>
       <RelayEnvironmentProvider environment={environment}>
         <SelectedInstanceContext value={instance}>
           <Routes>
             <Route
-              path="/app/household/txn/:txnId"
+              path="/app/:slug/household/txn/:txnId"
               element={<HouseholdTransactionPage />}
             />
           </Routes>
@@ -203,7 +203,7 @@ describe("HouseholdTransactionPage", () => {
     const event = screen.getByRole("link", { name: "Big trip" });
     expect(event).toHaveAttribute(
       "href",
-      "/app/household/explore?period=24m&event=ev-1",
+      "/app/home/household/explore?period=24m&event=ev-1",
     );
     expect(event.closest("dd")).toHaveTextContent("Everything in March");
     // What it covers, when that is more than the day it was paid.
@@ -218,7 +218,7 @@ describe("HouseholdTransactionPage", () => {
       await screen.findByRole("link", {
         name: "2026-01-09 · Card · 10.00 USD · HOTEL REFUND",
       }),
-    ).toHaveAttribute("href", "/app/household/txn/r1");
+    ).toHaveAttribute("href", "/app/home/household/txn/r1");
     // Its history.
     expect(
       await screen.findByRole("cell", { name: "Confirmed" }),

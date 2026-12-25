@@ -4,6 +4,7 @@ import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoad
 import { FormField } from "../../components/ui/FormField";
 import { inputBase } from "../../components/ui/inputStyles";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 
 const clientSelectQuery = graphql`
   query ClientSelectQuery($instanceId: ID!) @throwOnFieldError {
@@ -34,6 +35,7 @@ export function ClientSelect({
   current?: string | null;
   onChange: (clientId: string) => void;
 }) {
+  const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<ClientSelectQuery>(
     clientSelectQuery,
     { instanceId },
@@ -61,7 +63,7 @@ export function ClientSelect({
       </select>
       <p className="mt-1 text-xs text-ink-muted">
         Who its invoices are made out to.{" "}
-        <Link to="/app/clients">Add or edit clients</Link>.
+        <Link to={paths.clients()}>Add or edit clients</Link>.
       </p>
     </FormField>
   );

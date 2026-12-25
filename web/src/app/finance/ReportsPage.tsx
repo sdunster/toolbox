@@ -1,6 +1,7 @@
 import { Suspense, useState } from "react";
 import { fetchQuery, graphql, useRelayEnvironment } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type {
   ReportBasisType,
   ReportsPageGstQuery,
@@ -208,6 +209,7 @@ function Receivables({
   instanceId: string;
   brandId: string | null;
 }) {
+  const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<ReportsPageReceivablesQuery>(
     receivablesQuery,
     { instanceId, brandId },
@@ -281,7 +283,7 @@ function Receivables({
           {r.invoices.map((inv) => (
             <li key={inv.id}>
               <Link
-                to={`/app/invoices/${inv.id}`}
+                to={paths.invoice(inv.id)}
                 className="flex flex-wrap items-baseline justify-between gap-2 px-3 py-2 text-sm no-underline hover:bg-surface-raised"
               >
                 <span className="font-medium text-ink-strong">
@@ -528,7 +530,7 @@ function Content({ instanceId, slug }: { instanceId: string; slug: string }) {
 }
 
 /**
- * `/app/reports` — the money side of a finance instance: the tax-year
+ * `/app/:slug/reports` — the money side of a finance instance: the tax-year
  * workbook for the accountant, the GST/BAS
  * figures for a period (cash or accrual), CSV exports for the same period,
  * and what clients owe now, aged by days past due — for the whole business,

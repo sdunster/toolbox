@@ -80,7 +80,7 @@ function connection(nodes: Array<ReturnType<typeof invoiceNode>>) {
 function renderPage() {
   const environment = createUnauthenticatedGraphQLEnvironment();
   return render(
-    <MemoryRouter initialEntries={["/app/invoices"]}>
+    <MemoryRouter initialEntries={["/app/ledger/invoices"]}>
       <RelayEnvironmentProvider environment={environment}>
         <SelectedInstanceContext value={instance}>
           <InvoiceListPage />
@@ -120,7 +120,7 @@ describe("InvoiceListPage", () => {
     expect(within(rows[0]).getAllByText("Draft")).toHaveLength(2);
     expect(within(rows[0]).getByRole("link")).toHaveAttribute(
       "href",
-      "/app/invoices/inv-draft",
+      "/app/ledger/invoices/inv-draft",
     );
     expect(within(rows[1]).getByText("008")).toBeInTheDocument();
     expect(within(rows[1]).getByText("19/08/2026")).toBeInTheDocument();

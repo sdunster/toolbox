@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { graphql } from "react-relay";
-import { Link, useParams } from "react-router";
+import { Link, Navigate, useParams } from "react-router";
+import { useInstancePaths, useOwnerLocation } from "../SelectedInstanceContext";
 import type { InvoiceDetailPageQuery } from "./__generated__/InvoiceDetailPageQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
@@ -24,6 +25,7 @@ const invoiceDetailPageQuery = graphql`
         name
         instance {
           id
+          slug
         }
       }
       ...InvoicePreview_invoice
@@ -36,10 +38,13 @@ const invoiceDetailPageQuery = graphql`
 `;
 
 function Content({ id, isOwner }: { id: string; isOwner: boolean }) {
+  const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<InvoiceDetailPageQuery>(
     invoiceDetailPageQuery,
     { id },
   );
+
+  const elsewhere = useOwnerLocation(data.invoice?.project.instance.slug);
 
   if (!data.invoice) {
     return (
@@ -48,19 +53,21 @@ function Content({ id, isOwner }: { id: string; isOwner: boolean }) {
         <p className="mt-1 text-sm">
           It may not exist, or you may not have access to it.
         </p>
-        <ButtonLink to="/app/invoices" variant="secondary" className="mt-4">
+        <ButtonLink to={paths.invoices()} variant="secondary" className="mt-4">
           Back to invoices
         </ButtonLink>
       </div>
     );
   }
 
+  if (elsewhere) return <Navigate to={elsewhere} replace />;
+
   const invoice = data.invoice;
 
   return (
     <div className="flex max-w-4xl flex-col gap-6">
       <ButtonLink
-        to="/app/invoices"
+        to={paths.invoices()}
         variant="ghost"
         className="self-start px-0"
       >
@@ -74,7 +81,7 @@ function Content({ id, isOwner }: { id: string; isOwner: boolean }) {
             : `Invoice ${invoice.displayNumber}`}
         </h1>
         <Link
-          to={`/app/projects/${invoice.project.id}`}
+          to={paths.project(invoice.project.id)}
           className="mt-1 text-sm text-accent hover:underline"
         >
           {invoice.project.name}
@@ -101,20 +108,17 @@ function Content({ id, isOwner }: { id: string; isOwner: boolean }) {
 }
 
 /**
- * `/app/invoices/:id` — one invoice's printed preview plus its
+ * `/app/:slug/invoices/:id` — one invoice's printed preview plus its
  * status-appropriate actions: a draft gets item management, delete and
  * finalize (`InvoiceDraftPanel`); a finalized invoice is read-only, and gets
  * its payments (`InvoicePaidControl`), emailing (`InvoiceSendPanel`) and
  * credit notes (`InvoiceCreditNotes`) instead.
  * `invoice(id)` is `null` for a missing invoice and for one the caller
  * can't reach alike (see its doc comment), so both show the same "not
- * found" panel. `RequireFinanceInstance` gates on the *switcher's*
- * selection, same as `ProjectDetailPage` — a deep link can arrive with a
- * different finance instance selected than the one this invoice belongs
- * to; `isOwner` (used only to decide whether a business-settings error
- * links there) reflects that selection, not necessarily this invoice's own
- * instance, mirroring the same approximation `ProjectBillableItems` makes
- * for `currency`.
+ * found" panel. An invoice opened under another instance's address moves to
+ * its own (`useOwnerLocation`), so `isOwner` (used only to decide whether a
+ * business-settings error links there) is always about this invoice's
+ * instance.
  */
 export function InvoiceDetailPage() {
   const { id } = useParams<{ id: string }>();

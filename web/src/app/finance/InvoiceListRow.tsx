@@ -1,5 +1,6 @@
 import { graphql, useFragment } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { InvoiceListRow_invoice$key } from "./__generated__/InvoiceListRow_invoice.graphql";
 import { formatDate } from "../../lib/dates";
 import { formatCents } from "../../lib/money";
@@ -53,7 +54,7 @@ export function InvoiceListHeader({ showProject }: { showProject: boolean }) {
 /**
  * One invoice — the instance-wide list (with a project column) or a
  * project's own "Invoices" section (without). The whole row links to
- * `/app/invoices/:id`. `displayNumber` is `null` for a draft, shown here as
+ * `/app/:slug/invoices/:id`. `displayNumber` is `null` for a draft, shown here as
  * plain text "Draft" (the status badge separately says the same, more
  * prominently, alongside a paid date once finalized).
  */
@@ -64,6 +65,7 @@ export function InvoiceListRow({
   invoice: InvoiceListRow_invoice$key;
   showProject: boolean;
 }) {
+  const paths = useInstancePaths();
   const data = useFragment(invoiceListRowFragment, invoice);
   const cols = showProject
     ? invoiceGridCols.withProject
@@ -71,7 +73,7 @@ export function InvoiceListRow({
 
   return (
     <Link
-      to={`/app/invoices/${data.id}`}
+      to={paths.invoice(data.id)}
       className={`flex flex-col gap-1.5 p-3 no-underline transition-colors hover:bg-surface-raised lg:grid lg:items-center lg:gap-x-4 ${cols}`}
     >
       <div className="flex items-baseline justify-between gap-3 lg:contents">

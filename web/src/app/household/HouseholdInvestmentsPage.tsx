@@ -1,6 +1,7 @@
 import { Suspense, useState } from "react";
 import { graphql } from "react-relay";
 import { Link, useNavigate } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdInvestmentsPageQuery } from "./__generated__/HouseholdInvestmentsPageQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
@@ -8,11 +9,7 @@ import LoadingIndicator from "../../components/LoadingIndicator";
 import { Button } from "../../components/ui/Button";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { localToday } from "../../lib/dates";
-import {
-  formatBps,
-  holdingPath,
-  ownersLabel,
-} from "../../lib/householdPortfolio";
+import { formatBps, ownersLabel } from "../../lib/householdPortfolio";
 import { HouseholdHoldingForm } from "./HouseholdHoldingForm";
 import {
   InvestmentWorkbookCard,
@@ -96,6 +93,7 @@ const HEADINGS = [
 ];
 
 function Content({ instanceId }: { instanceId: string }) {
+  const paths = useInstancePaths();
   const navigate = useNavigate();
   const [today] = useState(() => localToday());
   const [refresh, setRefresh] = useState(0);
@@ -144,7 +142,7 @@ function Content({ instanceId }: { instanceId: string }) {
           people={people.filter((p) => !p.archived)}
           accounts={data.householdAccounts}
           // Straight to it, to record the first purchase.
-          onSaved={(id) => void navigate(holdingPath(id))}
+          onSaved={(id) => void navigate(paths.householdHolding(id))}
           onCancel={close}
         />
       )}
@@ -204,7 +202,10 @@ function Content({ instanceId }: { instanceId: string }) {
                     .map((h) => (
                       <tr key={h.id}>
                         <td className={td}>
-                          <Link to={holdingPath(h.id)} className={link}>
+                          <Link
+                            to={paths.householdHolding(h.id)}
+                            className={link}
+                          >
                             {h.symbol}
                           </Link>{" "}
                           <span className="text-ink-muted">{h.name}</span>
@@ -277,7 +278,7 @@ function Content({ instanceId }: { instanceId: string }) {
 }
 
 /**
- * `/app/household/investments` — the household's shares and funds by who
+ * `/app/:slug/household/investments` — the household's shares and funds by who
  * owns them, with cost base, value and return; where holdings are added,
  * prices updated, a residency change recorded across a person's holdings,
  * and a tax year exported for the accountant.

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { graphql, useFragment, useMutation } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { ExpenseRow_expense$key } from "./__generated__/ExpenseRow_expense.graphql";
 import type { ExpenseRowUpdateMutation } from "./__generated__/ExpenseRowUpdateMutation.graphql";
 import type { ExpenseRowDeleteMutation } from "./__generated__/ExpenseRowDeleteMutation.graphql";
@@ -111,6 +112,7 @@ export function ExpenseRow({
   connectionId: string;
   onChanged: () => void;
 }) {
+  const paths = useInstancePaths();
   const data = useFragment(expenseRowFragment, expense);
   const [editing, setEditing] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -203,7 +205,7 @@ export function ExpenseRow({
         {showProject &&
           (data.project ? (
             <Link
-              to={`/app/projects/${data.project.id}`}
+              to={paths.project(data.project.id)}
               className="min-w-0 truncate text-sm text-accent hover:underline"
               title={data.project.name}
             >

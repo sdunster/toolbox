@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { graphql, useMutation } from "react-relay";
 import { useNavigate } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { CreateProjectFormMutation } from "./__generated__/CreateProjectFormMutation.graphql";
 import { relayMutationErrorMessage } from "../../lib/relayMutationError";
 import { Card } from "../../components/ui/Card";
@@ -27,6 +28,7 @@ export function CreateProjectForm({
   instanceId: string;
   slug: string;
 }) {
+  const paths = useInstancePaths();
   const navigate = useNavigate();
   const [name, setName] = useState("");
   const [clientId, setClientId] = useState("");
@@ -67,7 +69,7 @@ export function CreateProjectForm({
         },
       },
       onCompleted: (data) => {
-        navigate(`/app/projects/${data.createProject.id}`);
+        navigate(paths.project(data.createProject.id));
       },
       onError: (err) =>
         setError(relayMutationErrorMessage(err, "Failed to create project.")),

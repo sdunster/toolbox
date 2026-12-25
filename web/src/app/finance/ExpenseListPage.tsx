@@ -141,7 +141,7 @@ function Content({
 }
 
 /**
- * `/app/expenses` — every expense in the selected finance instance,
+ * `/app/:slug/expenses` — every expense in the selected finance instance,
  * newest date first, filterable by category (`?category=vehicle_km`, so a
  * filtered view can be bookmarked) and, once the instance has more than one
  * brand, by brand (`?brand=…`), with the caller's vehicle km running total

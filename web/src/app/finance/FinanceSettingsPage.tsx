@@ -47,7 +47,7 @@ function Content({ slug }: { slug: string }) {
 }
 
 /**
- * `/app/finance-settings` — the selected finance instance's business
+ * `/app/:slug/finance-settings` — the selected finance instance's business
  * details and payment footer. Owner-only to change (the nav link is hidden
  * from agents, and `updateFinanceSettings` is owner-or-superuser in the
  * API); an agent who follows a link here gets an explanation rather than a

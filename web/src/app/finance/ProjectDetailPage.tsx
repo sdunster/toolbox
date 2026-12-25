@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { graphql } from "react-relay";
-import { useParams } from "react-router";
+import { Navigate, useParams } from "react-router";
+import { useInstancePaths, useOwnerLocation } from "../SelectedInstanceContext";
 import type { ProjectDetailPageQuery } from "./__generated__/ProjectDetailPageQuery.graphql";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
 import RelayErrorBoundary from "../../components/RelayErrorBoundary";
@@ -31,6 +32,7 @@ const projectDetailPageQuery = graphql`
       }
       instance {
         id
+        slug
         financeSettings {
           currency
           gstRegistered
@@ -42,10 +44,13 @@ const projectDetailPageQuery = graphql`
 `;
 
 function Content({ id }: { id: string }) {
+  const paths = useInstancePaths();
   const data = useRetryableLazyLoadQuery<ProjectDetailPageQuery>(
     projectDetailPageQuery,
     { id },
   );
+
+  const elsewhere = useOwnerLocation(data.project?.instance.slug);
 
   if (!data.project) {
     return (
@@ -54,18 +59,20 @@ function Content({ id }: { id: string }) {
         <p className="mt-1 text-sm">
           It may not exist, or you may not have access to it.
         </p>
-        <ButtonLink to="/app/projects" variant="secondary" className="mt-4">
+        <ButtonLink to={paths.projects()} variant="secondary" className="mt-4">
           Back to projects
         </ButtonLink>
       </div>
     );
   }
 
+  if (elsewhere) return <Navigate to={elsewhere} replace />;
+
   const project = data.project;
   return (
     <div className="flex max-w-6xl flex-col gap-6">
       <ButtonLink
-        to="/app/projects"
+        to={paths.projects()}
         variant="ghost"
         className="self-start px-0"
       >
@@ -122,7 +129,7 @@ function Content({ id }: { id: string }) {
 }
 
 /**
- * `/app/projects/:id` — one project's details, editable in place. The
+ * `/app/:slug/projects/:id` — one project's details, editable in place. The
  * `project` query is `null` for a missing project and for one the caller
  * can't reach alike (see its doc comment), so both show the same "not
  * found" panel.

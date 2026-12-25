@@ -20,7 +20,7 @@ const invoiceNumberingFormFragment = graphql`
 /**
  * A finance instance's next invoice number — owner-or-superuser, same
  * posture as `FinanceSettingsForm`, which this sits alongside on both
- * `/app/finance-settings` and the superuser admin instance page.
+ * `/app/:slug/finance-settings` and the superuser admin instance page.
  * Forward-only server-side (`setNextInvoiceNumber`): a `CONFLICT` here
  * means someone already finalized an invoice (or set it further forward)
  * since this page loaded, so the shown message is the server's own.

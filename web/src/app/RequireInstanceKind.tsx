@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ButtonLink } from "../components/ui/Button";
 import { useSelectedInstance } from "./SelectedInstanceContext";
 import {
   kindLabel,
@@ -7,12 +8,11 @@ import {
 } from "./selectedInstance";
 
 /**
- * Renders `children` only when the switcher's selection is an instance of
- * `kind` — otherwise the same dashed "pick an instance" panel
- * `TicketListPage` shows with nothing selected. A kind's queries are
- * meaningless (or an outright validation error) against another kind of
- * instance, so a deep link reached with the wrong kind selected lands here
- * instead of on an error page.
+ * Renders `children` only when the selected instance is of `kind` — otherwise
+ * a dashed panel saying which kind the page needs, with a way home. A kind's
+ * queries are meaningless (or an outright validation error) against another
+ * kind of instance, so an address naming the wrong one lands here instead of
+ * on an error page.
  */
 export function RequireInstanceKind({
   kind,
@@ -38,6 +38,9 @@ export function RequireInstanceKind({
             instance — switch instances in the menu above.
           </p>
         )}
+        <ButtonLink to="/app" variant="secondary" className="mt-4">
+          Go to your home page
+        </ButtonLink>
       </div>
     );
   }

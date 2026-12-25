@@ -29,7 +29,7 @@ const financeSettingsFormFragment = graphql`
 /**
  * A finance instance's seller details and payment footer — what every
  * invoice prints about the business issuing it. Shared by the owner's
- * `/app/finance-settings` page and the superuser admin instance page.
+ * `/app/:slug/finance-settings` page and the superuser admin instance page.
  *
  * `updateFinanceSettings` is a full replace: every submit sends every
  * field, and a blank one clears it server-side (a blank currency falls back

@@ -125,7 +125,7 @@ function Content({
 }
 
 /**
- * `/app/billable-items` — every billable item in the selected finance
+ * `/app/:slug/billable-items` — every billable item in the selected finance
  * instance, newest date first, filterable by billed state (`?filter=`
  * `unbilled`/`billed`, so a filtered view can be bookmarked). Items are
  * added and edited on their project's page; this list links there.

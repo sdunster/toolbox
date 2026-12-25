@@ -1,5 +1,6 @@
 import { graphql, useFragment } from "react-relay";
 import { Link } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { TicketRow_ticket$key } from "./__generated__/TicketRow_ticket.graphql";
 import { formatRelativeTime } from "../../lib/relativeTime";
 import { statusBadge, statusBadgeBase } from "./ticketStyles";
@@ -49,12 +50,13 @@ function AttachmentPaperclip() {
  * day on.
  */
 export function TicketRow({ ticket }: { ticket: TicketRow_ticket$key }) {
+  const paths = useInstancePaths();
   const data = useFragment(ticketRowFragment, ticket);
   const [primaryRequester, ...moreRequesters] = data.requesterEmails;
 
   return (
     <Link
-      to={`/app/tickets/${data.id}`}
+      to={paths.ticket(data.id)}
       className="grid grid-cols-[auto_1fr_auto] items-center gap-x-4 gap-y-1 rounded-md p-3 no-underline transition-colors hover:bg-surface-raised sm:grid-cols-[3rem_1fr_auto_auto_auto]"
     >
       <span className="text-sm font-medium text-ink-muted tabular-nums">

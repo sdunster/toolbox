@@ -9,6 +9,7 @@ import {
 } from "react";
 import { graphql } from "react-relay";
 import { Link, useSearchParams } from "react-router";
+import { useInstancePaths } from "../SelectedInstanceContext";
 import type { HouseholdTransactionsPageNamesQuery } from "./__generated__/HouseholdTransactionsPageNamesQuery.graphql";
 import type {
   HouseholdTransactionsPageQuery,
@@ -32,12 +33,7 @@ import RelayErrorBoundary from "../../components/RelayErrorBoundary";
 import LoadingIndicator from "../../components/LoadingIndicator";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { formatCents } from "../../lib/money";
-import {
-  accountLabel,
-  isoDaysAgo,
-  KIND_LABELS,
-  txnPath,
-} from "../../lib/household";
+import { accountLabel, isoDaysAgo, KIND_LABELS } from "../../lib/household";
 import {
   earliestFrom,
   FILTER_PARAMS,
@@ -154,6 +150,7 @@ type Row = Txn & { readonly provisional: boolean };
  * own page, then the split and finance link in a few words.
  */
 function TxnLinks({ t }: { t: Txn }) {
+  const paths = useInstancePaths();
   const linked = [
     ...(t.transferTxnId
       ? [
@@ -179,7 +176,7 @@ function TxnLinks({ t }: { t: Txn }) {
       {linked.map((l) => (
         <Link
           key={`${l.label}:${l.id}`}
-          to={txnPath(l.id)}
+          to={paths.householdTxn(l.id)}
           className={`${txnLink} whitespace-nowrap`}
         >
           {l.label} →
@@ -610,6 +607,7 @@ function Results({
   setIssue: (issue: string | undefined) => void;
   setFrom: (from: string) => void;
 }) {
+  const paths = useInstancePaths();
   const rateFrom = new Date(
     Date.parse(`${query.from}T00:00:00Z`) - 14 * 86_400_000,
   )
@@ -748,7 +746,10 @@ function Results({
                           {accountLabel(names.account, t.accountId)}
                         </td>
                         <td className={td}>
-                          <Link to={txnPath(t.id)} className={txnLink}>
+                          <Link
+                            to={paths.householdTxn(t.id)}
+                            className={txnLink}
+                          >
                             {t.description}
                           </Link>
                           {count > 0 && (
@@ -874,7 +875,7 @@ function Content({
 }
 
 /**
- * `/app/household/transactions` — every transaction, in date order, narrowed
+ * `/app/:slug/household/transactions` — every transaction, in date order, narrowed
  * by what the URL says: an account, a statement, an event, a search
  * (which looks in receipt lines too), a category and more, so other pages link here with a filter
  * already chosen. Each row opens to the same details panel as the review
