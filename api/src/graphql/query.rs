@@ -11,11 +11,10 @@ use async_graphql::connection::{Connection, EmptyFields};
 use async_graphql::dataloader::DataLoader;
 use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
+use crate::account::service::{instances, members, oauth_grants, passkeys, users};
 use crate::app::{App, HasDb, HasStorage};
-use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::prelude::*;
-use crate::error::ApiError;
 use crate::storage::Handler as _;
 use crate::support::service::{broadcasts, settings as support_settings, submit, tickets};
 
@@ -590,20 +589,12 @@ impl<A: App + HasDb + Send + Sync + 'static> Instance<A> {
     #[graphql(guard = "AuthGuard::new(AuthRequirement::MemberOrSuperuser(self.rec.id.clone()))")]
     async fn members(&self, ctx: &Context<'_>) -> Result<Vec<MemberInfo<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let memberships = app.db().list_memberships_by_instance(&self.rec.id).await?;
-        if memberships.is_empty() {
-            return Ok(vec![]);
-        }
-        let user_ids: Vec<&str> = memberships.iter().map(|m| m.user_id.as_str()).collect();
-        let users = app.db().get_users(&user_ids).await?;
-        Ok(memberships
+        let rows = members::list(&**app, actor(ctx), &self.rec.id).await?;
+        Ok(rows
             .into_iter()
-            .zip(users)
-            .filter_map(|(m, user)| {
-                user.map(|u| MemberInfo {
-                    user: User::new(u),
-                    role: m.role.into(),
-                })
+            .map(|m| MemberInfo {
+                user: User::new(m.user),
+                role: m.role.into(),
             })
             .collect())
     }
@@ -1327,16 +1318,9 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
     /// guard exists to prevent.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn passkeys(&self, ctx: &Context<'_>) -> Result<Vec<PasskeyInfo>> {
-        let user = actor(ctx).require_user()?;
-        if user.id != self.rec.id {
-            return Err(ApiError::forbidden("Cannot view another user's passkeys").into());
-        }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let creds = app
-            .db()
-            .list_webauthn_credentials_by_user(&self.rec.id)
-            .await?;
-        Ok(creds.into_iter().map(PasskeyInfo::from).collect())
+        let rows = passkeys::list(&**app, actor(ctx), &self.rec.id).await?;
+        Ok(rows.into_iter().map(PasskeyInfo::from).collect())
     }
 
     /// The caller's own "connected AI apps" (OAuth grants), newest first.
@@ -1348,21 +1332,9 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
     /// lags real expiry.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn oauth_grants(&self, ctx: &Context<'_>) -> Result<Vec<OAuthGrant>> {
-        let user = actor(ctx).require_user()?;
-        if user.id != self.rec.id {
-            return Err(ApiError::forbidden("Cannot view another user's connected apps").into());
-        }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let now = crate::clock::now_sec();
-        let mut grants = app
-            .db()
-            .list_oauth_grants_by_user(&self.rec.id)
-            .await?
-            .into_iter()
-            .filter(|g| g.expires_at > now && g.refresh_expires_at > now)
-            .collect::<Vec<_>>();
-        grants.sort_by_key(|g| std::cmp::Reverse(g.created_at));
-        Ok(grants.into_iter().map(OAuthGrant::new).collect())
+        let rows = oauth_grants::list(&**app, actor(ctx), &self.rec.id).await?;
+        Ok(rows.into_iter().map(OAuthGrant::new).collect())
     }
 
     /// Every (non-deleted) instance this user belongs to, and their role in
@@ -1382,30 +1354,11 @@ impl<A: App + HasDb + Send + Sync + 'static> User<A> {
     /// belongs to is none of their business.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn memberships(&self, ctx: &Context<'_>) -> Result<Vec<MembershipInfo<A>>> {
-        let user = actor(ctx).require_user()?;
-        if user.id != self.rec.id && !user.is_superuser {
-            return Err(ApiError::forbidden("Cannot view another user's memberships").into());
-        }
         let app = ctx.data_unchecked::<Arc<A>>();
-        let mut memberships = app.db().list_memberships_by_user(&self.rec.id).await?;
-        // An MCP connection limited to some instances (`oauth::limit_auth_info`)
-        // must not learn the names of the others from its own user's record:
-        // this reads the table afresh, so narrow it to what the caller holds.
-        if user.grant_id.is_some() && user.id == self.rec.id {
-            memberships.retain(|m| user.is_member(&m.instance_id));
-        }
-        if memberships.is_empty() {
-            return Ok(vec![]);
-        }
-        let instance_ids: Vec<&str> = memberships.iter().map(|m| m.instance_id.as_str()).collect();
-        let instances = app.db().get_instances(&instance_ids).await?;
-        Ok(memberships
+        let rows = members::of_user(&**app, actor(ctx), &self.rec.id).await?;
+        Ok(rows
             .into_iter()
-            .zip(instances)
-            .filter_map(|(m, inst)| {
-                inst.filter(|i| !i.deleted)
-                    .map(|i| MembershipInfo::new(m, Instance::new(i)))
-            })
+            .map(|(m, i)| MembershipInfo::new(m, Instance::new(i)))
             .collect())
     }
 }
@@ -3117,9 +3070,7 @@ impl OAuthGrant {
     /// (unauthenticated, self-claimed) client name, same as on the consent
     /// screen.
     async fn redirect_host(&self) -> String {
-        url::Url::parse(&self.rec.redirect_uri)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
+        oauth_grants::redirect_host(&self.rec.redirect_uri)
             .unwrap_or_else(|| self.rec.redirect_uri.clone())
     }
     async fn scope(&self) -> &str {
@@ -3194,24 +3145,10 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         client_id: String,
         redirect_uri: String,
     ) -> Result<OAuthAuthorizationRequest> {
-        actor(ctx).require_user()?;
-        let registration = crate::oauth::client_id_key_from_env()
-            .and_then(|key| crate::oauth::decode_client_id(&key, &client_id))
-            .ok_or_else(|| anyhow!("Unknown or invalid client"))?;
-        if !registration
-            .redirect_uris
-            .iter()
-            .any(|u| u == &redirect_uri)
-        {
-            return Err(anyhow!("redirect_uri is not registered for this client"));
-        }
-        let redirect_host = url::Url::parse(&redirect_uri)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .ok_or_else(|| anyhow!("redirect_uri has no host"))?;
+        let request = oauth_grants::authorization_request(actor(ctx), &client_id, &redirect_uri)?;
         Ok(OAuthAuthorizationRequest {
-            client_name: registration.client_name,
-            redirect_host,
+            client_name: request.client_name,
+            redirect_host: request.redirect_host,
         })
     }
 
@@ -3227,19 +3164,8 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// error below rather than some confusing "not found".
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn me(&self, ctx: &Context<'_>) -> Result<User<A>> {
-        let Some(AuthInfo::User { id, .. }) = ctx.data_opt::<AuthInfo>() else {
-            return Err(anyhow!("Only an authenticated user has a `me` record"));
-        };
         let app = ctx.data_unchecked::<Arc<A>>();
-        let rec = app
-            .db()
-            .get_users(&[id])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| anyhow!("User with ID {id} missing"))?;
-        Ok(User::new(rec))
+        Ok(User::new(users::me(&**app, actor(ctx)).await?))
     }
 
     /// Resolve a slug (from a URL: `/app/:slug`) to the full instance record.
@@ -3252,31 +3178,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     /// non-member can't use this to probe which slugs exist.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn instance(&self, ctx: &Context<'_>, slug: String) -> Result<Option<Instance<A>>> {
-        let user = actor(ctx).require_user()?;
         let app = ctx.data_unchecked::<Arc<A>>();
-        let Some(instance_id) = app.db().get_instance_id_by_slug(&slug).await? else {
-            return Ok(None);
-        };
-        if !user.is_member(&instance_id) {
-            return Ok(None);
-        }
-        let Some(rec) = app
-            .db()
-            .get_instances(&[&instance_id])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .filter(|i| !i.deleted)
-        else {
-            // A deleted instance is reported identically to "no such
-            // instance"/"not a member" — `Ok(None)`, never an error — for
-            // the same no-probing reason as the membership check above. A
-            // former member's slug-resolve for an instance an operator just
-            // soft-deleted should look exactly like it stopped existing.
-            return Ok(None);
-        };
-        Ok(Some(Instance::new(rec)))
+        let row = instances::by_slug(&**app, actor(ctx), &slug).await?;
+        Ok(row.map(Instance::new))
     }
 
     /// Every instance with public ticket submission enabled — the bare
@@ -4490,9 +4394,8 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn admin_instances(&self, ctx: &Context<'_>) -> Result<Vec<Instance<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let mut instances = app.db().list_instances().await?;
-        instances.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(instances.into_iter().map(Instance::new).collect())
+        let rows = instances::list(&**app, actor(ctx)).await?;
+        Ok(rows.into_iter().map(Instance::new).collect())
     }
 
     /// One instance by id, including a soft-deleted one; `null` if no
@@ -4501,23 +4404,16 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn admin_instance(&self, ctx: &Context<'_>, id: ID) -> Result<Option<Instance<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let rec = app
-            .db()
-            .get_instances(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten();
-        Ok(rec.map(Instance::new))
+        let row = instances::get(&**app, actor(ctx), id.as_str()).await?;
+        Ok(row.map(Instance::new))
     }
 
     /// Every user, sorted by email — the admin user list. Superuser-only.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn admin_users(&self, ctx: &Context<'_>) -> Result<Vec<User<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let mut users = app.db().list_users().await?;
-        users.sort_by(|a, b| a.email.cmp(&b.email));
-        Ok(users.into_iter().map(User::new).collect())
+        let rows = users::list(&**app, actor(ctx)).await?;
+        Ok(rows.into_iter().map(User::new).collect())
     }
 
     /// One user by id; `null` if no user has that id. Superuser-only. The
@@ -4529,13 +4425,7 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn admin_user(&self, ctx: &Context<'_>, id: ID) -> Result<Option<User<A>>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        let rec = app
-            .db()
-            .get_users(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten();
-        Ok(rec.map(User::new))
+        let row = users::get(&**app, actor(ctx), id.as_str()).await?;
+        Ok(row.map(User::new))
     }
 }

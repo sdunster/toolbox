@@ -178,7 +178,7 @@ pub enum OAuthGrantUpdateShape {
 /// A registered WebAuthn/passkey credential. `passkey_json` is the serialized
 /// `webauthn_rs::prelude::Passkey` — opaque to everything except the
 /// `webauthn-rs` crate, and the thing the serialized-fixture regression test in
-/// `graphql::mutations` exists to protect.
+/// `account::service::passkeys` exists to protect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebauthnCredential {
     /// Credential ID (base64url), also the DynamoDB hash key.

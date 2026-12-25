@@ -1,32 +1,19 @@
-//! `MutationRoot`. Finance, support and most household mutations only convert
-//! their input and call their product's `service`. Household receipts,
-//! provisional transactions and investments call their own module here, and
-//! signing in, passkeys, users, instances, members and OAuth are implemented
-//! in this one. The sign-in and passkey blocks were ported from seslogin's
-//! `graphql/mutations.rs`, trimmed to Toolbox's principals — no kiosk
-//! sessions.
+//! `MutationRoot`: every mutation converts its input, calls its product's
+//! `service` and wraps the row that comes back.
 
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::Result;
 use async_graphql::{Context, ID, Object, SimpleObject};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use tracing::{info, warn};
+use webauthn_rs::prelude::Webauthn;
 
+use crate::account::service::{instances, login, members, oauth_grants, passkeys, users};
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
-use crate::auth::{
-    self, AuthInfo, LOGIN_CODE_DIGITS, LOGIN_CODE_MAX_ATTEMPTS, LOGIN_CODE_RATE_LIMIT_S,
-};
-use crate::db;
-use crate::db::prelude::*;
-use crate::error::ApiError;
 use crate::finance::service::{
     clients, credit_notes, documents, expenses, invoices, items, payments, projects, reports,
     settings,
 };
 use crate::household::service as household;
-use crate::mail::Handler as _;
 use crate::support::service::{broadcasts, settings as support_settings, submit, tickets};
 
 use super::auth::{AuthGuard, AuthRequirement, actor};
@@ -58,24 +45,6 @@ use super::query::{
     Ticket, TicketMessage, TicketStatusType, UpdateProjectInput, User,
 };
 
-/// Passkeys a single user may register. Matches seslogin's cap; re-checked after
-/// the WebAuthn ceremony completes (see `finish_passkey_registration`) to close
-/// the race between the pre-check and the write.
-const MAX_PASSKEYS_PER_USER: usize = 10;
-fn sha256_hex(input: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// The calling `AuthInfo::User`'s id, or a `Forbidden` error for anything else
-/// (no credentials, or a `Requester` capability token — passkeys belong to
-/// users, not to the public submit flow).
-fn require_user_id(ctx: &Context<'_>) -> Result<String> {
-    Ok(actor(ctx).require_user()?.id.to_string())
-}
-
 pub struct MutationRoot<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync> {
     pub(super) app: Arc<A>,
 }
@@ -84,6 +53,15 @@ pub struct MutationRoot<A: App + HasDb + HasMail + HasStorage + HasQueue + Send 
 struct PasskeyChallenge {
     challenge_id: String,
     options_json: String,
+}
+
+impl From<passkeys::Challenge> for PasskeyChallenge {
+    fn from(c: passkeys::Challenge) -> Self {
+        Self {
+            challenge_id: c.id,
+            options_json: c.options_json,
+        }
+    }
 }
 
 /// A presigned upload slot for `createAttachmentUpload`: `key` is what the
@@ -154,81 +132,22 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_ids: Option<Vec<ID>>,
         read_only: Option<bool>,
     ) -> Result<String> {
-        let user_id = require_user_id(ctx)?;
-        let instance_ids = match instance_ids {
-            None => None,
-            Some(ids) => {
-                let user = actor(ctx).require_user()?;
-                let chosen: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
-                Some(
-                    crate::oauth::validate_grant_instances(&chosen, user.memberships)
-                        .map_err(|e| anyhow!(e))?,
-                )
-            }
-        };
-
-        let registration = crate::oauth::client_id_key_from_env()
-            .and_then(|key| crate::oauth::decode_client_id(&key, &client_id))
-            .ok_or_else(|| anyhow!("Unknown or invalid client"))?;
-        if !registration
-            .redirect_uris
-            .iter()
-            .any(|u| u == &redirect_uri)
-        {
-            return Err(anyhow!("redirect_uri is not registered for this client"));
-        }
-        if code_challenge_method != "S256" {
-            return Err(anyhow!("code_challenge_method must be S256"));
-        }
-        // RFC 7636 S256 challenges are exactly the base64url (no padding)
-        // encoding of a 32-byte SHA-256 digest: always 43 characters.
-        if code_challenge.len() != 43
-            || !code_challenge
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return Err(anyhow!(
-                "code_challenge does not look like a valid S256 challenge"
-            ));
-        }
-        if let Some(scope) = &scope
-            && scope != crate::oauth::DEFAULT_SCOPE
-        {
-            return Err(anyhow!("Unsupported scope: {scope:?}"));
-        }
-
-        let now = crate::clock::now_sec();
-        let code = crate::nonce::generate_nonce(32);
-        let payload = crate::oauth_http::AuthCodePayload {
-            user_id,
-            client_id: client_id.clone(),
-            client_name: registration.client_name,
-            redirect_uri: redirect_uri.clone(),
-            code_challenge,
-            scope,
-            resource,
-            instance_ids,
-            read_only: read_only.unwrap_or(false),
-        };
-        let payload_json =
-            serde_json::to_string(&payload).context("serializing authorization code payload")?;
-        self.app
-            .db()
-            .put_ephemeral_state(
-                &crate::oauth_http::oauth_code_state_id(&auth::hash_token(&code)),
-                crate::oauth_http::OAUTH_CODE_STATE_KIND,
-                &payload_json,
-                now + crate::oauth_http::OAUTH_CODE_TTL_S,
-            )
-            .await?;
-
-        let mut url = url::Url::parse(&redirect_uri)
-            .map_err(|_| anyhow!("redirect_uri is not a valid URL"))?;
-        url.query_pairs_mut().append_pair("code", &code);
-        if let Some(state) = &state {
-            url.query_pairs_mut().append_pair("state", state);
-        }
-        Ok(url.to_string())
+        oauth_grants::approve(
+            &*self.app,
+            actor(ctx).writer()?,
+            oauth_grants::Approval {
+                client_id,
+                redirect_uri,
+                code_challenge,
+                code_challenge_method,
+                scope,
+                resource,
+                state,
+                instance_ids: instance_ids.map(id_strings),
+                read_only: read_only.unwrap_or(false),
+            },
+        )
+        .await
     }
 
     /// Request an email login code. **Always returns `true`**, whether or not the
@@ -248,101 +167,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         email: String,
         turnstile_token: Option<String>,
     ) -> bool {
-        let email = match db::normalize_user_email(&email) {
-            Ok(e) => e,
-            Err(e) => {
-                info!("request_auth_code: malformed email: {e}");
-                return true;
-            }
-        };
-
         let remote_ip = ctx
             .data_opt::<super::ClientIp>()
             .and_then(|ip| ip.0.as_deref());
-        match crate::turnstile::verify(turnstile_token.as_deref(), remote_ip).await {
-            Ok(true) => {}
-            Ok(false) => {
-                info!("Turnstile challenge failed for request_auth_code");
-                return true;
-            }
-            Err(e) => {
-                warn!("Turnstile error in request_auth_code: {:#}", e);
-                return true;
-            }
-        }
-
-        let user_id = match self.app.db().get_user_id_by_email(&email).await {
-            Ok(Some(id)) => id,
-            Ok(None) => return true,
-            Err(e) => {
-                warn!("DB error looking up user in request_auth_code: {:#}", e);
-                return true;
-            }
-        };
-
-        match self.app.db().get_users(&[&user_id]).await {
-            Ok(users) => match users.into_iter().next().flatten() {
-                Some(user) if user.enabled => {}
-                _ => {
-                    info!("request_auth_code: user disabled or missing id={}", user_id);
-                    return true;
-                }
-            },
-            Err(e) => {
-                warn!(
-                    "DB error checking user enabled in request_auth_code: {:#}",
-                    e
-                );
-                return true;
-            }
-        }
-
-        let now = crate::clock::now_sec();
-
-        // Rate limit: at most one code per LOGIN_CODE_RATE_LIMIT_S per email.
-        if let Ok(Some(existing)) = self.app.db().get_login_code(&email).await
-            && now < existing.last_sent_at + LOGIN_CODE_RATE_LIMIT_S
-        {
-            info!("Rate limit hit for request_auth_code email={}", email);
-            return true;
-        }
-
-        let code = crate::nonce::generate_code(LOGIN_CODE_DIGITS);
-
-        // Log only in debug builds, so a code never reaches a production log.
-        #[cfg(debug_assertions)]
-        info!("Email login code for email={}: {}", email, code);
-
-        let code_hash = sha256_hex(&code);
-        let expires_at = crate::expire::ExpirePolicy::LoginCode.expires_at(now);
-
-        if let Err(e) = self
-            .app
-            .db()
-            .put_login_code(&email, &code_hash, expires_at, now)
-            .await
-        {
-            warn!("Failed to store login code: {:#}", e);
-            return true;
-        }
-
-        let subject = "Your Toolbox login code";
-        let body = format!(
-            "Your login code is: {code}\n\n\
-             This code expires in 10 minutes. Do not share it.\n\n\
-             If you did not request this code, you can ignore this email."
-        );
-
-        info!(user_id = %user_id, "Sending login code to {}", email);
-        if let Err(e) = self
-            .app
-            .mail()
-            .send_plain_text(&email, subject, &body)
-            .await
-        {
-            warn!("Failed to send login code email to {}: {:#}", email, e);
-        }
-
+        login::request_code(&*self.app, &email, turnstile_token.as_deref(), remote_ip).await;
         true
     }
 
@@ -354,91 +182,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// [`Self::request_auth_code`], so a differently-cased address still
     /// resolves to the `login_code` row `requestAuthCode` wrote.
     async fn verify_auth_code(&self, email: String, code: String) -> Option<String> {
-        let email = match db::normalize_user_email(&email) {
-            Ok(e) => e,
-            Err(e) => {
-                info!("verify_auth_code: malformed email: {e}");
-                return None;
-            }
-        };
-        let now = crate::clock::now_sec();
-
-        let record = match self.app.db().get_login_code(&email).await {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                info!("verify_auth_code: no code for email={}", email);
-                return None;
-            }
-            Err(e) => {
-                warn!("DB error in verify_auth_code: {:#}", e);
-                return None;
-            }
-        };
-
-        if now >= record.expires_at {
-            let _ = self.app.db().delete_login_code(&email).await;
-            info!("verify_auth_code: expired code for email={}", email);
-            return None;
-        }
-
-        if record.attempts >= LOGIN_CODE_MAX_ATTEMPTS {
-            let _ = self.app.db().delete_login_code(&email).await;
-            info!("verify_auth_code: too many attempts for email={}", email);
-            return None;
-        }
-
-        // Count this attempt *before* comparing — a burst of guesses still burns
-        // down toward LOGIN_CODE_MAX_ATTEMPTS even if every one of them errors out
-        // some other way before reaching the comparison below.
-        let _ = self.app.db().increment_login_code_attempts(&email).await;
-
-        let expected_hash = sha256_hex(&code);
-        if record.code_hash != expected_hash {
-            info!("verify_auth_code: wrong code for email={}", email);
-            return None;
-        }
-
-        let _ = self.app.db().delete_login_code(&email).await;
-
-        let user_id = match self.app.db().get_user_id_by_email(&email).await {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                warn!("verify_auth_code: user not found for email={}", email);
-                return None;
-            }
-            Err(e) => {
-                warn!("DB error fetching user in verify_auth_code: {:#}", e);
-                return None;
-            }
-        };
-
-        match self.app.db().get_users(&[&user_id]).await {
-            Ok(users) => match users.into_iter().next().flatten() {
-                Some(user) if user.enabled => {}
-                _ => {
-                    info!("verify_auth_code: user disabled or missing id={}", user_id);
-                    return None;
-                }
-            },
-            Err(e) => {
-                warn!(
-                    "DB error checking user enabled in verify_auth_code: {:#}",
-                    e
-                );
-                return None;
-            }
-        }
-
-        match auth::issue_user_token(&*self.app, &user_id).await {
-            Ok(token) => {
-                info!("Issued user token for user_id={}", user_id);
-                Some(token)
-            }
-            Err(e) => {
-                warn!("Failed to issue user token: {:#}", e);
-                None
-            }
-        }
+        login::verify_code(&*self.app, &email, &code).await
     }
 
     /// Request a public-submit-form email verification code for `(slug,
@@ -786,6 +530,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn create_instance(
         &self,
+        ctx: &Context<'_>,
         name: String,
         slug: String,
         from_name: Option<String>,
@@ -793,46 +538,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         public_submission_enabled: bool,
         #[graphql(default_with = "InstanceKindType::Support")] kind: InstanceKindType,
     ) -> Result<Instance<A>> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(anyhow!("name cannot be empty"));
-        }
-        let slug = slug.trim().to_string();
-        db::validate_slug(&slug).map_err(ApiError::forbidden)?;
-        if self
-            .app
-            .db()
-            .get_instance_id_by_slug(&slug)
-            .await?
-            .is_some()
-        {
-            return Err(ApiError::conflict(format!("slug {slug:?} is already taken")).into());
-        }
-        let from_name = from_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(name);
-        let signature = signature.unwrap_or_default();
-        let kind: db::InstanceKind = kind.into();
-        if public_submission_enabled && kind != db::InstanceKind::Support {
-            return Err(anyhow!(
-                "publicSubmissionEnabled only applies to a support instance"
-            ));
-        }
-        let created = self
-            .app
-            .db()
-            .create_instance(
+        let row = instances::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instances::NewInstance {
                 name,
-                &slug,
+                slug,
                 from_name,
-                &signature,
+                signature,
                 public_submission_enabled,
-                kind,
-            )
-            .await?;
-        Ok(Instance::new(created))
+                kind: kind.into(),
+            },
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Update an instance's name/from-name/signature/public-submission
@@ -845,49 +564,26 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn update_instance(
         &self,
+        ctx: &Context<'_>,
         id: ID,
         name: String,
         from_name: String,
         signature: String,
         public_submission_enabled: bool,
     ) -> Result<Instance<A>> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(anyhow!("name cannot be empty"));
-        }
-        let current = self
-            .app
-            .db()
-            .get_instances(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", id.as_str()))?;
-        if public_submission_enabled && current.kind != db::InstanceKind::Support {
-            return Err(anyhow!(
-                "publicSubmissionEnabled only applies to a support instance"
-            ));
-        }
-        self.app
-            .db()
-            .update_instance(
-                id.as_str(),
-                db::InstanceUpdateShape::Fields {
-                    name,
-                    from_name: &from_name,
-                    signature: &signature,
-                    public_submission_enabled,
-                },
-            )
-            .await?;
-        Ok(Instance::new(db::Instance {
-            name: name.to_string(),
-            from_name,
-            signature,
-            public_submission_enabled,
-            ..current
-        }))
+        let row = instances::update(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+            instances::InstanceInput {
+                name,
+                from_name,
+                signature,
+                public_submission_enabled,
+            },
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Soft-delete (`deleted: true`) or restore (`deleted: false`) an
@@ -902,23 +598,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// transition (already at the requested state) still succeeds, mirroring
     /// `setTicketStatus`'s idempotency.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
-    async fn set_instance_deleted(&self, id: ID, deleted: bool) -> Result<Instance<A>> {
-        let current = self
-            .app
-            .db()
-            .get_instances(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", id.as_str()))?;
-        if current.deleted != deleted {
-            self.app
-                .db()
-                .update_instance(id.as_str(), db::InstanceUpdateShape::SetDeleted(deleted))
-                .await?;
-        }
-        Ok(Instance::new(db::Instance { deleted, ..current }))
+    async fn set_instance_deleted(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        deleted: bool,
+    ) -> Result<Instance<A>> {
+        let row =
+            instances::set_deleted(&*self.app, actor(ctx).writer()?, id.as_str(), deleted).await?;
+        Ok(Instance::new(row))
     }
 
     /// Create a new user. Does not grant any membership — pair with
@@ -933,20 +621,9 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// about what "the same address" means. This is what makes an
     /// admin-created account's email case-insensitive for login too.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
-    async fn create_user(&self, email: String, name: String) -> Result<User<A>> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(anyhow!("name cannot be empty"));
-        }
-        let email = db::normalize_user_email(&email).map_err(|e| anyhow!(e))?;
-        let email = email.as_str();
-        if self.app.db().get_user_id_by_email(email).await?.is_some() {
-            return Err(
-                ApiError::conflict(format!("a user with email {email} already exists")).into(),
-            );
-        }
-        let created = self.app.db().create_user(email, name).await?;
-        Ok(User::new(created))
+    async fn create_user(&self, ctx: &Context<'_>, email: String, name: String) -> Result<User<A>> {
+        let row = users::create(&*self.app, actor(ctx).writer()?, &email, &name).await?;
+        Ok(User::new(row))
     }
 
     /// Update a user's name, email, and enabled state
@@ -971,45 +648,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         email: String,
         enabled: bool,
     ) -> Result<User<A>> {
-        let caller_id = require_user_id(ctx)?;
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(anyhow!("name cannot be empty"));
-        }
-        let email = db::normalize_user_email(&email).map_err(|e| anyhow!(e))?;
-        let current = self
-            .app
-            .db()
-            .get_users(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("User", id.as_str()))?;
-        if !enabled && id.as_str() == caller_id {
-            return Err(ApiError::forbidden("Cannot disable your own account").into());
-        }
-        if email != current.email && self.app.db().get_user_id_by_email(&email).await?.is_some() {
-            return Err(
-                ApiError::conflict(format!("a user with email {email} already exists")).into(),
-            );
-        }
-        if email != current.email {
-            self.app
-                .db()
-                .update_user(id.as_str(), db::UserUpdateShape::SetEmail { email: &email })
-                .await?;
-        }
-        self.app
-            .db()
-            .update_user(id.as_str(), db::UserUpdateShape::Fields { name, enabled })
-            .await?;
-        Ok(User::new(db::User {
-            name: name.to_string(),
-            email,
-            enabled,
-            ..current
-        }))
+        let row = users::update(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+            users::UserInput {
+                name,
+                email,
+                enabled,
+            },
+        )
+        .await?;
+        Ok(User::new(row))
     }
 
     /// **Soft delete.** Disables the user (`enabled = false`, which already
@@ -1028,37 +678,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// rather than failing on an "already disabled" precondition.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn delete_user(&self, ctx: &Context<'_>, id: ID) -> Result<User<A>> {
-        let caller_id = require_user_id(ctx)?;
-        if id.as_str() == caller_id {
-            return Err(ApiError::forbidden("Cannot delete your own account").into());
-        }
-        let current = self
-            .app
-            .db()
-            .get_users(&[id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("User", id.as_str()))?;
-        self.app
-            .db()
-            .update_user(
-                id.as_str(),
-                db::UserUpdateShape::Fields {
-                    name: &current.name,
-                    enabled: false,
-                },
-            )
-            .await?;
-        let memberships = self.app.db().list_memberships_by_user(id.as_str()).await?;
-        for m in &memberships {
-            self.app.db().delete_membership(&m.id).await?;
-        }
-        Ok(User::new(db::User {
-            enabled: false,
-            ..current
-        }))
+        let row = users::delete(&*self.app, actor(ctx).writer()?, id.as_str()).await?;
+        Ok(User::new(row))
     }
 
     /// Grant `userId` a role in `instanceId`. Superuser-only — the web
@@ -1069,49 +690,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn add_member(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         user_id: ID,
         role: MembershipRoleType,
     ) -> Result<Instance<A>> {
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        let user_exists = self
-            .app
-            .db()
-            .get_users(&[user_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .is_some();
-        if !user_exists {
-            return Err(ApiError::not_found("User", user_id.as_str()).into());
-        }
-        let existing = self
-            .app
-            .db()
-            .list_memberships_by_user(user_id.as_str())
-            .await?;
-        if existing.iter().any(|m| m.instance_id == instance.id) {
-            return Err(ApiError::conflict(format!(
-                "user {} is already a member of instance {} — use setMemberRole to change the role",
-                user_id.as_str(),
-                instance_id.as_str()
-            ))
-            .into());
-        }
-        self.app
-            .db()
-            .create_membership(user_id.as_str(), &instance.id, role.into())
-            .await?;
-        Ok(Instance::new(instance))
+        let row = members::add(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            user_id.as_str(),
+            role.into(),
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Revoke `userId`'s membership in `instanceId`. Superuser-only. A
@@ -1121,31 +713,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// a superuser can already see every instance/user via `adminInstances`/
     /// `adminUsers`.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
-    async fn remove_member(&self, instance_id: ID, user_id: ID) -> Result<Instance<A>> {
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        let membership = self
-            .app
-            .db()
-            .list_memberships_by_user(user_id.as_str())
-            .await?
-            .into_iter()
-            .find(|m| m.instance_id == instance.id)
-            .ok_or_else(|| {
-                ApiError::not_found(
-                    "Membership",
-                    format!("{}@{}", user_id.as_str(), instance_id.as_str()),
-                )
-            })?;
-        self.app.db().delete_membership(&membership.id).await?;
-        Ok(Instance::new(instance))
+    async fn remove_member(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        user_id: ID,
+    ) -> Result<Instance<A>> {
+        let row = members::remove(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            user_id.as_str(),
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     /// Change an existing membership's role in place
@@ -1156,37 +737,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Superuser)")]
     async fn set_member_role(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         user_id: ID,
         role: MembershipRoleType,
     ) -> Result<Instance<A>> {
-        let instance = self
-            .app
-            .db()
-            .get_instances(&[instance_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or_else(|| ApiError::not_found("Instance", instance_id.as_str()))?;
-        let membership = self
-            .app
-            .db()
-            .list_memberships_by_user(user_id.as_str())
-            .await?
-            .into_iter()
-            .find(|m| m.instance_id == instance.id)
-            .ok_or_else(|| {
-                ApiError::not_found(
-                    "Membership",
-                    format!("{}@{}", user_id.as_str(), instance_id.as_str()),
-                )
-            })?;
-        self.app
-            .db()
-            .update_membership_role(&membership.id, role.into())
-            .await?;
-        Ok(Instance::new(instance))
+        let row = members::set_role(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            user_id.as_str(),
+            role.into(),
+        )
+        .await?;
+        Ok(Instance::new(row))
     }
 
     // ── API token management ─────────────────────────────────────────────────
@@ -1620,13 +1184,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// still a harmless `true` for either).
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn logout(&self, ctx: &Context<'_>) -> Result<bool> {
-        if let Some(AuthInfo::User {
-            token_id: Some(token_id),
-            ..
-        }) = ctx.data_opt::<AuthInfo>()
-        {
-            self.app.db().delete_user_token(token_id).await?;
-        }
+        login::logout(&*self.app, actor(ctx).writer()?).await?;
         Ok(true)
     }
 
@@ -1636,108 +1194,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// challenge to pass to the browser's WebAuthn API.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn begin_passkey_registration(&self, ctx: &Context<'_>) -> Result<PasskeyChallenge> {
-        use webauthn_rs::prelude::*;
-
-        let user_id = require_user_id(ctx)?;
-
-        let count = self
-            .app
-            .db()
-            .count_webauthn_credentials_by_user(&user_id)
-            .await?;
-        if count >= MAX_PASSKEYS_PER_USER {
-            return Err(anyhow!(
-                "Maximum of {MAX_PASSKEYS_PER_USER} passkeys allowed"
-            ));
-        }
-
-        let existing = self
-            .app
-            .db()
-            .list_webauthn_credentials_by_user(&user_id)
-            .await?;
-
         let webauthn = ctx.data_unchecked::<Arc<Webauthn>>();
-
-        // The user handle stays tied to the (immutable) user id so a passkey
-        // keeps working if the user's email changes. Only the display name —
-        // what the OS/password manager shows — uses the email.
-        let user_uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, user_id.as_bytes());
-        let display_name = self
-            .app
-            .db()
-            .get_users(&[&user_id])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .map(|u| u.email)
-            .unwrap_or_else(|| user_id.clone());
-
-        let existing_cred_ids: Vec<CredentialID> = existing
-            .iter()
-            .filter_map(|c| {
-                serde_json::from_str::<Passkey>(&c.passkey_json)
-                    .ok()
-                    .map(|pk| pk.cred_id().clone())
-            })
-            .collect();
-
-        let exclude = if existing_cred_ids.is_empty() {
-            None
-        } else {
-            Some(existing_cred_ids)
-        };
-
-        let (ccr, reg_state) = webauthn.start_passkey_registration(
-            user_uuid,
-            &display_name,
-            &display_name,
-            exclude,
-        )?;
-
-        // Force the credential to be discoverable (a resident key). webauthn-rs's
-        // registration options don't expose a builder knob for the modern
-        // `residentKey` field (only the legacy `requireResidentKey` boolean), so
-        // inject `residentKey: "required"` into the options JSON before handing
-        // it to the browser. A platform authenticator makes a credential
-        // discoverable by default, but a security key may not unless asked — and
-        // a non-discoverable credential can't be used by `beginPasskeyLogin`'s
-        // usernameless flow. `finish_passkey_registration` doesn't validate
-        // residency itself, so there's no verification mismatch from patching
-        // the request but not the response.
-        let mut options_value = serde_json::to_value(&ccr.public_key)
-            .map_err(|e| anyhow!("Failed to serialize registration options: {e}"))?;
-        if let Some(sel) = options_value
-            .get_mut("authenticatorSelection")
-            .and_then(|v| v.as_object_mut())
-        {
-            sel.insert("residentKey".to_string(), serde_json::json!("required"));
-            sel.insert("requireResidentKey".to_string(), serde_json::json!(true));
-        }
-        let options_json = serde_json::to_string(&options_value)
-            .map_err(|e| anyhow!("Failed to serialize registration options: {e}"))?;
-        let state_json = serde_json::to_string(&reg_state)
-            .map_err(|e| anyhow!("Failed to serialize registration state: {e}"))?;
-
-        let challenge_id = nanoid::nanoid!(32);
-        let expires_at = crate::expire::ExpirePolicy::WebauthnChallenge.from_now();
-
-        self.app
-            .db()
-            .put_webauthn_state(
-                &challenge_id,
-                "reg",
-                Some(&user_id),
-                &state_json,
-                expires_at,
-            )
-            .await?;
-
-        Ok(PasskeyChallenge {
-            challenge_id,
-            options_json,
-        })
+        let begun =
+            passkeys::begin_registration(&*self.app, actor(ctx).writer()?, webauthn).await?;
+        Ok(begun.into())
     }
 
     /// Finish passkey registration: verify the browser response and store the
@@ -1750,101 +1210,24 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         credential_json: String,
         name: String,
     ) -> Result<PasskeyInfo> {
-        use webauthn_rs::prelude::*;
-
-        let user_id = require_user_id(ctx)?;
-
-        let state_record = self
-            .app
-            .db()
-            .get_webauthn_state(&challenge_id)
-            .await?
-            .ok_or_else(|| anyhow!("Registration challenge not found or expired"))?;
-
-        if state_record.kind != "reg" {
-            return Err(anyhow!("Invalid challenge kind"));
-        }
-        if state_record.user_id.as_deref() != Some(user_id.as_str()) {
-            return Err(anyhow!("Challenge belongs to a different user"));
-        }
-
-        let now = crate::clock::now_sec();
-        if now >= state_record.expires_at {
-            let _ = self.app.db().delete_webauthn_state(&challenge_id).await;
-            return Err(anyhow!("Registration challenge expired"));
-        }
-
-        let reg_state: PasskeyRegistration = serde_json::from_str(&state_record.state_json)
-            .map_err(|e| anyhow!("Failed to deserialize registration state: {e}"))?;
-        let reg_credential: RegisterPublicKeyCredential = serde_json::from_str(&credential_json)
-            .map_err(|e| anyhow!("Failed to parse credential: {e}"))?;
-
-        let webauthn = ctx.data_unchecked::<Arc<Webauthn>>();
-        let passkey = webauthn
-            .finish_passkey_registration(&reg_credential, &reg_state)
-            .map_err(|e| anyhow!("Passkey registration failed: {e}"))?;
-
-        // Re-check the cap to guard against a race with a second concurrent
-        // registration from the same user.
-        let count = self
-            .app
-            .db()
-            .count_webauthn_credentials_by_user(&user_id)
-            .await?;
-        if count >= MAX_PASSKEYS_PER_USER {
-            let _ = self.app.db().delete_webauthn_state(&challenge_id).await;
-            return Err(anyhow!(
-                "Maximum of {MAX_PASSKEYS_PER_USER} passkeys allowed"
-            ));
-        }
-
-        let cred_id = URL_SAFE_NO_PAD.encode(passkey.cred_id().as_slice());
-        let passkey_json = serde_json::to_string(&passkey)
-            .map_err(|e| anyhow!("Failed to serialize passkey: {e}"))?;
-
-        let cred = self
-            .app
-            .db()
-            .create_webauthn_credential(&cred_id, &user_id, &name, &passkey_json)
-            .await?;
-
-        let _ = self.app.db().delete_webauthn_state(&challenge_id).await;
-
-        info!(
-            "Passkey registered for user_id={} cred_id={}",
-            user_id, cred_id
-        );
-
-        Ok(cred.into())
+        let row = passkeys::finish_registration(
+            &*self.app,
+            actor(ctx).writer()?,
+            ctx.data_unchecked::<Arc<Webauthn>>(),
+            &challenge_id,
+            &credential_json,
+            &name,
+        )
+        .await?;
+        Ok(row.into())
     }
 
     /// Start a discoverable passkey login (no username required). Returns a JSON
     /// challenge to pass to the browser's WebAuthn API.
     async fn begin_passkey_login(&self, ctx: &Context<'_>) -> Result<PasskeyChallenge> {
-        use webauthn_rs::prelude::*;
-
-        let webauthn = ctx.data_unchecked::<Arc<Webauthn>>();
-        let (rcr, auth_state) = webauthn
-            .start_discoverable_authentication()
-            .map_err(|e| anyhow!("Failed to start passkey login: {e}"))?;
-
-        let options_json = serde_json::to_string(&rcr.public_key)
-            .map_err(|e| anyhow!("Failed to serialize login options: {e}"))?;
-        let state_json = serde_json::to_string(&auth_state)
-            .map_err(|e| anyhow!("Failed to serialize auth state: {e}"))?;
-
-        let challenge_id = nanoid::nanoid!(32);
-        let expires_at = crate::expire::ExpirePolicy::WebauthnChallenge.from_now();
-
-        self.app
-            .db()
-            .put_webauthn_state(&challenge_id, "auth", None, &state_json, expires_at)
-            .await?;
-
-        Ok(PasskeyChallenge {
-            challenge_id,
-            options_json,
-        })
+        let begun =
+            passkeys::begin_login(&*self.app, ctx.data_unchecked::<Arc<Webauthn>>()).await?;
+        Ok(begun.into())
     }
 
     /// Finish passkey login: verify the browser response and return an opaque
@@ -1857,100 +1240,13 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         challenge_id: String,
         credential_json: String,
     ) -> Result<Option<String>> {
-        use webauthn_rs::prelude::*;
-
-        let state_record = self
-            .app
-            .db()
-            .get_webauthn_state(&challenge_id)
-            .await?
-            .ok_or_else(|| anyhow!("Login challenge not found or expired"))?;
-
-        if state_record.kind != "auth" {
-            return Err(anyhow!("Invalid challenge kind"));
-        }
-
-        let now = crate::clock::now_sec();
-        if now >= state_record.expires_at {
-            let _ = self.app.db().delete_webauthn_state(&challenge_id).await;
-            return Ok(None);
-        }
-
-        let auth_state: DiscoverableAuthentication = serde_json::from_str(&state_record.state_json)
-            .map_err(|e| anyhow!("Failed to deserialize auth state: {e}"))?;
-        let auth_credential: PublicKeyCredential = serde_json::from_str(&credential_json)
-            .map_err(|_| anyhow!("Failed to parse credential"))?;
-
-        let webauthn = ctx.data_unchecked::<Arc<Webauthn>>();
-        let (_user_handle, cred_id_bytes) = webauthn
-            .identify_discoverable_authentication(&auth_credential)
-            .map_err(|e| anyhow!("Failed to identify credential: {e}"))?;
-
-        let cred_id_str = URL_SAFE_NO_PAD.encode(cred_id_bytes);
-        let stored = match self.app.db().get_webauthn_credential(&cred_id_str).await? {
-            Some(c) => c,
-            None => {
-                info!("finish_passkey_login: unknown credential {}", cred_id_str);
-                let _ = self.app.db().delete_webauthn_state(&challenge_id).await;
-                return Ok(None);
-            }
-        };
-
-        let mut passkey: Passkey = serde_json::from_str(&stored.passkey_json)
-            .map_err(|e| anyhow!("Failed to deserialize stored passkey: {e}"))?;
-
-        let auth_result = webauthn
-            .finish_discoverable_authentication_v2(&auth_credential, auth_state, &passkey)
-            .map_err(|e| anyhow!("Passkey authentication failed: {e}"))?;
-
-        // Always record last_used_at on a successful login. The counter bump is
-        // conditional (needs_update() only fires when the signature counter
-        // advanced), but most platform/synced passkeys keep the counter at 0 and
-        // never report needs_update(), so gating the whole write on it would
-        // leave last_used_at perpetually unset for the common case.
-        if auth_result.needs_update() {
-            passkey.update_credential(&auth_result);
-        }
-        let updated_json = serde_json::to_string(&passkey)
-            .map_err(|e| anyhow!("Failed to serialize updated passkey: {e}"))?;
-        let _ = self
-            .app
-            .db()
-            .update_webauthn_credential(
-                &cred_id_str,
-                db::WebauthnCredentialUpdate::TouchLastUsed {
-                    passkey_json: updated_json,
-                },
-            )
-            .await;
-
-        let _ = self.app.db().delete_webauthn_state(&challenge_id).await;
-
-        match self
-            .app
-            .db()
-            .get_users(&[&stored.user_id])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-        {
-            Some(user) if user.enabled => {}
-            _ => {
-                info!(
-                    "finish_passkey_login: user disabled or missing id={}",
-                    stored.user_id
-                );
-                return Ok(None);
-            }
-        }
-
-        let token = auth::issue_user_token(&*self.app, &stored.user_id).await?;
-        info!(
-            "Passkey login for user_id={} cred_id={}",
-            stored.user_id, cred_id_str
-        );
-        Ok(Some(token))
+        passkeys::finish_login(
+            &*self.app,
+            ctx.data_unchecked::<Arc<Webauthn>>(),
+            &challenge_id,
+            &credential_json,
+        )
+        .await
     }
 
     /// Rename one of the authenticated user's passkeys. A credential belonging
@@ -1964,53 +1260,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: String,
         name: String,
     ) -> Result<PasskeyInfo> {
-        let user_id = require_user_id(ctx)?;
-
-        let cred = self
-            .app
-            .db()
-            .get_webauthn_credential(&id)
-            .await?
-            .ok_or_else(|| anyhow!("Passkey not found"))?;
-        if cred.user_id != user_id {
-            return Err(anyhow!("Passkey not found"));
-        }
-
-        let trimmed = name.trim().to_string();
-        if trimmed.is_empty() {
-            return Err(anyhow!("Name cannot be empty"));
-        }
-
-        self.app
-            .db()
-            .update_webauthn_credential(&id, db::WebauthnCredentialUpdate::Rename(trimmed.clone()))
-            .await?;
-
-        Ok(PasskeyInfo {
-            id: cred.id,
-            name: trimmed,
-            created_at: cred.created_at as i64,
-            last_used_at: cred.last_used_at.map(|t| t as i64),
-        })
+        let row = passkeys::rename(&*self.app, actor(ctx).writer()?, &id, &name).await?;
+        Ok(row.into())
     }
 
     /// Delete one of the authenticated user's passkeys. Same ownership-hiding
     /// "not found" as [`Self::rename_passkey`].
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn delete_passkey(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
-        let user_id = require_user_id(ctx)?;
-
-        let cred = self
-            .app
-            .db()
-            .get_webauthn_credential(&id)
-            .await?
-            .ok_or_else(|| anyhow!("Passkey not found"))?;
-        if cred.user_id != user_id {
-            return Err(anyhow!("Passkey not found"));
-        }
-
-        self.app.db().delete_webauthn_credential(&id).await?;
+        passkeys::delete(&*self.app, actor(ctx).writer()?, &id).await?;
         Ok(true)
     }
 
@@ -2023,19 +1281,7 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     /// of theirs, this one included, via `fetch_update_user_auth_info`.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn revoke_oauth_grant(&self, ctx: &Context<'_>, id: ID) -> Result<bool> {
-        let user_id = require_user_id(ctx)?;
-
-        let grant = self
-            .app
-            .db()
-            .get_oauth_grant(&id)
-            .await?
-            .ok_or_else(|| anyhow!("OAuth grant not found"))?;
-        if grant.user_id != user_id {
-            return Err(anyhow!("OAuth grant not found"));
-        }
-
-        self.app.db().delete_oauth_grant(&id).await?;
+        oauth_grants::revoke(&*self.app, actor(ctx).writer()?, id.as_str()).await?;
         Ok(true)
     }
 
@@ -2056,43 +1302,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_ids: Option<Vec<ID>>,
         read_only: bool,
     ) -> Result<crate::graphql::OAuthGrant> {
-        let user_id = require_user_id(ctx)?;
-
-        let mut grant = self
-            .app
-            .db()
-            .get_oauth_grant(&id)
-            .await?
-            .ok_or_else(|| anyhow!("OAuth grant not found"))?;
-        if grant.user_id != user_id {
-            return Err(anyhow!("OAuth grant not found"));
-        }
-
-        let instance_ids = match instance_ids {
-            None => None,
-            Some(ids) => {
-                let user = actor(ctx).require_user()?;
-                let chosen: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
-                Some(
-                    crate::oauth::validate_grant_instances(&chosen, user.memberships)
-                        .map_err(|e| anyhow!(e))?,
-                )
-            }
-        };
-
-        self.app
-            .db()
-            .update_oauth_grant(
-                &id,
-                db::OAuthGrantUpdateShape::SetLimits {
-                    instance_ids: instance_ids.clone(),
-                    read_only,
-                },
-            )
-            .await?;
-        grant.instance_ids = instance_ids;
-        grant.read_only = read_only;
-        Ok(crate::graphql::OAuthGrant::new(grant))
+        let row = oauth_grants::update(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+            instance_ids.map(id_strings),
+            read_only,
+        )
+        .await?;
+        Ok(crate::graphql::OAuthGrant::new(row))
     }
 
     // ── Finance settings ────────────────────────────────────────────────────
@@ -4041,46 +3259,5 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         )
         .await?;
         Ok(Instance::new(row))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Sanitized fixture, hand-constructed (not captured from a real device) to
-    /// match `webauthn-rs` 0.5.5's `Passkey` serde shape exactly — every field
-    /// name and enum variant string below was read straight out of that crate's
-    /// source (`interface.rs`, `webauthn-rs-proto`), not guessed. Key bytes are
-    /// zeroed. This test exists to catch a `webauthn-rs` serde format change
-    /// during a future library upgrade — if deserialization breaks here, stored
-    /// passkeys in DynamoDB are at risk of the same break.
-    const PASSKEY_JSON_V0_5: &str = r#"{"cred":{"cred_id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAA","cred":{"type_":"ES256","key":{"EC_EC2":{"curve":"SECP256R1","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","y":"BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}},"counter":0,"transports":null,"user_verified":true,"backup_eligible":true,"backup_state":true,"registration_policy":"preferred","extensions":{"cred_protect":"NotRequested","hmac_create_secret":"NotRequested","appid":"NotRequested","cred_props":"Ignored"},"attestation":{"data":"None","metadata":"None"},"attestation_format":"none"}}"#;
-
-    #[test]
-    fn passkey_json_round_trips() {
-        use webauthn_rs::prelude::Passkey;
-        let passkey: Passkey = serde_json::from_str(PASSKEY_JSON_V0_5).expect(
-            "stored passkey JSON must deserialize — format changed after a webauthn-rs upgrade?",
-        );
-        let reserialized =
-            serde_json::to_string(&passkey).expect("passkey must reserialize to JSON");
-        let reparsed: Passkey =
-            serde_json::from_str(&reserialized).expect("reserialized passkey must round-trip");
-        let rereserialized =
-            serde_json::to_string(&reparsed).expect("reparsed passkey must reserialize");
-        assert_eq!(
-            reserialized, rereserialized,
-            "passkey JSON must be stable across serde round trips"
-        );
-    }
-
-    #[test]
-    fn sha256_hex_is_stable_and_matches_length() {
-        let h = sha256_hex("123456");
-        assert_eq!(h, sha256_hex("123456"));
-        assert_eq!(h.len(), 64);
-        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(h, sha256_hex("654321"));
     }
 }

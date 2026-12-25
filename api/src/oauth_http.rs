@@ -8,7 +8,7 @@
 //!
 //! The consent step (deciding whether a user grants an authorization request) is
 //! *not* here — that's `oauthAuthorizationRequest`/`approveOauthAuthorization` in
-//! `graphql/query.rs`/`graphql/mutations.rs`, reachable only with a user's own
+//! `account::service::oauth_grants`, reachable only with a user's own
 //! GraphQL auth. This module only ever sees an already-issued authorization code
 //! or refresh token; it has no notion of "who is logged in".
 
@@ -316,12 +316,12 @@ pub struct AuthCodePayload {
     /// RFC 8707 `resource`, as given at the authorization request (or `None` if
     /// the client didn't send one). `None` here means "default to `<api base>/mcp`
     /// at token time" — the authorization endpoint has no reliable API base URL
-    /// of its own to fill this in with (see `graphql::mutations::approve_oauth_authorization`).
+    /// of its own to fill this in with (see `account::service::oauth_grants::approve`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
     /// The instances the user limited this connection to on the consent
     /// screen; `None` is all of theirs. Already validated against their
-    /// memberships by `approve_oauth_authorization`.
+    /// memberships by `account::service::oauth_grants::approve`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_ids: Option<Vec<String>>,
     /// The user chose a read-only connection.

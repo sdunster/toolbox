@@ -27,16 +27,18 @@ local setup, and `SCHEMA.md` for the data model.
   `poem-local`) starts read-only by default; pass `--enable-mutations` to allow writes. This is a
   deliberate guard against accidentally mutating whatever `DB_PREFIX` you're pointed at.
 - **Business logic lives in a product's `service` module, not in resolvers
-  (`api/src/{finance,support,household}/service/`).** Free async functions, one module per
+  (`api/src/{account,finance,household,support}/service/`).** Free async functions, one module per
   topic: `(app, caller, ids, plain input struct) -> anyhow::Result<db row>`, with no GraphQL types
   (`src/layering.rs` fails if a listed directory names `graphql`). A resolver gets the caller, converts its input, calls the
   service and wraps the row. **Each function authorises its caller itself** and never relies on a
   field guard having run. One that changes something takes an `access::Writer`, which a read-only
   connection can't get; one that reads takes an `Actor`, and so do the PDF and tax-workbook
   downloads, since all they write is a rendering. Lists take a `page::PageRequest` and return a
-  `page::Page`. An operation for someone with no credential (the submit form's code,
-  `publicInstances`) takes no caller and says so. All of finance, support and
-  household works this way; accounts are still to move.
+  `page::Page`. An operation for someone with no credential (signing in, the submit
+  form's code, `publicInstances`) takes no caller and says so. Everything works this way; `account`
+  is signing in, passkeys, connected apps, users, instances and members. One that could extend a
+  connected app's own reach (approving or changing a grant, registering a passkey) also needs the
+  user's own session (`account::service::own_session`).
 - **Worker jobs: one queue, one worker (`api/src/queue.rs`, `bin/worker`).** The worker Lambda
   (`toolbox-worker`, formerly the inbound-mail Lambda) does everything in the background. It
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS

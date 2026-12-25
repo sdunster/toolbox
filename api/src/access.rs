@@ -57,6 +57,9 @@ pub struct User<'a> {
     /// Admin and instance settings only, never access to an instance's
     /// records — see [`Actor::require_superuser`].
     pub is_superuser: bool,
+    /// The `mtu_` session token they presented, which signing out revokes.
+    /// Absent for a connected app and for an impersonated dev session.
+    pub token_id: Option<&'a str>,
     /// Set when they came in through an OAuth grant, whose `memberships` may
     /// be narrowed to some of the user's own (`oauth::limit_auth_info`).
     pub grant_id: Option<&'a str>,
@@ -248,12 +251,13 @@ impl<'a> Actor<'a> {
                 id,
                 memberships,
                 is_superuser,
-                token_id: _,
+                token_id,
                 grant_id,
             }) => Ok(User {
                 id,
                 memberships,
                 is_superuser: *is_superuser,
+                token_id: token_id.as_deref(),
                 grant_id: grant_id.as_deref(),
             }),
             Some(AuthInfo::Requester { .. }) | Some(AuthInfo::ApiToken { .. }) | None => {
