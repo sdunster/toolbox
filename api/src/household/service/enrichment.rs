@@ -225,7 +225,7 @@ async fn check_enrichment_batch(
 
 /// The input as `household::enrich` takes it, its spread read one way or the
 /// other.
-pub(crate) fn raw_patch(v: &EnrichmentInput) -> std::result::Result<enrich::RawPatch<'_>, String> {
+pub(super) fn raw_patch(v: &EnrichmentInput) -> std::result::Result<enrich::RawPatch<'_>, String> {
     Ok(enrich::RawPatch {
         spread: v.spread.as_ref().map(spread_spec).transpose()?,
         kind: v.kind,
@@ -261,7 +261,7 @@ fn spread_spec(v: &SpreadInput) -> std::result::Result<db::SpreadSpec, String> {
 
 /// Every merchant, person and event the patches refer to must be this
 /// household's.
-pub(crate) async fn check_patch_refs(
+pub(super) async fn check_patch_refs(
     app: &(impl HasDb + Sync),
     instance: &db::Instance,
     patches: &[&enrich::Patch],

@@ -22,8 +22,11 @@ mod common;
 
 use common::mcp::*;
 use serde_json::{Value, json};
+use toolbox::access::Actor;
 use toolbox::app::HasStorage;
+use toolbox::auth::{AuthInfo, Membership};
 use toolbox::db;
+use toolbox::household::service::receipts;
 use toolbox::storage::Handler as _;
 
 const HEADER: &str = "Date,Amount,Account Number,,Transaction Type,Transaction Details,Balance,\
@@ -216,13 +219,24 @@ async fn a_receipt_is_attached_read_back_and_refused_when_wrong() {
 
     // A photo can be shown in a browser tab; the emailed text is only ever
     // a download.
-    use toolbox::graphql::household_receipts::receipt_file;
-    let shown = receipt_file(&*w.f.app, &w.instance, photo["id"].as_str().unwrap(), false)
+    let member = AuthInfo::User {
+        id: "someone".into(),
+        memberships: vec![Membership {
+            instance_id: w.instance.clone(),
+            is_owner: false,
+        }],
+        is_superuser: false,
+        token_id: None,
+        grant_id: None,
+    };
+    let who = Actor::new(Some(&member), true);
+    let photo_id = photo["id"].as_str().unwrap();
+    let shown = receipts::file(&*w.f.app, who, &w.instance, photo_id, false)
         .await
         .unwrap();
     assert!(shown.view_url.unwrap().ends_with("#inline"));
     assert!(!shown.url.ends_with("#inline"));
-    let saved = receipt_file(&*w.f.app, &w.instance, id, false)
+    let saved = receipts::file(&*w.f.app, who, &w.instance, id, false)
         .await
         .unwrap();
     assert_eq!(saved.view_url, None);

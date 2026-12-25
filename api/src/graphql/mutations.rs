@@ -42,12 +42,12 @@ use super::household::{
     HouseholdRulesApplied, HouseholdSplitInput, HouseholdTransaction, id_strings, into_all,
 };
 use super::household_portfolio::{
-    self as hpf, HouseholdHoldingEventInput, HouseholdHoldingInfo, HouseholdHoldingInput,
+    HouseholdHoldingEventInput, HouseholdHoldingInfo, HouseholdHoldingInput,
     HouseholdNewHoldingEventInput, HouseholdPriceInput,
 };
 use super::household_provisional as hp;
 use super::household_receipts::{
-    self as hr, HouseholdItemGroupInput, HouseholdItemSplitResult, HouseholdReceipt,
+    HouseholdItemGroupInput, HouseholdItemSplitResult, HouseholdReceipt,
     HouseholdReceiptDetailsInput, HouseholdReceiptItemInput, HouseholdReceiptUpload,
 };
 use super::query::{
@@ -2767,19 +2767,22 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_receipt_upload(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         txn_id: Option<ID>,
         filename: String,
         content_type: String,
     ) -> Result<HouseholdReceiptUpload> {
-        hr::create_upload(
+        Ok(household::receipts::create_upload(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_ref().map(|t| t.as_str()),
             &filename,
             &content_type,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Record a receipt on a transaction — imported or provisional: a file
@@ -2799,16 +2802,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         content_type: Option<String>,
         details: Option<HouseholdReceiptDetailsInput>,
     ) -> Result<HouseholdReceipt> {
-        hr::attach(
-            ctx,
+        Ok(household::receipts::attach(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
             key.as_deref(),
             content_type.as_deref(),
-            details.as_ref(),
+            details.map(Into::into).as_ref(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// The same in one call for a small file: `contentBase64` is the file
@@ -2827,17 +2831,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         content_base64: String,
         details: Option<HouseholdReceiptDetailsInput>,
     ) -> Result<HouseholdReceipt> {
-        hr::upload_inline(
-            ctx,
+        Ok(household::receipts::upload_inline(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
             &filename,
             &content_type,
             &content_base64,
-            details.as_ref(),
+            details.map(Into::into).as_ref(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Replace what a receipt says (a full replace: a part left out is
@@ -2846,17 +2851,20 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn update_household_receipt(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         receipt_id: ID,
         details: HouseholdReceiptDetailsInput,
     ) -> Result<HouseholdReceipt> {
-        hr::update_details(
+        Ok(household::receipts::update(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             receipt_id.as_str(),
-            &details,
+            &details.into(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Enter a purchase from its receipt before the bank's export has it:
@@ -2879,16 +2887,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         confidence: Option<i32>,
         #[graphql(default = false)] create_anyway: bool,
     ) -> Result<hp::HouseholdProvisionalCreateResult> {
-        hp::create(
-            ctx,
+        Ok(household::provisional::create(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
-            &input,
-            enrichment.as_ref(),
+            &input.into(),
+            enrichment.map(Into::into).as_ref(),
             confidence,
             create_anyway,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Match a provisional transaction to the imported one that is its
@@ -2909,16 +2918,17 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         confidence: i32,
         #[graphql(default = false)] allow_amount_difference: bool,
     ) -> Result<hp::HouseholdProvisionalMatchResult> {
-        hp::match_txn(
-            ctx,
+        Ok(household::provisional::match_to(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             provisional_txn_id.as_str(),
             txn_id.as_str(),
             confidence,
             allow_amount_difference,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Undo a match — a person's decision that the two aren't the same
@@ -2933,13 +2943,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         instance_id: ID,
         provisional_txn_id: ID,
     ) -> Result<hp::HouseholdProvisionalMatchResult> {
-        hp::unmatch(
-            ctx,
+        Ok(household::provisional::unmatch(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             provisional_txn_id.as_str(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Correct a provisional transaction in place: its date, amount,
@@ -2959,14 +2970,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         txn_id: ID,
         input: hp::HouseholdProvisionalUpdateInput,
     ) -> Result<HouseholdTransaction> {
-        hp::update(
-            ctx,
+        Ok(household::provisional::update(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
-            &input,
+            &input.into(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Give up on a provisional transaction: entered by mistake, or it
@@ -2976,25 +2988,40 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn void_household_provisional_transaction(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         txn_id: ID,
         reason: Option<String>,
     ) -> Result<HouseholdTransaction> {
-        hp::void(
+        Ok(household::provisional::void(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
             reason.as_deref(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Take a receipt off its transaction. Nothing is deleted: the row and
     /// the file are kept, out of every listing and search. Member; refuses
     /// another kind.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
-    async fn remove_household_receipt(&self, instance_id: ID, receipt_id: ID) -> Result<bool> {
-        hr::remove(&*self.app, instance_id.as_str(), receipt_id.as_str()).await
+    async fn remove_household_receipt(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        receipt_id: ID,
+    ) -> Result<bool> {
+        household::receipts::remove(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            receipt_id.as_str(),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Replace a receipt's item list: every line that makes up its total,
@@ -3005,19 +3032,22 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn set_household_receipt_items(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         receipt_id: ID,
         items: Vec<HouseholdReceiptItemInput>,
         total_cents: i64,
     ) -> Result<HouseholdReceipt> {
-        hr::set_items(
+        Ok(household::receipts::set_items(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             receipt_id.as_str(),
-            &items,
+            &into_all(items),
             total_cents,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Split a transaction by the lines of one of its receipts: each group
@@ -3043,18 +3073,19 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         #[graphql(default = false)] allow_scaling: bool,
         confidence: i32,
     ) -> Result<HouseholdItemSplitResult> {
-        hr::split_by_items(
-            ctx,
+        Ok(household::receipts::split_by_items(
             &*self.app,
+            actor(ctx).writer()?,
             instance_id.as_str(),
             txn_id.as_str(),
             receipt_id.as_str(),
-            &groups,
+            &into_all(groups),
             remainder_note.as_deref(),
             allow_scaling,
             confidence,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Record an account's closing balance on a day, as a statement shows
@@ -3105,10 +3136,18 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn create_household_holding(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         input: HouseholdHoldingInput,
     ) -> Result<HouseholdHoldingInfo> {
-        hpf::create_holding(&*self.app, instance_id.as_str(), &input).await
+        Ok(household::portfolio::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &input.into(),
+        )
+        .await?
+        .into())
     }
 
     /// Change a holding's details (a full replace). Its owners and currency
@@ -3121,13 +3160,25 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         id: ID,
         input: HouseholdHoldingInput,
     ) -> Result<HouseholdHoldingInfo> {
-        hpf::update_holding(ctx, &*self.app, id.as_str(), &input).await
+        Ok(household::portfolio::update(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+            &input.into(),
+        )
+        .await?
+        .into())
     }
 
     /// Delete a holding with no history; `CONFLICT` for one that has any.
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
     async fn delete_household_holding(&self, ctx: &Context<'_>, id: ID) -> Result<ID> {
-        Ok(ID(hpf::delete_holding(ctx, &*self.app, id.as_str()).await?))
+        Ok(ID(household::portfolio::delete(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+        )
+        .await?))
     }
 
     /// Record buys, sales, splits, residency changes, returns of capital and
@@ -3144,14 +3195,16 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         events: Vec<HouseholdNewHoldingEventInput>,
         #[graphql(default = false)] allow_duplicates: bool,
     ) -> Result<Vec<HouseholdHoldingInfo>> {
-        hpf::add_events(
-            ctx,
-            &*self.app,
-            instance_id.as_str(),
-            &events,
-            allow_duplicates,
-        )
-        .await
+        Ok(into_all(
+            household::portfolio::add_events(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &into_all(events),
+                allow_duplicates,
+            )
+            .await?,
+        ))
     }
 
     /// Correct an entry (a full replace). Everything after it is worked out
@@ -3164,14 +3217,15 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         event_id: ID,
         event: HouseholdHoldingEventInput,
     ) -> Result<HouseholdHoldingInfo> {
-        hpf::update_event(
-            ctx,
+        Ok(household::portfolio::update_event(
             &*self.app,
+            actor(ctx).writer()?,
             holding_id.as_str(),
             event_id.as_str(),
-            &event,
+            &event.into(),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Remove an entry made by mistake; refused when what follows needs it.
@@ -3182,7 +3236,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
         holding_id: ID,
         event_id: ID,
     ) -> Result<HouseholdHoldingInfo> {
-        hpf::remove_event(ctx, &*self.app, holding_id.as_str(), event_id.as_str()).await
+        Ok(household::portfolio::remove_event(
+            &*self.app,
+            actor(ctx).writer()?,
+            holding_id.as_str(),
+            event_id.as_str(),
+        )
+        .await?
+        .into())
     }
 
     /// Record current prices by symbol, each for every holding of it.
@@ -3191,10 +3252,19 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn set_household_prices(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         prices: Vec<HouseholdPriceInput>,
     ) -> Result<Vec<HouseholdHoldingInfo>> {
-        hpf::set_prices(&*self.app, instance_id.as_str(), &prices).await
+        Ok(into_all(
+            household::portfolio::set_prices(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &into_all(prices),
+            )
+            .await?,
+        ))
     }
 
     /// One financial year of `householdInvestmentTaxYear` as an `.xlsx` for
@@ -3205,12 +3275,14 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> M
     #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
     async fn download_household_investment_workbook(
         &self,
+        ctx: &Context<'_>,
         instance_id: ID,
         financial_year: i32,
         person_id: Option<ID>,
     ) -> Result<String> {
-        hpf::download_workbook(
+        household::portfolio::workbook(
             &*self.app,
+            actor(ctx),
             instance_id.as_str(),
             financial_year,
             person_id.as_ref().map(|p| p.as_str()),

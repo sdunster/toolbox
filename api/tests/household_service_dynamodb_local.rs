@@ -29,7 +29,7 @@ mod common;
 
 use common::mcp::{TestApp, local_db_prefix, unique};
 use toolbox::access::{Actor, Writer};
-use toolbox::app;
+use toolbox::app::{self, HasStorage};
 use toolbox::auth::{AuthInfo, Membership};
 use toolbox::db;
 use toolbox::db::prelude::*;
@@ -38,10 +38,16 @@ use toolbox::error::{ApiError, ErrorCode};
 use toolbox::household::checklist;
 use toolbox::household::enrich::{Field, ReviewReason};
 use toolbox::household::issues::Issue;
+use toolbox::household::portfolio::{EventKind, parse_units};
 use toolbox::household::service::accounts::{self, AccountInput};
 use toolbox::household::service::enrichment::{self, Confirmation, EnrichmentInput, Proposal};
 use toolbox::household::service::links::{self, LinkKind, SplitInput};
 use toolbox::household::service::people::{self, PersonInput};
+use toolbox::household::service::portfolio::{
+    self, EventInput, HoldingInput, NewEvent, PriceInput,
+};
+use toolbox::household::service::provisional::{self, ProvisionalInput, ProvisionalUpdate};
+use toolbox::household::service::receipts::{self, DetailsInput, ItemGroup, ItemInput};
 use toolbox::household::service::rules::{self, RuleInput, RuleMatchInput};
 use toolbox::household::service::spending::{self, SpendingFilter, SummaryInput};
 use toolbox::household::service::transactions::{self, TransactionFilter};
@@ -50,6 +56,7 @@ use toolbox::household::summary::{Basis, GroupBy};
 use toolbox::mockmail;
 use toolbox::mockqueue;
 use toolbox::mockstorage;
+use toolbox::storage::Handler as _;
 
 const FROM: &str = "2026-01-01";
 const TO: &str = "2026-02-28";
@@ -70,6 +77,13 @@ struct World {
     rule: db::HouseholdRule,
     check_id: String,
     conflict_id: String,
+    /// On "GROCER ONE", with a file and two lines.
+    receipt_id: String,
+    /// Open, dated before [`FROM`].
+    provisional_id: String,
+    /// The person's, with one purchase.
+    holding_id: String,
+    buy_id: String,
 }
 
 fn user(memberships: Vec<Membership>, is_superuser: bool) -> AuthInfo {
@@ -139,6 +153,75 @@ fn grocer() -> RuleMatchInput {
     RuleMatchInput {
         description_contains: Some("grocer".into()),
         ..Default::default()
+    }
+}
+
+/// "SHOP", 12.50, from no known account.
+fn purchase(date: &str) -> ProvisionalInput {
+    ProvisionalInput {
+        account_id: None,
+        date: date.into(),
+        amount_cents: -1_250,
+        currency: Some("AUD".into()),
+        description: "SHOP".into(),
+        source_ref: None,
+    }
+}
+
+fn details(text: &str) -> DetailsInput {
+    DetailsInput {
+        text: Some(text.into()),
+        ..Default::default()
+    }
+}
+
+fn line(name: &str, amount_cents: i64) -> ItemInput {
+    ItemInput {
+        kind: db::ReceiptLineKind::Product,
+        name: name.into(),
+        quantity: None,
+        unit: None,
+        unit_price_cents: None,
+        amount_cents,
+    }
+}
+
+fn holding_of(person_id: &str, symbol: &str) -> HoldingInput {
+    HoldingInput {
+        symbol: symbol.into(),
+        name: symbol.into(),
+        currency: None,
+        owner_person_ids: vec![person_id.into()],
+        account_id: None,
+        notes: None,
+    }
+}
+
+fn trade(kind: EventKind, date: &str, units: &str, unit_price: &str) -> EventInput {
+    EventInput {
+        kind,
+        date: date.into(),
+        units: Some(units.into()),
+        unit_price: Some(unit_price.into()),
+        amount_cents: None,
+        fees_cents: None,
+        parcels: vec![],
+        new_units: None,
+        old_units: None,
+        person_ids: vec![],
+        franked_cents: None,
+        franking_credit_cents: None,
+        tax_withheld_cents: None,
+        fx_rate: None,
+        note: None,
+    }
+}
+
+fn price(unit_price: &str) -> PriceInput {
+    PriceInput {
+        symbol: "VAS.AX".into(),
+        date: "2026-01-31".into(),
+        unit_price: unit_price.into(),
     }
 }
 
@@ -237,7 +320,54 @@ async fn setup() -> Option<World> {
         .unwrap();
     assert_eq!(check.evaluation.status, db::ReconciliationStatus::Ok);
     let rule = rules::create(&app, who, &id, &grocer_rule()).await.unwrap();
+
+    let imported = TransactionFilter {
+        description_contains: Some("grocer one".into()),
+        money_in: Some(false),
+        ..Default::default()
+    };
+    let shop = transactions::list(&app, *who, &id, None, FROM, TO, &imported)
+        .await
+        .unwrap();
+    // "hello", as a photo.
+    let (jpeg, said) = ("image/jpeg", details("Apples and a cake"));
+    let photo = Some(&said);
+    let receipt = receipts::upload_inline(
+        &app,
+        who,
+        &id,
+        &shop[0].id,
+        "r.jpg",
+        jpeg,
+        "aGVsbG8=",
+        photo,
+    )
+    .await
+    .unwrap();
+    let receipt_id = receipt.receipt.id;
+    let lines = [line("Red apples", 20_000), line("Cake", 10_000)];
+    receipts::set_items(&app, who, &id, &receipt_id, &lines, 30_000)
+        .await
+        .unwrap();
+    let entered = provisional::create(&app, who, &id, &purchase("2025-12-01"), None, None, false)
+        .await
+        .unwrap();
+    let holding = portfolio::create(&app, who, &id, &holding_of(&sam.id, "VAS.AX"))
+        .await
+        .unwrap();
+    let holding_id = holding.holding.id;
+    let buy = NewEvent {
+        holding_id: holding_id.clone(),
+        event: trade(EventKind::Buy, "2024-08-01", "10", "80"),
+    };
+    let bought = portfolio::add_events(&app, who, &id, &[buy], false)
+        .await
+        .unwrap();
     Some(World {
+        receipt_id,
+        provisional_id: entered.transaction.unwrap().id,
+        holding_id,
+        buy_id: bought[0].holding.events[0].id.clone(),
         app,
         instance_id: id,
         person: sam,
@@ -287,6 +417,14 @@ impl World {
                     .await
                     .unwrap(),
                 self.txns().await,
+                (
+                    receipts::list(app, who, id, &[self.txn("GROCER ONE").await])
+                        .await
+                        .unwrap(),
+                    receipts::counts(app, who, id).await.unwrap(),
+                    provisional::list(app, who, id).await.unwrap(),
+                    portfolio::overview(app, who, id, None).await.unwrap(),
+                ),
             )
         )
     }
@@ -343,6 +481,24 @@ async fn instance_writes(w: &World, who: Writer<'_>, id: &str) -> Attempts {
     };
     let halves = [half(), half()];
     let expense = db::FinanceLinkKind::Expense;
+    let (receipt, entered) = (w.receipt_id.as_str(), w.provisional_id.as_str());
+    let (pdf, note) = ("application/pdf", details("A receipt"));
+    let lines = [line("Everything", 30_000)];
+    let apples = [ItemGroup {
+        lines: vec![1],
+        note: None,
+        values: spending(),
+    }];
+    let cheaper = ProvisionalUpdate {
+        amount_cents: Some(-1_200),
+        ..Default::default()
+    };
+    let holding = holding_of(&w.person.id, "BHP.AX");
+    let sale = [NewEvent {
+        holding_id: w.holding_id.clone(),
+        event: trade(EventKind::Sell, "2025-09-01", "4", "90"),
+    }];
+    let prices = [price("100")];
     attempts![
         "people::create" => people::create(app, who, id, &person("Alex")),
         "accounts::create" => accounts::create(app, who, id, &nab_account("Third", "777888999")),
@@ -362,6 +518,27 @@ async fn instance_writes(w: &World, who: Writer<'_>, id: &str) -> Attempts {
         "links::link_finance_record" =>
             links::link_finance_record(app, who, id, &spend, expense, "an-expense", 90),
         "links::set_aud_amount" => links::set_aud_amount(app, who, id, &spend, 30_000, 90),
+        "receipts::create_upload" =>
+            receipts::create_upload(app, who, id, Some(&spend), "r.pdf", pdf),
+        "receipts::attach" =>
+            receipts::attach(app, who, id, &spend, None, None, Some(&note)),
+        "receipts::upload_inline" =>
+            receipts::upload_inline(app, who, id, &spend, "r.pdf", pdf, "aGVsbG8=", None),
+        "receipts::update" => receipts::update(app, who, id, receipt, &note),
+        "receipts::remove" => receipts::remove(app, who, id, receipt),
+        "receipts::set_items" => receipts::set_items(app, who, id, receipt, &lines, 30_000),
+        "receipts::split_by_items" =>
+            receipts::split_by_items(app, who, id, &spend, receipt, &apples, None, false, 90),
+        "provisional::create" =>
+            provisional::create(app, who, id, &purchase("2025-12-02"), None, None, true),
+        "provisional::update" => provisional::update(app, who, id, entered, &cheaper),
+        "provisional::match_to" =>
+            provisional::match_to(app, who, id, entered, &spend, 90, true),
+        "provisional::unmatch" => provisional::unmatch(app, who, id, entered),
+        "provisional::void" => provisional::void(app, who, id, entered, None),
+        "portfolio::create" => portfolio::create(app, who, id, &holding),
+        "portfolio::add_events" => portfolio::add_events(app, who, id, &sale, false),
+        "portfolio::set_prices" => portfolio::set_prices(app, who, id, &prices),
     ]
 }
 
@@ -371,6 +548,9 @@ async fn id_writes(w: &World, who: Writer<'_>) -> Attempts {
     let csv = nab_csv("111222333", &[("09 Mar 26", -100, "GUM")]);
     let account = w.account.id.as_str();
     let ignore = db::ConflictResolution::Ignore;
+    let (holding, buy) = (w.holding_id.as_str(), w.buy_id.as_str());
+    let renamed = holding_of(&w.person.id, "VAS.AX");
+    let dearer = trade(EventKind::Buy, "2024-08-01", "10", "81");
     attempts![
         "people::update" => people::update(app, who, &w.person.id, &person("Pat"), true),
         "accounts::update" =>
@@ -382,6 +562,11 @@ async fn id_writes(w: &World, who: Writer<'_>) -> Attempts {
             imports::resolve_conflict(app, who, &w.conflict_id, ignore),
         "balances::record" => balances::record(app, who, account, "2026-01-06", 1, None),
         "balances::remove" => balances::remove(app, who, &w.check_id),
+        "portfolio::update" => portfolio::update(app, who, holding, &renamed),
+        "portfolio::update_event" =>
+            portfolio::update_event(app, who, holding, buy, &dearer),
+        "portfolio::remove_event" => portfolio::remove_event(app, who, holding, buy),
+        "portfolio::delete" => portfolio::delete(app, who, holding),
     ]
 }
 
@@ -417,6 +602,16 @@ async fn instance_reads(w: &World, who: Actor<'_>, id: &str) -> Attempts {
             links::transfer_suggestions(app, who, id, FROM, TO, 3, 10),
         "spending::summary" => spending::summary(app, who, id, &summary),
         "spending::lines" => spending::lines(app, who, id, FROM, TO, None, Basis::Paid),
+        "receipts::list" => receipts::list(app, who, id, &ids),
+        "receipts::counts" => receipts::counts(app, who, id),
+        "receipts::get" => receipts::get(app, who, id, &w.receipt_id),
+        "receipts::file" => receipts::file(app, who, id, &w.receipt_id, true),
+        "receipts::search_items" =>
+            receipts::search_items(app, who, id, "apples", None, None, None),
+        "provisional::list" => provisional::list(app, who, id),
+        "portfolio::overview" => portfolio::overview(app, who, id, None),
+        "portfolio::tax_year" => portfolio::tax_year(app, who, id, 2025, None),
+        "portfolio::workbook" => portfolio::workbook(app, who, id, 2025, None),
     ]
 }
 
@@ -482,6 +677,12 @@ async fn every_operation_authorises_its_own_caller() {
             accounts::get(app, who, &w.account.id)
                 .await
                 .map(|a| a.is_some()),
+            portfolio::get(app, who, &w.holding_id)
+                .await
+                .map(|h| h.is_some()),
+            portfolio::get(app, who, "missing")
+                .await
+                .map(|h| h.is_some()),
         ];
         for got in got {
             match got {
@@ -786,4 +987,250 @@ async fn an_owner_loads_exchange_rates_anyone_reads() {
     assert_eq!(rate.rate, "0.6600");
     let rates = fx::rates_in_range(app, reader, id, FROM, TO, "AUDUSD");
     assert_eq!(rates.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_receipt_is_kept_read_searched_and_split_by() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let (who, reader) = (writer(&w.agent), read_only(&w.agent));
+    let AuthInfo::User { id: agent_id, .. } = &w.agent else {
+        unreachable!()
+    };
+    let (shop, coffee) = (w.txn("GROCER ONE").await, w.txn("COFFEE").await);
+
+    // Uploaded out of band, before anything says which transaction it is for.
+    let upload = receipts::create_upload(app, who, id, None, "till.txt", "text/plain")
+        .await
+        .unwrap();
+    assert!(upload.key.starts_with(&format!("household-receipts/{id}/")));
+    let attach = |key: String| async move {
+        let coffee = coffee.as_str();
+        receipts::attach(app, who, id, coffee, Some(&key), Some("text/plain"), None).await
+    };
+    let early = attach.clone()(upload.key.clone()).await.unwrap_err();
+    assert!(early.to_string().contains("hasn't finished uploading"));
+    app.storage()
+        .put_bytes(&upload.key, b"Coffee 10.00", "text/plain")
+        .await
+        .unwrap();
+    let elsewhere = attach.clone()("household-receipts/other/x/till.txt".into()).await;
+    assert_eq!(code(&elsewhere.unwrap_err()), ErrorCode::Forbidden);
+    let till = attach.clone()(upload.key.clone()).await.unwrap().receipt;
+    assert_eq!(till.created_by_user_id.as_ref(), Some(agent_id));
+    let twice = attach(upload.key).await.unwrap_err();
+    assert_eq!(code(&twice), ErrorCode::Conflict);
+
+    let counts = receipts::counts(app, reader, id).await.unwrap();
+    assert_eq!(counts.len(), 2);
+    assert!(counts.iter().all(|(_, n)| *n == 1));
+    let photo = receipts::file(app, reader, id, &w.receipt_id, true)
+        .await
+        .unwrap();
+    assert_eq!(photo.content.as_deref(), Some(b"hello".as_slice()));
+    assert!(photo.view_url.unwrap().ends_with("#inline"));
+    let text = receipts::file(app, reader, id, &till.id, false)
+        .await
+        .unwrap();
+    assert_eq!((text.content, text.view_url), (None, None));
+
+    let found = receipts::search_items(app, reader, id, "APPLES red", Some(FROM), Some(TO), None)
+        .await
+        .unwrap();
+    assert_eq!((found.total, found.items.len()), (1, 1));
+    assert_eq!(found.items[0].txn_id, shop);
+    assert_eq!(found.items[0].item.date, "2026-01-06");
+
+    let cake = [ItemGroup {
+        lines: vec![2],
+        note: Some("Cake".into()),
+        values: EnrichmentInput {
+            category: Some("food.eating_out".into()),
+            ..Default::default()
+        },
+    }];
+    let rest = Some("Fruit");
+    let split =
+        receipts::split_by_items(app, who, id, &shop, &w.receipt_id, &cake, rest, false, 90)
+            .await
+            .unwrap();
+    assert_eq!((split.receipt_total_cents, split.scaled), (30_000, false));
+    let parts = split.result.txn.enrichment.splits;
+    let amounts: Vec<i64> = parts.iter().map(|p| p.amount_cents).collect();
+    assert_eq!(amounts, [-10_000, -20_000]);
+
+    // The total belongs to the lines, so it can't be dropped on its own.
+    let refused = receipts::update(app, who, id, &w.receipt_id, &details("Fruit")).await;
+    assert!(refused.unwrap_err().to_string().contains("add up"));
+    let updated = receipts::update(app, who, id, &till.id, &details("Coffee"))
+        .await
+        .unwrap();
+    assert_eq!(updated.receipt.details.text.as_deref(), Some("Coffee"));
+
+    receipts::remove(app, who, id, &w.receipt_id).await.unwrap();
+    let gone = receipts::get(app, reader, id, &w.receipt_id).await;
+    assert_eq!(code(&gone.unwrap_err()), ErrorCode::NotFound);
+    assert!(
+        receipts::list(app, reader, id, &[shop])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_provisional_purchase_is_corrected_matched_and_voided() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let (who, reader) = (writer(&w.agent), read_only(&w.agent));
+    let coffee = w.txn("COFFEE").await;
+
+    // The bank already has it: nothing is created unless asked, and the same
+    // source again is the same transaction.
+    let bought = ProvisionalInput {
+        amount_cents: -1_000,
+        source_ref: Some("order-1".into()),
+        ..purchase("2026-02-01")
+    };
+    let stopped = provisional::create(app, who, id, &bought, None, None, false)
+        .await
+        .unwrap();
+    assert!(!stopped.created && stopped.transaction.is_none());
+    assert_eq!(stopped.candidates[0].id, coffee);
+    let values = EnrichmentInput {
+        kind: Some(db::TxnKind::Spend),
+        ..Default::default()
+    };
+    let unsure = provisional::create(app, who, id, &bought, Some(&values), None, true).await;
+    let unsure = unsure.unwrap_err().to_string();
+    assert!(unsure.contains("confidence is required"), "{unsure}");
+    let made = provisional::create(app, who, id, &bought, Some(&values), Some(90), true)
+        .await
+        .unwrap();
+    assert!(made.created);
+    let made = made.transaction.unwrap();
+    let again = provisional::create(app, who, id, &bought, None, None, true)
+        .await
+        .unwrap();
+    assert!(again.already_exists && !again.created);
+    assert_eq!(again.transaction.unwrap().id, made.id);
+
+    let open = provisional::list(app, reader, id).await.unwrap();
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[1].candidates[0].id, coffee);
+
+    // Moving it to an account doesn't touch its currency.
+    let moved = ProvisionalUpdate {
+        account_id: Some(w.account.id.clone()),
+        description: Some("Coffee shop".into()),
+        ..Default::default()
+    };
+    let moved = provisional::update(app, who, id, &made.id, &moved)
+        .await
+        .unwrap();
+    assert_eq!(moved.account_id.as_ref(), Some(&w.account.id));
+    assert_eq!(
+        (moved.currency.as_str(), moved.amount_cents),
+        ("AUD", -1_000)
+    );
+
+    let matched = provisional::match_to(app, who, id, &made.id, &coffee, 90, false)
+        .await
+        .unwrap();
+    assert!(matched.changed);
+    assert_eq!(matched.taken, [Field::Kind]);
+    assert!(matched.provisional.superseded_at.is_some());
+    let repeat = provisional::match_to(app, who, id, &made.id, &coffee, 90, false);
+    assert!(!repeat.await.unwrap().changed);
+    let held = provisional::void(app, who, id, &made.id, None).await;
+    assert!(held.unwrap_err().to_string().contains("unmatch it first"));
+
+    let undone = provisional::unmatch(app, who, id, &made.id).await.unwrap();
+    assert_eq!(undone.transaction.id, coffee);
+    assert_eq!(undone.transaction.enrichment.kind, None);
+    let voided = provisional::void(app, who, id, &made.id, Some("Mistake"))
+        .await
+        .unwrap();
+    assert!(voided.manual.unwrap().voided_at.is_some());
+    let open = provisional::list(app, reader, id).await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].transaction.id, w.provisional_id);
+}
+
+#[tokio::test]
+async fn a_holding_is_traded_priced_corrected_and_deleted() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let (who, reader) = (writer(&w.agent), read_only(&w.agent));
+    let sell = |date: &str, units: &str| NewEvent {
+        holding_id: w.holding_id.clone(),
+        event: trade(EventKind::Sell, date, units, "90"),
+    };
+
+    // More than is held: nothing is kept, the good entry included.
+    let both = [sell("2025-09-01", "4"), sell("2025-09-02", "7")];
+    let refused = portfolio::add_events(app, who, id, &both, false).await;
+    refused.unwrap_err();
+    let before = portfolio::get(app, reader, &w.holding_id).await.unwrap();
+    assert_eq!(before.unwrap().holding.events.len(), 1);
+    portfolio::add_events(app, who, id, &both[..1], false)
+        .await
+        .unwrap();
+    let repeat = portfolio::add_events(app, who, id, &both[..1], false).await;
+    let repeat = repeat.unwrap_err().to_string();
+    assert!(repeat.contains("already recorded"), "{repeat}");
+
+    let priced = portfolio::set_prices(app, who, id, &[price("100")])
+        .await
+        .unwrap();
+    assert_eq!(priced.len(), 1);
+    assert_eq!(priced[0].position.figures.market_value_cents, Some(60_000));
+    assert_eq!(priced[0].held_twelve_months, [[true]]);
+    let seen = portfolio::overview(app, reader, id, Some(&w.person.id))
+        .await
+        .unwrap();
+    assert_eq!((seen.holdings.len(), seen.groups.len()), (1, 1));
+    assert_eq!(seen.totals.realised_cents, 4_000);
+    let nobody = portfolio::overview(app, reader, id, Some("nobody")).await;
+    assert!(nobody.unwrap().holdings.is_empty());
+
+    let year = portfolio::tax_year(app, reader, id, 2025, None)
+        .await
+        .unwrap();
+    assert_eq!((year.year, year.gains.len()), (2025, 1));
+    assert_eq!(year.gains[0].gain_cents, 4_000);
+    // Only a rendering is written, so a read-only connection may have it.
+    let link = portfolio::workbook(app, reader, id, 2025, Some(&w.person.id))
+        .await
+        .unwrap();
+    assert!(link.contains(&format!("exports/{id}/")), "{link}");
+
+    let fixed = trade(EventKind::Buy, "2024-08-01", "10", "70");
+    let fixed = portfolio::update_event(app, who, &w.holding_id, &w.buy_id, &fixed)
+        .await
+        .unwrap();
+    assert_eq!(fixed.position.figures.realised_cents, 8_000);
+    let needed = portfolio::remove_event(app, who, &w.holding_id, &w.buy_id).await;
+    needed.unwrap_err();
+    let kept = portfolio::delete(app, who, &w.holding_id).await;
+    assert_eq!(code(&kept.unwrap_err()), ErrorCode::Conflict);
+    let sale = &fixed.holding.events[1].id;
+    let unsold = portfolio::remove_event(app, who, &w.holding_id, sale)
+        .await
+        .unwrap();
+    assert_eq!(unsold.position.replay.units(), parse_units("10").unwrap());
+
+    let mut renamed = holding_of(&w.person.id, "VAS.AX");
+    renamed.name = "Australian shares".into();
+    let renamed = portfolio::update(app, who, &w.holding_id, &renamed)
+        .await
+        .unwrap();
+    assert_eq!(renamed.holding.fields.name, "Australian shares");
+    portfolio::remove_event(app, who, &w.holding_id, &w.buy_id)
+        .await
+        .unwrap();
+    let deleted = portfolio::delete(app, who, &w.holding_id).await.unwrap();
+    assert_eq!(deleted, w.holding_id);
+    let gone = portfolio::get(app, reader, &w.holding_id).await.unwrap();
+    assert!(gone.is_none());
 }

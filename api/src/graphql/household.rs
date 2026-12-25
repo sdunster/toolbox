@@ -10,7 +10,6 @@ use anyhow::Result;
 use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
 use crate::app::{App, HasDb};
-use crate::auth::AuthInfo;
 use crate::db;
 use crate::db::prelude::*;
 use crate::household::{self, service};
@@ -1684,13 +1683,6 @@ impl From<service::enrichment::Enriched> for HouseholdEnrichmentResult {
             applied: into_all(e.applied),
             skipped: into_all(e.skipped),
         }
-    }
-}
-
-pub(super) fn caller_user_id<'a>(ctx: &'a Context<'_>) -> Option<&'a str> {
-    match ctx.data_opt::<AuthInfo>() {
-        Some(AuthInfo::User { id, .. }) => Some(id.as_str()),
-        _ => None,
     }
 }
 

@@ -35,9 +35,8 @@ local setup, and `SCHEMA.md` for the data model.
   connection can't get; one that reads takes an `Actor`, and so do the PDF and tax-workbook
   downloads, since all they write is a rendering. Lists take a `page::PageRequest` and return a
   `page::Page`. An operation for someone with no credential (the submit form's code,
-  `publicInstances`) takes no caller and says so. All of finance and support works
-  this way, and household except receipts, provisional transactions and investments, which are still
-  to move, as are accounts.
+  `publicInstances`) takes no caller and says so. All of finance, support and
+  household works this way; accounts are still to move.
 - **Worker jobs: one queue, one worker (`api/src/queue.rs`, `bin/worker`).** The worker Lambda
   (`toolbox-worker`, formerly the inbound-mail Lambda) does everything in the background. It
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS
@@ -834,9 +833,8 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     in the repo — tests use synthetic fixtures.
   - The pure rules live in `household/`, the operations in `household/service/` (which
     authorise the caller, load the rows, call the rules and write), and
-    `graphql/household.rs` has only the GraphQL types and their conversions, so
-    `query.rs`/`mutations.rs` stay thin wrappers. Receipts, provisional transactions and
-    investments still have their operations in `graphql/household_*.rs`.
+    `graphql/household.rs` and `graphql/household_*.rs` have only the GraphQL types and
+    their conversions, so `query.rs`/`mutations.rs` stay thin wrappers.
   - **FX rates (`household/fx.rs`, `{prefix}_household_fx_rate`): AUD/USD only, per instance,
     from the RBA.** Some accounts are USD while reporting is AUD, so a household instance holds
     historical daily rates, loaded deterministically from the Reserve Bank's table F11.1 CSV
@@ -1094,12 +1092,12 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     `uncategorisedSpendCents`, `unconverted` and `needsReviewCount` say how much of the period
     the totals don't yet rest on, and the MCP tool tells the client to pass that on. Nothing is
     stored: it is derived on every read, so it moves as enrichment does.
-  - **Receipts (`household/receipt.rs`, `graphql/household_receipts.rs`,
+  - **Receipts (`household/receipt.rs`, `household/service/receipts.rs`,
     `mcp/household_receipts.rs`, `{prefix}_household_receipt`): the evidence for a
     transaction.** A receipt is a file, what it says, or both, attached to any live
     transaction — imported or provisional — at most `db::MAX_HOUSEHOLD_RECEIPTS` each. A
     file is a PDF, an image, or an emailed receipt as text, HTML or the message itself
-    (`receipt::CONTENT_TYPES`, checked by the resolvers, not only the MCP tools); HTML is
+    (`receipt::CONTENT_TYPES`, checked by the service, not only the MCP tools); HTML is
     only ever a download, never rendered in the app. **A PDF or an image can be shown in
     a browser tab**: `householdReceiptFile.viewUrl` is a second presigned link, served
     `Content-Disposition: inline` with the stored content type, and `null` for every other
@@ -1166,7 +1164,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       a match is joined to its receipt for that, so nothing needs rewriting when a receipt
       moves — and a line of a removed receipt, or one numbered past its receipt's
       `item_count` (a replace is not one transaction), is left out.
-  - **Provisional transactions (`household/provisional.rs`, `graphql/household_provisional.rs`,
+  - **Provisional transactions (`household/provisional.rs`, `household/service/provisional.rs`,
     `mcp/household_provisional.rs`): a purchase entered from its receipt before the bank's
     export has it.** `createHouseholdProvisionalTransaction` writes a row of `household_txn`
     like any other, so enrichment, a split, a spread, receipts, the review queue and every
@@ -1272,7 +1270,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     reminder is a scheduled agent calling the tool**, not a Toolbox job (see the worker-jobs
     rule: no scheduled tick).
 
-  - **Investments (`household/portfolio.rs`, `graphql/household_portfolio.rs`,
+  - **Investments (`household/portfolio.rs`, `household/service/portfolio.rs`,
     `mcp/household_portfolio.rs`, `{prefix}_household_holding`): shares and funds, per person or
     joint.** A holding is one security with one set of owners (one person, or several in equal
     shares); the same security owned differently is another holding. **What is stored is what

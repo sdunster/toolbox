@@ -35,10 +35,10 @@ use super::household::{
     HouseholdTransaction, HouseholdTransferSuggestions, id_strings, into_all,
 };
 use super::household_portfolio::{
-    self as hpf, HouseholdHoldingInfo, HouseholdInvestmentTaxYear, HouseholdPortfolio,
+    HouseholdHoldingInfo, HouseholdInvestmentTaxYear, HouseholdPortfolio,
 };
 use super::household_receipts::{
-    self as hr, HouseholdReceipt, HouseholdReceiptFile, HouseholdReceiptItemMatches,
+    HouseholdReceipt, HouseholdReceiptCount, HouseholdReceiptFile, HouseholdReceiptItemMatches,
 };
 use super::pagination::connection;
 use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
@@ -3662,12 +3662,14 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         person_id: Option<ID>,
     ) -> Result<HouseholdPortfolio> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hpf::portfolio(
+        Ok(household::portfolio::overview(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
             person_id.as_ref().map(|p| p.as_str()),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// One holding. `null` when it's missing or not yours.
@@ -3678,7 +3680,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         id: ID,
     ) -> Result<Option<HouseholdHoldingInfo>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hpf::holding(ctx, &**app, id.as_str()).await
+        Ok(household::portfolio::get(&**app, actor(ctx), id.as_str())
+            .await?
+            .map(Into::into))
     }
 
     /// Capital gains and dividends for one Australian financial year
@@ -3694,13 +3698,15 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         person_id: Option<ID>,
     ) -> Result<HouseholdInvestmentTaxYear> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hpf::tax_year(
+        Ok(household::portfolio::tax_year(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
             financial_year,
             person_id.as_ref().map(|p| p.as_str()),
         )
-        .await
+        .await?
+        .into())
     }
 
     /// A household instance's rules, in the order they run. Member; refuses
@@ -3943,7 +3949,15 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         txn_ids: Vec<ID>,
     ) -> Result<Vec<HouseholdReceipt>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hr::receipts(&**app, instance_id.as_str(), &txn_ids).await
+        Ok(into_all(
+            household::receipts::list(
+                &**app,
+                actor(ctx),
+                instance_id.as_str(),
+                &id_strings(txn_ids),
+            )
+            .await?,
+        ))
     }
 
     /// Every transaction of the instance that has a receipt, with how many
@@ -3954,9 +3968,11 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         &self,
         ctx: &Context<'_>,
         instance_id: ID,
-    ) -> Result<Vec<hr::HouseholdReceiptCount>> {
+    ) -> Result<Vec<HouseholdReceiptCount>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hr::receipt_counts(&**app, instance_id.as_str()).await
+        Ok(into_all(
+            household::receipts::counts(&**app, actor(ctx), instance_id.as_str()).await?,
+        ))
     }
 
     /// One receipt with its item list. `NOT_FOUND` for a receipt that's
@@ -3969,7 +3985,14 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         receipt_id: ID,
     ) -> Result<HouseholdReceipt> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hr::receipt(&**app, instance_id.as_str(), receipt_id.as_str()).await
+        Ok(household::receipts::get(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            receipt_id.as_str(),
+        )
+        .await?
+        .into())
     }
 
     /// A short-lived download link for a receipt's file and, with `inline`,
@@ -3985,7 +4008,15 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         #[graphql(default = false)] inline: bool,
     ) -> Result<HouseholdReceiptFile> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hr::receipt_file(&**app, instance_id.as_str(), receipt_id.as_str(), inline).await
+        Ok(household::receipts::file(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            receipt_id.as_str(),
+            inline,
+        )
+        .await?
+        .into())
     }
 
     /// Provisional transactions still waiting for their bank transaction
@@ -4000,7 +4031,9 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         instance_id: ID,
     ) -> Result<Vec<super::household_provisional::HouseholdProvisionalItem>> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        super::household_provisional::list(&**app, instance_id.as_str()).await
+        Ok(into_all(
+            household::provisional::list(&**app, actor(ctx), instance_id.as_str()).await?,
+        ))
     }
 
     /// Search the lines of every attached receipt by name: a line matches
@@ -4019,15 +4052,17 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> QueryRoot<A> {
         limit: Option<i32>,
     ) -> Result<HouseholdReceiptItemMatches> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        hr::search_items(
+        Ok(household::receipts::search_items(
             &**app,
+            actor(ctx),
             instance_id.as_str(),
             &query,
             from.as_deref(),
             to.as_deref(),
             limit,
         )
-        .await
+        .await?
+        .into())
     }
 
     /// Every change to one transaction's enrichment, newest first. Any

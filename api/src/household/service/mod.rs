@@ -31,8 +31,11 @@
 //!   [`review`]: what still waits for a person. [`rules`]: values set by code.
 //! - [`links`]: transfers, refunds, splits, finance records and exact AUD
 //!   amounts.
-//! - [`provisional`]: purchases entered before the bank's export has them.
+//! - [`receipts`]: the evidence for a transaction, and splitting one by the
+//!   lines on it. [`provisional`]: purchases entered before the bank's export
+//!   has them.
 //! - [`spending`]: the summary and the lines behind it. [`fx`]: exchange rates.
+//! - [`portfolio`]: shares and funds, and what they gained.
 
 pub mod accounts;
 pub mod balances;
@@ -43,7 +46,9 @@ pub mod imports;
 pub mod links;
 pub mod merchants;
 pub mod people;
+pub mod portfolio;
 pub mod provisional;
+pub mod receipts;
 pub mod review;
 pub mod rules;
 pub mod spending;
@@ -64,10 +69,7 @@ fn one<T>(rows: Vec<Option<T>>) -> Option<T> {
 /// Fetch a household instance: `NOT_FOUND` when it's missing or deleted, a
 /// plain validation error for another kind. Says nothing about the caller:
 /// check them first.
-pub(crate) async fn household_instance(
-    app: &(impl HasDb + Sync),
-    instance_id: &str,
-) -> Result<db::Instance> {
+async fn household_instance(app: &(impl HasDb + Sync), instance_id: &str) -> Result<db::Instance> {
     let instance = one(app.db().get_instances(&[instance_id]).await?)
         .filter(|i| !i.deleted)
         .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
@@ -76,7 +78,7 @@ pub(crate) async fn household_instance(
 }
 
 /// An account of `instance_id`, refused (`NOT_FOUND`) if it's another's.
-pub(crate) async fn instance_account(
+async fn instance_account(
     app: &(impl HasDb + Sync),
     instance_id: &str,
     account_id: &str,
@@ -88,7 +90,7 @@ pub(crate) async fn instance_account(
 
 /// A transaction of `instance`, `NOT_FOUND` when it's missing or another
 /// instance's. It may be a superseded one: check that where it matters.
-pub(crate) async fn instance_txn(
+async fn instance_txn(
     app: &(impl HasDb + Sync),
     instance: &db::Instance,
     id: &str,
@@ -99,7 +101,7 @@ pub(crate) async fn instance_txn(
 }
 
 /// A confidence, 0 to 100.
-pub(crate) fn checked_confidence(confidence: i32) -> Result<u8> {
+fn checked_confidence(confidence: i32) -> Result<u8> {
     if !(0..=100).contains(&confidence) {
         return Err(anyhow!("confidence must be 0 to 100"));
     }

@@ -1,19 +1,12 @@
-//! Resolver bodies for provisional household transactions — see CLAUDE.md's
-//! "Provisional transactions" entry and `household::provisional` for the
-//! rules. `query.rs`/`mutations.rs` hold only thin wrappers.
+//! GraphQL types for provisional household transactions (see CLAUDE.md's
+//! "Provisional transactions" entry), and their conversions from and to
+//! `household::service::provisional`, which holds the operations.
 
-use anyhow::{Result, anyhow};
-use async_graphql::{Context, ID, InputObject, SimpleObject};
+use async_graphql::{ID, InputObject, SimpleObject};
 
-use crate::app::{App, HasDb};
-use crate::db::{self, prelude::*};
-use crate::error::ApiError;
-use crate::finance;
-use crate::household::{enrich, provisional, service};
+use crate::household::service::provisional;
 
-use super::household::{
-    self as hh, HouseholdEnrichmentField, HouseholdEnrichmentInput, HouseholdTransaction,
-};
+use super::household::{HouseholdEnrichmentField, HouseholdTransaction, into_all};
 
 /// A purchase entered from its receipt.
 #[derive(InputObject, Clone, Debug)]
@@ -39,6 +32,19 @@ pub struct HouseholdProvisionalInput {
     pub source_ref: Option<String>,
 }
 
+impl From<HouseholdProvisionalInput> for provisional::ProvisionalInput {
+    fn from(i: HouseholdProvisionalInput) -> Self {
+        Self {
+            account_id: i.account_id.map(|a| a.0),
+            date: i.date,
+            amount_cents: i.amount_cents,
+            currency: i.currency,
+            description: i.description,
+            source_ref: i.source_ref,
+        }
+    }
+}
+
 /// What `updateHouseholdProvisionalTransaction` corrects: only what is
 /// passed changes. The `sourceRef` can't — it is the idempotency key the
 /// row was entered under.
@@ -54,6 +60,18 @@ pub struct HouseholdProvisionalUpdateInput {
     /// row's own, even when the account changes.
     pub currency: Option<String>,
     pub description: Option<String>,
+}
+
+impl From<HouseholdProvisionalUpdateInput> for provisional::ProvisionalUpdate {
+    fn from(i: HouseholdProvisionalUpdateInput) -> Self {
+        Self {
+            account_id: i.account_id.map(|a| a.0),
+            date: i.date,
+            amount_cents: i.amount_cents,
+            currency: i.currency,
+            description: i.description,
+        }
+    }
 }
 
 /// `createHouseholdProvisionalTransaction`'s result.
@@ -74,6 +92,17 @@ pub struct HouseholdProvisionalCreateResult {
     pub candidates: Vec<HouseholdTransaction>,
 }
 
+impl From<provisional::Created> for HouseholdProvisionalCreateResult {
+    fn from(c: provisional::Created) -> Self {
+        Self {
+            transaction: c.transaction.map(Into::into),
+            created: c.created,
+            already_exists: c.already_exists,
+            candidates: into_all(c.candidates),
+        }
+    }
+}
+
 /// An open provisional transaction and where it stands.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdProvisionalItem {
@@ -89,6 +118,16 @@ pub struct HouseholdProvisionalItem {
     pub candidates: Vec<HouseholdTransaction>,
 }
 
+impl From<provisional::Waiting> for HouseholdProvisionalItem {
+    fn from(w: provisional::Waiting) -> Self {
+        Self {
+            transaction: w.transaction.into(),
+            stale: w.stale,
+            candidates: into_all(w.candidates),
+        }
+    }
+}
+
 /// A provisional transaction and the imported one it could be matched to.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdProvisionalSuggestion {
@@ -97,8 +136,8 @@ pub struct HouseholdProvisionalSuggestion {
     pub days_apart: i32,
 }
 
-impl From<service::provisional::Suggestion> for HouseholdProvisionalSuggestion {
-    fn from(s: service::provisional::Suggestion) -> Self {
+impl From<provisional::Suggestion> for HouseholdProvisionalSuggestion {
+    fn from(s: provisional::Suggestion) -> Self {
         Self {
             provisional: s.provisional.into(),
             transaction: s.transaction.into(),
@@ -132,465 +171,17 @@ pub struct HouseholdProvisionalMatchResult {
     pub receipts_moved: i32,
 }
 
-fn conflict() -> anyhow::Error {
-    ApiError::conflict("The transactions changed while matching them — try again").into()
-}
-
-/// `householdProvisionalTransactions`: every open one, oldest first.
-pub async fn list<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<HouseholdProvisionalItem>> {
-    let instance = service::household_instance(app, instance_id).await?;
-    let waiting = service::provisional::waiting(app, &instance, None).await?;
-    let open: Vec<db::HouseholdTxn> = waiting.iter().map(|(t, _)| t.clone()).collect();
-    let bank = service::provisional::bank_txns_near(app, &instance.id, &open).await?;
-    Ok(waiting
-        .into_iter()
-        .map(|(t, stale)| HouseholdProvisionalItem {
-            candidates: provisional::candidates(&t, &bank)
-                .into_iter()
-                .map(|i| bank[i].clone().into())
-                .collect(),
-            transaction: t.into(),
-            stale,
-        })
-        .collect())
-}
-
-/// The transaction a manual reservation key points at, if it is taken.
-async fn reserved<A: App + HasDb + Sync>(
-    app: &A,
-    instance: &db::Instance,
-    key: &str,
-) -> Result<Option<db::HouseholdTxn>> {
-    let Some(txn_id) = app
-        .db()
-        .get_household_import_keys(&[key])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .and_then(|k| k.txn_id)
-    else {
-        return Ok(None);
-    };
-    Ok(Some(service::instance_txn(app, instance, &txn_id).await?))
-}
-
-/// `createHouseholdProvisionalTransaction`.
-pub async fn create<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    input: &HouseholdProvisionalInput,
-    enrichment: Option<&HouseholdEnrichmentInput>,
-    confidence: Option<i32>,
-    create_anyway: bool,
-) -> Result<HouseholdProvisionalCreateResult> {
-    let instance = service::household_instance(app, instance_id).await?;
-    let account = match &input.account_id {
-        Some(a) => Some(service::instance_account(app, &instance.id, a.as_str()).await?),
-        None => None,
-    };
-    let user_id = hh::caller_user_id(ctx);
-    let mut txn = provisional::build(
-        &crate::dynamodb::new_id(),
-        &instance.id,
-        account.as_ref(),
-        &provisional::RawProvisional {
-            date: &input.date,
-            amount_cents: input.amount_cents,
-            currency: input.currency.as_deref(),
-            description: &input.description,
-            source_ref: input.source_ref.as_deref(),
-        },
-        user_id,
-        crate::clock::now_sec(),
-        &finance::today_utc(),
-    )
-    .map_err(|e| anyhow!(e))?;
-
-    // What it means, as its creator proposes — checked before anything is
-    // written, and part of the row from the start (no history row: it was
-    // born that way, like a rule's values at import).
-    if let Some(values) = enrichment {
-        let confidence = match confidence {
-            Some(c) => service::checked_confidence(c)?,
-            None => return Err(anyhow!("confidence is required with enrichment")),
-        };
-        let mut patch = service::enrichment::raw_patch(&values.clone().into())
-            .and_then(|raw| enrich::validate_patch(&raw))
-            .map_err(|e| anyhow!(e))?;
-        patch
-            .resolve_spread(&txn.posted_date)
-            .map_err(|e| anyhow!(e))?;
-        service::enrichment::check_patch_refs(app, &instance, &[&patch]).await?;
-        txn.enrichment = enrich::apply_proposal(&txn.enrichment, &patch, confidence).enrichment;
-    }
-
-    let existing = |t: db::HouseholdTxn| HouseholdProvisionalCreateResult {
-        transaction: Some(t.into()),
-        created: false,
-        already_exists: true,
-        candidates: Vec::new(),
-    };
-    let key = txn.key_id();
-    if let Some(t) = reserved(app, &instance, &key).await? {
-        return Ok(existing(t));
-    }
-    let bank =
-        service::provisional::bank_txns_near(app, &instance.id, std::slice::from_ref(&txn)).await?;
-    let candidates: Vec<HouseholdTransaction> = provisional::candidates(&txn, &bank)
-        .into_iter()
-        .map(|i| bank[i].clone().into())
-        .collect();
-    if !candidates.is_empty() && !create_anyway {
-        return Ok(HouseholdProvisionalCreateResult {
-            transaction: None,
-            created: false,
-            already_exists: false,
-            candidates,
-        });
-    }
-    if !app
-        .db()
-        .insert_household_txns(std::slice::from_ref(&txn))
-        .await?
-    {
-        // Somebody entered the same source a moment ago.
-        return match reserved(app, &instance, &key).await? {
-            Some(t) => Ok(existing(t)),
-            None => Err(conflict()),
-        };
-    }
-    Ok(HouseholdProvisionalCreateResult {
-        transaction: Some(txn.into()),
-        created: true,
-        already_exists: false,
-        candidates,
-    })
-}
-
-/// A manual transaction of the instance, `NOT_FOUND` otherwise.
-async fn manual_txn<A: App + HasDb + Sync>(
-    app: &A,
-    instance: &db::Instance,
-    id: &str,
-) -> Result<db::HouseholdTxn> {
-    let txn = service::instance_txn(app, instance, id).await?;
-    if txn.manual.is_none() {
-        return Err(anyhow!(
-            "{id} is an imported transaction, not a provisional one"
-        ));
-    }
-    Ok(txn)
-}
-
-/// `voidHouseholdProvisionalTransaction`: give up on one. Its receipts stay
-/// with it; nothing is deleted.
-pub async fn void<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    txn_id: &str,
-    reason: Option<&str>,
-) -> Result<HouseholdTransaction> {
-    let instance = service::household_instance(app, instance_id).await?;
-    let reason = provisional::validate_void_reason(reason).map_err(|e| anyhow!(e))?;
-    let txn = manual_txn(app, &instance, txn_id).await?;
-    let m = txn.manual.as_ref().expect("checked manual");
-    if m.voided_at.is_some() {
-        return Ok(txn.into());
-    }
-    if let Some(bank) = &m.matched_txn_id {
-        return Err(anyhow!(
-            "provisional transaction {txn_id} was matched to {bank}: unmatch it first"
-        ));
-    }
-    if !app
-        .db()
-        .void_household_provisional(&txn.id, crate::clock::now_sec(), reason.as_deref())
-        .await?
-    {
-        return Err(conflict());
-    }
-    Ok(manual_txn(app, &instance, txn_id).await?.into())
-}
-
-/// `updateHouseholdProvisionalTransaction`: correct an open provisional
-/// transaction in place — a wrong currency, amount, date, description or
-/// account — instead of voiding it and entering it again (a void is
-/// permanent and keeps the `sourceRef`, so the purchase couldn't be
-/// re-entered under it). Refused for an imported, matched or voided one.
-/// The row's enrichment values, receipts and identity are untouched; one
-/// versioned write also appends an `EDIT` history row.
-pub async fn update<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    txn_id: &str,
-    input: &HouseholdProvisionalUpdateInput,
-) -> Result<HouseholdTransaction> {
-    let instance = service::household_instance(app, instance_id).await?;
-    let changes = provisional::ProvisionalEdit {
-        date: input.date.as_deref(),
-        amount_cents: input.amount_cents,
-        currency: input.currency.as_deref(),
-        description: input.description.as_deref(),
-    };
-    if changes.is_empty() && input.account_id.is_none() {
-        return Err(anyhow!(
-            "nothing to change: give a date, amountCents, currency, description or accountId"
-        ));
-    }
-    let user_id = hh::caller_user_id(ctx);
-    for _ in 0..3 {
-        let current = manual_txn(app, &instance, txn_id).await?;
-        let account_id = match &input.account_id {
-            Some(a) => Some(a.to_string()),
-            None => current.account_id.clone(),
-        };
-        let account = match &account_id {
-            Some(a) => Some(service::instance_account(app, &instance.id, a).await?),
-            None => None,
-        };
-        let (next, changed) =
-            provisional::edit(&current, account.as_ref(), &changes, &finance::today_utc())
-                .map_err(|e| anyhow!(e))?;
-        let same = next.posted_date == current.posted_date
-            && next.amount_cents == current.amount_cents
-            && next.currency == current.currency
-            && next.raw_description == current.raw_description
-            && next.account_id == current.account_id;
-        if same {
-            return Ok(current.into());
-        }
-        let write = db::ProvisionalEditWrite {
-            expected_version: current.enrichment_version,
-            event: db::HouseholdEnrichmentEvent {
-                id: crate::dynamodb::new_id(),
-                instance_id: instance.id.clone(),
-                txn_id: current.id.clone(),
-                created_at: crate::clock::now_sec(),
-                actor_user_id: user_id.map(str::to_string),
-                action: db::EnrichmentAction::Edit,
-                source: db::EnrichmentSource::Llm,
-                confidence: None,
-                fields: changed.iter().map(|f| f.as_str().to_string()).collect(),
-                after: next.enrichment.clone(),
-            },
-            txn: next,
-        };
-        if app.db().update_household_provisional(&write).await? {
-            return Ok(manual_txn(app, &instance, txn_id).await?.into());
+impl From<provisional::Matched> for HouseholdProvisionalMatchResult {
+    fn from(m: provisional::Matched) -> Self {
+        Self {
+            transaction: m.transaction.into(),
+            provisional: m.provisional.into(),
+            changed: m.changed,
+            taken: into_all(m.taken),
+            kept: into_all(m.kept),
+            splits_scaled: m.splits_scaled,
+            splits_dropped: m.splits_dropped,
+            receipts_moved: m.receipts_moved as i32,
         }
     }
-    Err(conflict())
-}
-
-fn fields(v: Vec<enrich::Field>) -> Vec<HouseholdEnrichmentField> {
-    v.into_iter().map(Into::into).collect()
-}
-
-/// `matchHouseholdProvisionalTransaction`.
-pub async fn match_txn<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    provisional_txn_id: &str,
-    txn_id: &str,
-    confidence: i32,
-    allow_amount_difference: bool,
-) -> Result<HouseholdProvisionalMatchResult> {
-    let instance = service::household_instance(app, instance_id).await?;
-    let confidence = service::checked_confidence(confidence)?;
-    let user_id = hh::caller_user_id(ctx);
-    for _ in 0..3 {
-        let prov = manual_txn(app, &instance, provisional_txn_id).await?;
-        let bank = service::instance_txn(app, &instance, txn_id).await?;
-        let already = prov
-            .manual
-            .as_ref()
-            .and_then(|m| m.matched_txn_id.as_deref())
-            == Some(bank.id.as_str());
-        if already {
-            return Ok(HouseholdProvisionalMatchResult {
-                transaction: bank.into(),
-                provisional: prov.into(),
-                changed: false,
-                taken: Vec::new(),
-                kept: Vec::new(),
-                splits_scaled: false,
-                splits_dropped: false,
-                receipts_moved: 0,
-            });
-        }
-        provisional::check_pair(&prov, &bank, allow_amount_difference).map_err(|e| anyhow!(e))?;
-        let receipts = app.db().list_household_receipts_by_txn(&prov.id).await?;
-        let live =
-            |rs: &[db::HouseholdReceipt]| rs.iter().filter(|r| r.removed_at.is_none()).count();
-        let there = app.db().list_household_receipts_by_txn(&bank.id).await?;
-        if live(&receipts) + live(&there) > db::MAX_HOUSEHOLD_RECEIPTS {
-            return Err(anyhow!(
-                "together they have more than {} receipts: remove one first",
-                db::MAX_HOUSEHOLD_RECEIPTS
-            ));
-        }
-        let merged = provisional::merge(&prov, &bank, confidence);
-        let now = crate::clock::now_sec();
-        let write = db::ProvisionalMatchWrite {
-            bank: db::TxnEnrichmentWrite {
-                txn_id: bank.id.clone(),
-                expected_version: bank.enrichment_version,
-                enrichment: merged.enrichment.clone(),
-                event: db::HouseholdEnrichmentEvent {
-                    id: crate::dynamodb::new_id(),
-                    instance_id: instance.id.clone(),
-                    txn_id: bank.id.clone(),
-                    created_at: now,
-                    actor_user_id: user_id.map(str::to_string),
-                    action: db::EnrichmentAction::Match,
-                    source: db::EnrichmentSource::Llm,
-                    confidence: Some(confidence),
-                    fields: merged
-                        .taken
-                        .iter()
-                        .map(|f| f.as_str().to_string())
-                        .collect(),
-                    after: merged.enrichment.clone(),
-                },
-            },
-            matched: Some(db::ProvisionalMatch {
-                provisional_txn_id: prov.id.clone(),
-                confidence,
-                matched_at: now,
-                matched_by_user_id: user_id.map(str::to_string),
-                before: bank.enrichment.clone(),
-            }),
-            provisional_txn_id: prov.id.clone(),
-            provisional_posted_key: prov.posted_key.clone(),
-            at: now,
-            receipt_ids: receipts.iter().map(|r| r.id.clone()).collect(),
-        };
-        if !app.db().match_household_provisional(&write).await? {
-            continue;
-        }
-        return Ok(HouseholdProvisionalMatchResult {
-            transaction: service::instance_txn(app, &instance, txn_id).await?.into(),
-            provisional: service::instance_txn(app, &instance, provisional_txn_id)
-                .await?
-                .into(),
-            changed: true,
-            taken: fields(merged.taken),
-            kept: fields(merged.kept),
-            splits_scaled: merged.splits_scaled,
-            splits_dropped: merged.splits_dropped,
-            receipts_moved: write.receipt_ids.len() as i32,
-        });
-    }
-    Err(conflict())
-}
-
-/// `unmatchHouseholdProvisionalTransaction`: a person's decision that the
-/// two aren't the same purchase after all. The imported transaction's
-/// enrichment goes back to what it was before the match (anything set on
-/// it since is lost with it — the provisional one still has its own
-/// values), the provisional one is open again, and the receipts that came
-/// with it return to it.
-pub async fn unmatch<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    provisional_txn_id: &str,
-) -> Result<HouseholdProvisionalMatchResult> {
-    let instance = service::household_instance(app, instance_id).await?;
-    let user_id = hh::caller_user_id(ctx);
-    for _ in 0..3 {
-        let prov = manual_txn(app, &instance, provisional_txn_id).await?;
-        let Some(bank_id) = prov.manual.as_ref().and_then(|m| m.matched_txn_id.clone()) else {
-            return Err(anyhow!(
-                "provisional transaction {provisional_txn_id} isn't matched to anything"
-            ));
-        };
-        let bank = service::instance_txn(app, &instance, &bank_id).await?;
-        let Some(record) = bank
-            .matched
-            .as_ref()
-            .filter(|m| m.provisional_txn_id == prov.id)
-        else {
-            return Err(conflict());
-        };
-        let e = &bank.enrichment;
-        if e.transfer_txn_id.is_some()
-            || e.refund_of_txn_id.is_some()
-            || !e.refunded_by_txn_ids.is_empty()
-        {
-            return Err(anyhow!(
-                "transaction {bank_id} has been linked to another since the match: unlink it first"
-            ));
-        }
-        let mut restored = record.before.clone();
-        restored.follow_up = e.follow_up.clone();
-        let changed: Vec<enrich::Field> = enrich::Field::ALL
-            .into_iter()
-            .filter(|f| {
-                let mut a = db::TxnEnrichment::default();
-                let mut b = db::TxnEnrichment::default();
-                provisional::copy_field(&mut a, e, *f);
-                provisional::copy_field(&mut b, &restored, *f);
-                a != b
-            })
-            .collect();
-        let now = crate::clock::now_sec();
-        let receipt_ids: Vec<String> = app
-            .db()
-            .list_household_receipts_by_txn(&bank.id)
-            .await?
-            .into_iter()
-            .filter(|r| r.origin_txn_id.as_deref() == Some(prov.id.as_str()))
-            .map(|r| r.id)
-            .collect();
-        let write = db::ProvisionalMatchWrite {
-            bank: db::TxnEnrichmentWrite {
-                txn_id: bank.id.clone(),
-                expected_version: bank.enrichment_version,
-                enrichment: restored.clone(),
-                event: db::HouseholdEnrichmentEvent {
-                    id: crate::dynamodb::new_id(),
-                    instance_id: instance.id.clone(),
-                    txn_id: bank.id.clone(),
-                    created_at: now,
-                    actor_user_id: user_id.map(str::to_string),
-                    action: db::EnrichmentAction::Unmatch,
-                    source: db::EnrichmentSource::Human,
-                    confidence: None,
-                    fields: changed.iter().map(|f| f.as_str().to_string()).collect(),
-                    after: restored,
-                },
-            },
-            matched: None,
-            provisional_txn_id: prov.id.clone(),
-            provisional_posted_key: prov.posted_key.clone(),
-            at: now,
-            receipt_ids,
-        };
-        if !app.db().unmatch_household_provisional(&write).await? {
-            continue;
-        }
-        return Ok(HouseholdProvisionalMatchResult {
-            transaction: service::instance_txn(app, &instance, &bank_id)
-                .await?
-                .into(),
-            provisional: service::instance_txn(app, &instance, provisional_txn_id)
-                .await?
-                .into(),
-            changed: true,
-            taken: fields(changed),
-            kept: Vec::new(),
-            splits_scaled: false,
-            splits_dropped: false,
-            receipts_moved: write.receipt_ids.len() as i32,
-        });
-    }
-    Err(conflict())
 }

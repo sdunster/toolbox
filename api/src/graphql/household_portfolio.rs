@@ -1,28 +1,14 @@
-//! GraphQL types and resolver bodies for a household's investments: holdings,
-//! their history, and what `household::portfolio` derives from it. Same guards
-//! as the rest of the household API (see `household::service`).
+//! GraphQL types for a household's investments (see CLAUDE.md's
+//! "Investments" entry), and their conversions from and to
+//! `household::service::portfolio`, which holds the operations.
 
-use std::collections::{BTreeMap, HashMap};
+use async_graphql::{Enum, ID, InputObject, SimpleObject};
 
-use anyhow::{Result, anyhow};
-use async_graphql::{Context, Enum, ID, InputObject, SimpleObject};
+use crate::db::{self, HoldingEventDetail as Detail};
+use crate::household::portfolio::{self as pf, EventKind};
+use crate::household::service::portfolio;
 
-use crate::app::{App, HasDb, HasStorage};
-use crate::db::{self, HoldingEventDetail as Detail, HouseholdHolding, prelude::*};
-use crate::error::ApiError;
-use crate::finance::{self, tax_year::FinancialYear};
-use crate::household::portfolio::{self as pf, EventKind, Timeline};
-use crate::household::service::household_instance;
-use crate::household::{fx, portfolio_workbook as workbook};
-use crate::storage::Handler as _;
-
-use super::auth::actor;
-use super::household::caller_user_id;
-
-/// Most entries one call may add.
-const MAX_NEW_EVENTS: usize = 50;
-/// Most holdings one call may write (one transaction).
-const MAX_WRITES: usize = 100;
+use super::household::{id_strings, into_all};
 
 /// What an entry in a holding's history records.
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
@@ -71,6 +57,19 @@ pub struct HouseholdHoldingInput {
     pub notes: Option<String>,
 }
 
+impl From<HouseholdHoldingInput> for portfolio::HoldingInput {
+    fn from(h: HouseholdHoldingInput) -> Self {
+        Self {
+            symbol: h.symbol,
+            name: h.name,
+            currency: h.currency,
+            owner_person_ids: id_strings(h.owner_person_ids),
+            account_id: h.account_id.map(|a| a.0),
+            notes: h.notes,
+        }
+    }
+}
+
 #[derive(InputObject, Clone, Debug)]
 pub struct HouseholdParcelInput {
     /// The `BUY` entry that made the parcel.
@@ -115,39 +114,30 @@ pub struct HouseholdHoldingEventInput {
     pub note: Option<String>,
 }
 
-impl HouseholdHoldingEventInput {
-    fn raw(&self) -> Result<pf::EventInput> {
-        let whole = |n: Option<i32>, what: &str| {
-            n.map(|n| u32::try_from(n).map_err(|_| anyhow!("{what} can't be negative")))
-                .transpose()
-        };
-        Ok(pf::EventInput {
-            kind: Some(self.kind.into()),
-            date: self.date.clone(),
-            units: self.units.clone(),
-            unit_price: self.unit_price.clone(),
-            amount_cents: self.amount_cents,
-            fees_cents: self.fees_cents,
-            parcels: self
+impl From<HouseholdHoldingEventInput> for portfolio::EventInput {
+    fn from(e: HouseholdHoldingEventInput) -> Self {
+        Self {
+            kind: e.kind.into(),
+            date: e.date,
+            units: e.units,
+            unit_price: e.unit_price,
+            amount_cents: e.amount_cents,
+            fees_cents: e.fees_cents,
+            parcels: e
                 .parcels
-                .iter()
+                .into_iter()
                 .flatten()
-                .map(|p| (p.buy_event_id.to_string(), p.units.clone()))
+                .map(|p| (p.buy_event_id.0, p.units))
                 .collect(),
-            new_units: whole(self.new_units, "newUnits")?,
-            old_units: whole(self.old_units, "oldUnits")?,
-            person_ids: self
-                .person_ids
-                .iter()
-                .flatten()
-                .map(|p| p.to_string())
-                .collect(),
-            franked_cents: self.franked_cents,
-            franking_credit_cents: self.franking_credit_cents,
-            tax_withheld_cents: self.tax_withheld_cents,
-            fx_rate: self.fx_rate.clone(),
-            note: self.note.clone(),
-        })
+            new_units: e.new_units,
+            old_units: e.old_units,
+            person_ids: id_strings(e.person_ids.unwrap_or_default()),
+            franked_cents: e.franked_cents,
+            franking_credit_cents: e.franking_credit_cents,
+            tax_withheld_cents: e.tax_withheld_cents,
+            fx_rate: e.fx_rate,
+            note: e.note,
+        }
     }
 }
 
@@ -157,6 +147,15 @@ pub struct HouseholdNewHoldingEventInput {
     pub event: HouseholdHoldingEventInput,
 }
 
+impl From<HouseholdNewHoldingEventInput> for portfolio::NewEvent {
+    fn from(n: HouseholdNewHoldingEventInput) -> Self {
+        Self {
+            holding_id: n.holding_id.0,
+            event: n.event.into(),
+        }
+    }
+}
+
 #[derive(InputObject, Clone, Debug)]
 pub struct HouseholdPriceInput {
     pub symbol: String,
@@ -164,6 +163,16 @@ pub struct HouseholdPriceInput {
     pub date: String,
     /// In the holding's currency.
     pub unit_price: String,
+}
+
+impl From<HouseholdPriceInput> for portfolio::PriceInput {
+    fn from(p: HouseholdPriceInput) -> Self {
+        Self {
+            symbol: p.symbol,
+            date: p.date,
+            unit_price: p.unit_price,
+        }
+    }
 }
 
 /// An AUD summary of one holding or several. A market figure is `null` when
@@ -413,11 +422,68 @@ pub struct HouseholdHoldingInfo {
     pub problems: Vec<String>,
 }
 
+impl From<portfolio::ValuedHolding> for HouseholdHoldingInfo {
+    fn from(v: portfolio::ValuedHolding) -> Self {
+        let (h, p) = (v.holding, v.position);
+        let parcels = p
+            .replay
+            .parcels
+            .iter()
+            .zip(v.held_twelve_months)
+            .map(|(parcel, held)| HouseholdParcel {
+                buy_event_id: ID(parcel.buy_event_id.clone()),
+                bought: parcel.bought.clone(),
+                units: pf::format_units(parcel.units),
+                cost_base_cents: parcel.cost_cents(),
+                invested_cents: parcel.invested_cents,
+                owners: parcel
+                    .owners
+                    .iter()
+                    .zip(held)
+                    .map(|(o, held_twelve_months)| HouseholdParcelOwner {
+                        person_id: ID(o.person_id.clone()),
+                        acquired: o.acquired.clone(),
+                        cost_base_cents: o.cost_cents,
+                        held_twelve_months,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Self {
+            id: ID(h.id),
+            symbol: h.fields.symbol,
+            name: h.fields.name,
+            currency: h.fields.currency,
+            owner_person_ids: into_all(h.fields.owner_person_ids),
+            account_id: h.fields.account_id.map(ID),
+            notes: h.fields.notes,
+            units: pf::format_units(p.replay.units()),
+            unit_price: p.price_micros.map(pf::format_price),
+            price_date: h.price.map(|p| p.date),
+            figures: p.figures.into(),
+            annualised_return_bps: p.annualised_bps,
+            parcels,
+            gains: p.replay.gains.iter().map(Into::into).collect(),
+            events: h.events.iter().map(Into::into).collect(),
+            problems: p.replay.problems,
+        }
+    }
+}
+
 /// Holdings with the same owners, added together.
 #[derive(SimpleObject, Clone, Debug)]
 pub struct HouseholdPortfolioGroup {
     pub owner_person_ids: Vec<ID>,
     pub figures: HouseholdReturnFigures,
+}
+
+impl From<portfolio::OwnerGroup> for HouseholdPortfolioGroup {
+    fn from(g: portfolio::OwnerGroup) -> Self {
+        Self {
+            owner_person_ids: into_all(g.owner_person_ids),
+            figures: g.figures.into(),
+        }
+    }
 }
 
 #[derive(SimpleObject, Clone, Debug)]
@@ -428,6 +494,17 @@ pub struct HouseholdPortfolio {
     pub totals: HouseholdReturnFigures,
     /// Residency dates that contradict each other.
     pub problems: Vec<String>,
+}
+
+impl From<portfolio::Portfolio> for HouseholdPortfolio {
+    fn from(p: portfolio::Portfolio) -> Self {
+        Self {
+            holdings: into_all(p.holdings),
+            groups: into_all(p.groups),
+            totals: p.totals.into(),
+            problems: p.problems,
+        }
+    }
 }
 
 #[derive(SimpleObject, Clone, Debug)]
@@ -442,6 +519,22 @@ pub struct HouseholdDividend {
     pub tax_withheld_cents: i64,
     /// `false`: paid while a foreign resident, so not counted.
     pub counted: bool,
+}
+
+impl From<pf::DividendRow> for HouseholdDividend {
+    fn from(d: pf::DividendRow) -> Self {
+        Self {
+            holding_id: ID(d.holding_id),
+            event_id: ID(d.event_id),
+            person_id: ID(d.person_id),
+            date: d.date,
+            amount_cents: d.amount_cents,
+            franked_cents: d.franked_cents,
+            franking_credit_cents: d.franking_credit_cents,
+            tax_withheld_cents: d.tax_withheld_cents,
+            counted: d.resident,
+        }
+    }
 }
 
 /// One person's year. The five nullable figures are `null` from 2027–28,
@@ -502,622 +595,14 @@ pub struct HouseholdInvestmentTaxYear {
     pub problems: Vec<String>,
 }
 
-// ── Reading ─────────────────────────────────────────────────────────────────
-
-/// Every AUD/USD rate of the household, oldest first. Read whole: a holding
-/// can go back decades, and a decade is about 2,500 rows.
-async fn load_rates<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    holdings: &[HouseholdHolding],
-) -> Result<Vec<(String, u64)>> {
-    if holdings.iter().all(|h| h.fields.currency != "USD") {
-        return Ok(Vec::new());
-    }
-    Ok(app
-        .db()
-        .list_household_fx_rates(instance_id, fx::PAIR_AUDUSD, "1980-01-01", "9999-12-31")
-        .await?
-        .into_iter()
-        .map(|r| (r.date, r.rate_micros))
-        .collect())
-}
-
-/// Every holding of an instance, read consistently: a write's result and
-/// the version it is checked against must be the rows as they are now.
-async fn load_holdings<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-) -> Result<Vec<HouseholdHolding>> {
-    let listed = app
-        .db()
-        .list_household_holdings_by_instance(instance_id)
-        .await?;
-    let ids: Vec<&str> = listed.iter().map(|h| h.id.as_str()).collect();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(app
-        .db()
-        .get_household_holdings(&ids)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect())
-}
-
-/// [`load_holdings`], with one the index may not list yet.
-async fn load_holdings_with<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    id: &str,
-) -> Result<(Vec<HouseholdHolding>, usize)> {
-    let mut all = load_holdings(app, instance_id).await?;
-    if !all.iter().any(|h| h.id == id) {
-        all.extend(
-            app.db()
-                .get_household_holdings(&[id])
-                .await?
-                .into_iter()
-                .flatten()
-                .filter(|h| h.instance_id == instance_id),
-        );
-    }
-    let at = all
-        .iter()
-        .position(|h| h.id == id)
-        .ok_or_else(|| ApiError::not_found("HouseholdHolding", id))?;
-    Ok((all, at))
-}
-
-fn info(
-    h: &HouseholdHolding,
-    timeline: &Timeline,
-    rates: &[(String, u64)],
-) -> Result<(HouseholdHoldingInfo, pf::Figures)> {
-    let today = finance::today_utc();
-    let p = pf::position(h, timeline, rates, &today)
-        .map_err(|e| anyhow!("{}: {e}", h.fields.symbol))?;
-    let mut events = h.events.clone();
-    pf::sort_events(&mut events);
-    let parcels = p
-        .replay
-        .parcels
-        .iter()
-        .map(|parcel| {
-            Ok(HouseholdParcel {
-                buy_event_id: ID(parcel.buy_event_id.clone()),
-                bought: parcel.bought.clone(),
-                units: pf::format_units(parcel.units),
-                cost_base_cents: parcel.cost_cents(),
-                invested_cents: parcel.invested_cents,
-                owners: parcel
-                    .owners
-                    .iter()
-                    .map(|o| {
-                        Ok(HouseholdParcelOwner {
-                            person_id: ID(o.person_id.clone()),
-                            acquired: o.acquired.clone(),
-                            cost_base_cents: o.cost_cents,
-                            held_twelve_months: pf::held_twelve_months(&o.acquired, &today)
-                                .map_err(|e| anyhow!(e))?,
-                        })
-                    })
-                    .collect::<Result<_>>()?,
-            })
-        })
-        .collect::<Result<_>>()?;
-    let info = HouseholdHoldingInfo {
-        id: ID(h.id.clone()),
-        symbol: h.fields.symbol.clone(),
-        name: h.fields.name.clone(),
-        currency: h.fields.currency.clone(),
-        owner_person_ids: h.fields.owner_person_ids.iter().cloned().map(ID).collect(),
-        account_id: h.fields.account_id.clone().map(ID),
-        notes: h.fields.notes.clone(),
-        units: pf::format_units(p.replay.units()),
-        unit_price: p.price_micros.map(pf::format_price),
-        price_date: h.price.as_ref().map(|p| p.date.clone()),
-        figures: p.figures.into(),
-        annualised_return_bps: p.annualised_bps,
-        parcels,
-        gains: p.replay.gains.iter().map(Into::into).collect(),
-        events: events.iter().map(Into::into).collect(),
-        problems: p.replay.problems,
-    };
-    Ok((info, p.figures))
-}
-
-async fn people_names<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-) -> Result<HashMap<String, String>> {
-    Ok(app
-        .db()
-        .list_household_people_by_instance(instance_id)
-        .await?
-        .into_iter()
-        .map(|p| (p.id, p.fields.name))
-        .collect())
-}
-
-/// `householdPortfolio`.
-pub async fn portfolio<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    person_id: Option<&str>,
-) -> Result<HouseholdPortfolio> {
-    household_instance(app, instance_id).await?;
-    let holdings = load_holdings(app, instance_id).await?;
-    let rates = load_rates(app, instance_id, &holdings).await?;
-    let timeline = Timeline::of(&holdings);
-    let mut groups: BTreeMap<Vec<String>, pf::Figures> = BTreeMap::new();
-    let mut totals = pf::Figures::zero();
-    let mut infos = Vec::new();
-    for h in &holdings {
-        let owners = &h.fields.owner_person_ids;
-        if person_id.is_some_and(|p| !owners.iter().any(|o| o == p)) {
-            continue;
-        }
-        let (i, figures) = info(h, &timeline, &rates)?;
-        totals.add(&figures);
-        groups
-            .entry(owners.clone())
-            .or_insert_with(pf::Figures::zero)
-            .add(&figures);
-        infos.push(i);
-    }
-    infos.sort_by(|a, b| (&a.symbol, &a.owner_person_ids).cmp(&(&b.symbol, &b.owner_person_ids)));
-    let problems = timeline.problems();
-    let names = if problems.is_empty() {
-        HashMap::new()
-    } else {
-        people_names(app, instance_id).await?
-    };
-    Ok(HouseholdPortfolio {
-        holdings: infos,
-        groups: groups
-            .into_iter()
-            .map(|(owners, f)| HouseholdPortfolioGroup {
-                owner_person_ids: owners.into_iter().map(ID).collect(),
-                figures: f.into(),
-            })
-            .collect(),
-        totals: totals.into(),
-        problems: problems
-            .into_iter()
-            .map(|(p, m)| format!("{} is {m}", names.get(&p).unwrap_or(&p)))
-            .collect(),
-    })
-}
-
-/// `householdHolding`: `None` for one that's missing or not the caller's.
-pub async fn holding<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<Option<HouseholdHoldingInfo>> {
-    let user = actor(ctx).require_user()?;
-    let Some(h) = app
-        .db()
-        .get_household_holdings(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|h| user.is_member(&h.instance_id))
-    else {
-        return Ok(None);
-    };
-    household_instance(app, &h.instance_id).await?;
-    let (all, at) = load_holdings_with(app, &h.instance_id, id).await?;
-    let rates = load_rates(app, &h.instance_id, &all).await?;
-    Ok(Some(info(&all[at], &Timeline::of(&all), &rates)?.0))
-}
-
-async fn year_report<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    financial_year: i32,
-    person_id: Option<&str>,
-) -> Result<(pf::TaxYear, Vec<HouseholdHolding>, HashMap<String, String>)> {
-    household_instance(app, instance_id).await?;
-    let year = FinancialYear::new(financial_year).map_err(|e| anyhow!(e))?;
-    let names = people_names(app, instance_id).await?;
-    if let Some(p) = person_id.filter(|p| !names.contains_key(*p)) {
-        return Err(ApiError::not_found("HouseholdPerson", p).into());
-    }
-    let holdings = load_holdings(app, instance_id).await?;
-    let rates = load_rates(app, instance_id, &holdings).await?;
-    let report = pf::tax_year(&holdings, &rates, year.0, person_id).map_err(|e| anyhow!(e))?;
-    Ok((report, holdings, names))
-}
-
-/// `householdInvestmentTaxYear`.
-pub async fn tax_year<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    financial_year: i32,
-    person_id: Option<&str>,
-) -> Result<HouseholdInvestmentTaxYear> {
-    let (report, holdings, _) = year_report(app, instance_id, financial_year, person_id).await?;
-    let symbol = |id: &str| {
-        holdings
-            .iter()
-            .find(|h| h.id == id)
-            .map_or(id, |h| h.fields.symbol.as_str())
-            .to_string()
-    };
-    Ok(HouseholdInvestmentTaxYear {
-        financial_year: report.year,
-        people: report.people.into_iter().map(Into::into).collect(),
-        gains: report.gains.iter().map(Into::into).collect(),
-        dividends: report
-            .dividends
-            .into_iter()
-            .map(|d| HouseholdDividend {
-                holding_id: ID(d.holding_id),
-                event_id: ID(d.event_id),
-                person_id: ID(d.person_id),
-                date: d.date,
-                amount_cents: d.amount_cents,
-                franked_cents: d.franked_cents,
-                franking_credit_cents: d.franking_credit_cents,
-                tax_withheld_cents: d.tax_withheld_cents,
-                counted: d.resident,
-            })
-            .collect(),
-        problems: report
-            .problems
-            .into_iter()
-            .map(|(h, m)| match h {
-                Some(h) => format!("{}: {m}", symbol(&h)),
-                None => m,
-            })
-            .collect(),
-    })
-}
-
-/// `downloadHouseholdInvestmentWorkbook`.
-pub async fn download_workbook<A: App + HasDb + HasStorage + Sync>(
-    app: &A,
-    instance_id: &str,
-    financial_year: i32,
-    person_id: Option<&str>,
-) -> Result<String> {
-    let (report, holdings, names) =
-        year_report(app, instance_id, financial_year, person_id).await?;
-    let bytes = workbook::render(
-        &report,
-        &workbook::Names {
-            people: names
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect(),
-            holdings: holdings.iter().map(|h| (h.id.as_str(), h)).collect(),
-        },
-    )
-    .map_err(|e| anyhow!("Failed to build the workbook: {e}"))?;
-    let filename = workbook::filename(report.year);
-    let key = format!("exports/{instance_id}/{}/{filename}", nanoid::nanoid!());
-    app.storage()
-        .put_bytes(
-            &key,
-            &bytes,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        .await?;
-    app.storage().presign_get_download(&key, &filename).await
-}
-
-// ── Writing ─────────────────────────────────────────────────────────────────
-
-async fn validated_fields<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    input: &HouseholdHoldingInput,
-    current: Option<&HouseholdHolding>,
-    holdings: &[HouseholdHolding],
-) -> Result<db::HouseholdHoldingFields> {
-    let people: Vec<String> = people_names(app, instance_id).await?.into_keys().collect();
-    let accounts: Vec<String> = app
-        .db()
-        .list_household_accounts_by_instance(instance_id)
-        .await?
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
-    let owners: Vec<String> = input
-        .owner_person_ids
-        .iter()
-        .map(|p| p.to_string())
-        .collect();
-    pf::validate_holding(
-        &pf::HoldingInput {
-            symbol: &input.symbol,
-            name: &input.name,
-            currency: input.currency.as_deref(),
-            owner_person_ids: &owners,
-            account_id: input.account_id.as_ref().map(|a| a.as_str()),
-            notes: input.notes.as_deref(),
-        },
-        current,
-        holdings,
-        &people,
-        &accounts,
-    )
-    .map_err(|e| anyhow!(e))
-}
-
-/// Write the holdings at `changed`, refused whole unless every one's history
-/// still works out, and return them as they now stand.
-async fn save<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    mut all: Vec<HouseholdHolding>,
-    changed: &[usize],
-) -> Result<Vec<HouseholdHoldingInfo>> {
-    if changed.len() > MAX_WRITES {
-        return Err(anyhow!(
-            "at most {MAX_WRITES} holdings can be changed at once"
-        ));
-    }
-    let rates = load_rates(app, instance_id, &all).await?;
-    let timeline = Timeline::of(&all);
-    let now = crate::clock::now_sec();
-    let mut infos = Vec::new();
-    for &i in changed {
-        let h = &mut all[i];
-        h.version += 1;
-        h.updated_at = now;
-        infos.push(info(h, &timeline, &rates)?.0);
-    }
-    let rows: Vec<HouseholdHolding> = changed.iter().map(|&i| all[i].clone()).collect();
-    if !rows.is_empty() && !app.db().save_household_holdings(&rows).await? {
-        return Err(
-            ApiError::conflict("A holding changed while you were editing it — try again").into(),
-        );
-    }
-    Ok(infos)
-}
-
-/// The instance a holding is in, if the caller may see it.
-async fn instance_of<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<String> {
-    let user = actor(ctx).require_user()?;
-    let instance_id = app
-        .db()
-        .get_household_holdings(&[id])
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .filter(|h| user.is_member(&h.instance_id))
-        .ok_or_else(|| ApiError::not_found("HouseholdHolding", id))?
-        .instance_id;
-    household_instance(app, &instance_id).await?;
-    Ok(instance_id)
-}
-
-pub async fn create_holding<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    input: &HouseholdHoldingInput,
-) -> Result<HouseholdHoldingInfo> {
-    household_instance(app, instance_id).await?;
-    let mut all = load_holdings(app, instance_id).await?;
-    let fields = validated_fields(app, instance_id, input, None, &all).await?;
-    all.push(HouseholdHolding {
-        id: crate::dynamodb::new_id(),
-        instance_id: instance_id.to_string(),
-        fields,
-        events: vec![],
-        price: None,
-        version: 0,
-        created_at: crate::clock::now_sec(),
-        updated_at: 0,
-    });
-    let at = all.len() - 1;
-    Ok(save(app, instance_id, all, &[at]).await?.remove(0))
-}
-
-pub async fn update_holding<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-    input: &HouseholdHoldingInput,
-) -> Result<HouseholdHoldingInfo> {
-    let instance_id = instance_of(ctx, app, id).await?;
-    let (mut all, at) = load_holdings_with(app, &instance_id, id).await?;
-    let fields = validated_fields(app, &instance_id, input, Some(&all[at]), &all).await?;
-    if fields.symbol != all[at].fields.symbol || fields.currency != all[at].fields.currency {
-        // The price was another security's, or in another currency.
-        all[at].price = None;
-    }
-    all[at].fields = fields;
-    Ok(save(app, &instance_id, all, &[at]).await?.remove(0))
-}
-
-/// Only one with no history: entries are removed one by one, on purpose.
-pub async fn delete_holding<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    id: &str,
-) -> Result<String> {
-    let instance_id = instance_of(ctx, app, id).await?;
-    let (all, at) = load_holdings_with(app, &instance_id, id).await?;
-    if !all[at].events.is_empty() {
-        return Err(ApiError::conflict(
-            "This holding has a history, so it can't be deleted: remove its entries first",
-        )
-        .into());
-    }
-    if !app
-        .db()
-        .delete_household_holding(id, all[at].version)
-        .await?
-    {
-        return Err(ApiError::conflict("The holding changed — try again").into());
-    }
-    Ok(id.to_string())
-}
-
-/// The latest date an entry or a price may have. A day past UTC's, because
-/// an Australian morning is still yesterday there.
-fn last_day() -> Result<String> {
-    finance::add_days(&finance::today_utc(), 1).map_err(|e| anyhow!(e))
-}
-
-/// `addHouseholdHoldingEvents`: all of them or none.
-pub async fn add_events<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    instance_id: &str,
-    inputs: &[HouseholdNewHoldingEventInput],
-    allow_duplicates: bool,
-) -> Result<Vec<HouseholdHoldingInfo>> {
-    household_instance(app, instance_id).await?;
-    if inputs.is_empty() || inputs.len() > MAX_NEW_EVENTS {
-        return Err(anyhow!("give 1 to {MAX_NEW_EVENTS} entries"));
-    }
-    let mut all = load_holdings(app, instance_id).await?;
-    let last_day = last_day()?;
-    let now = crate::clock::now_sec();
-    let mut changed: Vec<usize> = Vec::new();
-    for (n, input) in inputs.iter().enumerate() {
-        let id = input.holding_id.as_str();
-        let at = match all.iter().position(|h| h.id == id) {
-            Some(at) => at,
-            // Created a moment ago: not in the index yet.
-            None => {
-                let (with, at) = load_holdings_with(app, instance_id, id).await?;
-                let missing = with
-                    .into_iter()
-                    .nth(at)
-                    .ok_or_else(|| ApiError::not_found("HouseholdHolding", id))?;
-                all.push(missing);
-                all.len() - 1
-            }
-        };
-        let h = &mut all[at];
-        let named = |e: String| anyhow!("entry {} ({}): {e}", n + 1, h.fields.symbol);
-        let (date, detail, fx_rate_micros, note) =
-            pf::build_event(&input.event.raw()?, &h.fields, &last_day).map_err(named)?;
-        if !allow_duplicates
-            && h.events
-                .iter()
-                .any(|e| e.date == date && e.detail == detail)
-        {
-            return Err(named(format!(
-                "the same entry on {date} is already recorded; pass allowDuplicates if there \
-                 really were two"
-            )));
-        }
-        if h.events.len() >= pf::MAX_EVENTS {
-            return Err(named(format!(
-                "a holding keeps at most {} entries",
-                pf::MAX_EVENTS
-            )));
-        }
-        h.events.push(db::HoldingEvent {
-            id: crate::dynamodb::new_id(),
-            date,
-            detail,
-            fx_rate_micros,
-            note,
-            created_by_user_id: caller_user_id(ctx).map(str::to_string),
-            created_at: now,
-        });
-        if !changed.contains(&at) {
-            changed.push(at);
+impl From<portfolio::InvestmentYear> for HouseholdInvestmentTaxYear {
+    fn from(y: portfolio::InvestmentYear) -> Self {
+        Self {
+            financial_year: y.year,
+            people: into_all(y.people),
+            gains: y.gains.iter().map(Into::into).collect(),
+            dividends: into_all(y.dividends),
+            problems: y.problems,
         }
     }
-    save(app, instance_id, all, &changed).await
-}
-
-pub async fn update_event<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    holding_id: &str,
-    event_id: &str,
-    input: &HouseholdHoldingEventInput,
-) -> Result<HouseholdHoldingInfo> {
-    let instance_id = instance_of(ctx, app, holding_id).await?;
-    let (mut all, at) = load_holdings_with(app, &instance_id, holding_id).await?;
-    let h = &mut all[at];
-    let (date, detail, fx_rate_micros, note) =
-        pf::build_event(&input.raw()?, &h.fields, &last_day()?).map_err(|e| anyhow!(e))?;
-    let event = h
-        .events
-        .iter_mut()
-        .find(|e| e.id == event_id)
-        .ok_or_else(|| ApiError::not_found("HouseholdHoldingEvent", event_id))?;
-    event.date = date;
-    event.detail = detail;
-    event.fx_rate_micros = fx_rate_micros;
-    event.note = note;
-    Ok(save(app, &instance_id, all, &[at]).await?.remove(0))
-}
-
-pub async fn remove_event<A: App + HasDb + Sync>(
-    ctx: &Context<'_>,
-    app: &A,
-    holding_id: &str,
-    event_id: &str,
-) -> Result<HouseholdHoldingInfo> {
-    let instance_id = instance_of(ctx, app, holding_id).await?;
-    let (mut all, at) = load_holdings_with(app, &instance_id, holding_id).await?;
-    let before = all[at].events.len();
-    all[at].events.retain(|e| e.id != event_id);
-    if all[at].events.len() == before {
-        return Err(ApiError::not_found("HouseholdHoldingEvent", event_id).into());
-    }
-    Ok(save(app, &instance_id, all, &[at]).await?.remove(0))
-}
-
-/// `setHouseholdPrices`: each goes to every holding of its symbol. One older
-/// than a holding's price is ignored; a symbol nobody holds is refused.
-pub async fn set_prices<A: App + HasDb + Sync>(
-    app: &A,
-    instance_id: &str,
-    prices: &[HouseholdPriceInput],
-) -> Result<Vec<HouseholdHoldingInfo>> {
-    household_instance(app, instance_id).await?;
-    let mut all = load_holdings(app, instance_id).await?;
-    let last_day = last_day()?;
-    let mut changed: Vec<usize> = Vec::new();
-    for p in prices {
-        let symbol = pf::normalize_symbol(&p.symbol).map_err(|e| anyhow!(e))?;
-        let named = |e: String| anyhow!("{symbol}: {e}");
-        let date = finance::validate_item_date(&p.date).map_err(named)?;
-        if date > last_day {
-            return Err(named(format!("{date} is in the future")));
-        }
-        let unit_price_micros = pf::parse_price(&p.unit_price).map_err(named)?;
-        let mut found = false;
-        for (i, h) in all.iter_mut().enumerate() {
-            if h.fields.symbol != symbol {
-                continue;
-            }
-            found = true;
-            let price = db::HoldingPrice {
-                date: date.clone(),
-                unit_price_micros,
-            };
-            let newer = h.price.as_ref().is_none_or(|old| old.date <= date);
-            if newer && h.price.as_ref() != Some(&price) {
-                h.price = Some(price);
-                if !changed.contains(&i) {
-                    changed.push(i);
-                }
-            }
-        }
-        if !found {
-            return Err(named("nothing is held under that symbol".into()));
-        }
-    }
-    save(app, instance_id, all, &changed).await
 }
