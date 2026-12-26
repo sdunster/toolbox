@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 
 use super::enrichment::{Enriched, EnrichmentInput};
 use super::links::{self, SplitInput};
@@ -113,6 +114,8 @@ pub struct ItemSplit {
 }
 
 const MAX_RECEIPT_TXNS: usize = 100;
+/// How many transactions' receipts [`list`] reads at a time.
+const CONCURRENT_READS: usize = 10;
 const MAX_ITEM_RANGE_DAYS: i64 = 731;
 const DEFAULT_ITEM_LIMIT: i32 = 50;
 const MAX_ITEM_LIMIT: i32 = 200;
@@ -130,12 +133,27 @@ pub async fn list(
     if txn_ids.len() > MAX_RECEIPT_TXNS {
         return Err(anyhow!("At most {MAX_RECEIPT_TXNS} transactions at a time"));
     }
-    let mut out = Vec::new();
+    let mut reads = Vec::with_capacity(txn_ids.len());
     for txn_id in txn_ids {
-        for r in app.db().list_household_receipts_by_txn(txn_id).await? {
-            if r.instance_id == instance.id && r.removed_at.is_none() {
-                out.push(with_items(app, r).await?);
-            }
+        reads.push(of_txn(app, &instance, txn_id));
+    }
+    let of_each: Vec<Vec<Receipt>> = stream::iter(reads)
+        .buffered(CONCURRENT_READS)
+        .try_collect()
+        .await?;
+    Ok(of_each.into_iter().flatten().collect())
+}
+
+/// One transaction's receipts with their items, oldest first.
+async fn of_txn(
+    app: &(impl HasDb + Sync),
+    instance: &db::Instance,
+    txn_id: &str,
+) -> Result<Vec<Receipt>> {
+    let mut out = Vec::new();
+    for r in app.db().list_household_receipts_by_txn(txn_id).await? {
+        if r.instance_id == instance.id && r.removed_at.is_none() {
+            out.push(with_items(app, r).await?);
         }
     }
     Ok(out)
@@ -262,10 +280,11 @@ pub async fn attach(
                 .filter(|name| !name.is_empty() && !name.contains('/'))
                 .ok_or_else(|| ApiError::forbidden("That upload doesn't belong to this household"))?
                 .to_string();
-            let content_type = receipt::check_content_type(
-                content_type.ok_or_else(|| anyhow!("contentType is required with a key"))?,
-            )
-            .map_err(|e| anyhow!(e))?;
+            let content_type =
+                receipt::check_content_type(content_type.ok_or_else(|| {
+                    anyhow!("A receipt's file needs its content type with its key")
+                })?)
+                .map_err(|e| anyhow!(e))?;
             let size = app
                 .storage()
                 .object_size(key)
@@ -311,16 +330,18 @@ pub async fn upload_inline(
         .collect();
     let bytes = BASE64_STANDARD
         .decode(compact.as_bytes())
-        .map_err(|_| anyhow!("contentBase64 is not valid base64"))?;
+        .map_err(|_| anyhow!("The file is not valid base64"))?;
     if bytes.is_empty() {
         return Err(anyhow!("The file is empty"));
     }
     if bytes.len() > receipt::MAX_INLINE_UPLOAD_BYTES {
         return Err(anyhow!(
-            "A file sent inline can be at most 1 MiB: upload this one with \
-             createHouseholdReceiptUpload, PUT it to the URL, then attachHouseholdReceipt"
+            "A file sent inline can be at most 1 MiB: for this one, ask for an upload URL, PUT \
+             the file to it, then attach the receipt by its key"
         ));
     }
+    // Before the file is stored, as nothing would point at it.
+    attached_to(app, &txn).await?;
     let key = new_key(&instance.id, filename);
     let stored_name = key.rsplit('/').next().unwrap_or_default().to_string();
     app.storage().put_bytes(&key, &bytes, content_type).await?;
@@ -334,7 +355,9 @@ pub async fn upload_inline(
 }
 
 /// Replace what a receipt says. The total can't change while it has items —
-/// they add up to it. Any member.
+/// they add up to it. Its items are dated as it is, so they are written again
+/// when that changes; a call that failed between the two can be repeated. Any
+/// member.
 pub async fn update(
     app: &(impl HasDb + Sync),
     who: Writer<'_>,
@@ -351,14 +374,25 @@ pub async fn update(
     }
     if r.item_count > 0 && details.total_cents != r.details.total_cents {
         return Err(anyhow!(
-            "This receipt's items add up to its total: change both with setHouseholdReceiptItems"
+            "This receipt's items add up to its total: to change the total, set its items again \
+             with it"
         ));
     }
     app.db()
         .update_household_receipt_details(&r.id, &details)
         .await?;
     r.details = details;
-    with_items(app, r).await
+    let mut items = items_of(app, &r).await?;
+    if !items.is_empty() {
+        let date = item_date(app, &instance, &r).await?;
+        if items.iter().any(|i| i.date != date) {
+            for item in &mut items {
+                item.date.clone_from(&date);
+            }
+            app.db().put_household_receipt_items(&items).await?;
+        }
+    }
+    Ok(Receipt { receipt: r, items })
 }
 
 /// Take a receipt off its transaction. The row and the file are kept. Any
@@ -391,11 +425,7 @@ pub async fn set_items(
     who.require_member(instance_id)?;
     let instance = household_instance(app, instance_id).await?;
     let mut r = live_receipt(app, &instance, receipt_id).await?;
-    // Dated by the receipt, else by its transaction.
-    let date = match &r.details.purchased_on {
-        Some(d) => d.clone(),
-        None => instance_txn(app, &instance, &r.txn_id).await?.posted_date,
-    };
+    let date = item_date(app, &instance, &r).await?;
     let raw: Vec<receipt::RawItem<'_>> = items
         .iter()
         .map(|i| receipt::RawItem {
@@ -608,6 +638,22 @@ async fn live_receipt(
         .ok_or_else(|| ApiError::not_found("HouseholdReceipt", receipt_id).into())
 }
 
+/// The day a receipt's items are searched by: its own, else its transaction's.
+async fn item_date(
+    app: &(impl HasDb + Sync),
+    instance: &db::Instance,
+    receipt: &db::HouseholdReceipt,
+) -> Result<String> {
+    Ok(match &receipt.details.purchased_on {
+        Some(date) => date.clone(),
+        None => {
+            instance_txn(app, instance, &receipt.txn_id)
+                .await?
+                .posted_date
+        }
+    })
+}
+
 async fn items_of(
     app: &(impl HasDb + Sync),
     receipt: &db::HouseholdReceipt,
@@ -641,6 +687,22 @@ fn new_key(instance_id: &str, filename: &str) -> String {
     )
 }
 
+/// The receipts on `txn`, refused when there is no room for another.
+async fn attached_to(
+    app: &(impl HasDb + Sync),
+    txn: &db::HouseholdTxn,
+) -> Result<Vec<db::HouseholdReceipt>> {
+    let mut existing = app.db().list_household_receipts_by_txn(&txn.id).await?;
+    existing.retain(|r| r.removed_at.is_none());
+    if existing.len() >= db::MAX_HOUSEHOLD_RECEIPTS {
+        return Err(anyhow!(
+            "A transaction can have at most {} receipts",
+            db::MAX_HOUSEHOLD_RECEIPTS
+        ));
+    }
+    Ok(existing)
+}
+
 /// Write a receipt for `txn`, after the checks every way of adding one
 /// shares: room for another, and not the same file twice.
 async fn add_receipt(
@@ -653,19 +715,7 @@ async fn add_receipt(
     if file.is_none() && details.text.is_none() {
         return Err(anyhow!("A receipt needs a file or its text"));
     }
-    let existing: Vec<db::HouseholdReceipt> = app
-        .db()
-        .list_household_receipts_by_txn(&txn.id)
-        .await?
-        .into_iter()
-        .filter(|r| r.removed_at.is_none())
-        .collect();
-    if existing.len() >= db::MAX_HOUSEHOLD_RECEIPTS {
-        return Err(anyhow!(
-            "A transaction can have at most {} receipts",
-            db::MAX_HOUSEHOLD_RECEIPTS
-        ));
-    }
+    let existing = attached_to(app, txn).await?;
     if let Some(f) = &file
         && existing
             .iter()

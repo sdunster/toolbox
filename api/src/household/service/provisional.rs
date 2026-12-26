@@ -361,10 +361,8 @@ pub async fn match_to(
         }
         provisional::check_pair(&prov, &bank, allow_amount_difference).map_err(|e| anyhow!(e))?;
         let receipts = app.db().list_household_receipts_by_txn(&prov.id).await?;
-        let live =
-            |rs: &[db::HouseholdReceipt]| rs.iter().filter(|r| r.removed_at.is_none()).count();
         let there = app.db().list_household_receipts_by_txn(&bank.id).await?;
-        if live(&receipts) + live(&there) > db::MAX_HOUSEHOLD_RECEIPTS {
+        if attached(&receipts) + attached(&there) > db::MAX_HOUSEHOLD_RECEIPTS {
             return Err(anyhow!(
                 "together they have more than {} receipts: remove one first",
                 db::MAX_HOUSEHOLD_RECEIPTS
@@ -417,7 +415,7 @@ pub async fn match_to(
             kept: merged.kept,
             splits_scaled: merged.splits_scaled,
             splits_dropped: merged.splits_dropped,
-            receipts_moved: write.receipt_ids.len(),
+            receipts_moved: attached(&receipts),
         });
     }
     Err(conflict())
@@ -473,14 +471,8 @@ pub async fn unmatch(
             })
             .collect();
         let now = crate::clock::now_sec();
-        let receipt_ids: Vec<String> = app
-            .db()
-            .list_household_receipts_by_txn(&bank.id)
-            .await?
-            .into_iter()
-            .filter(|r| r.origin_txn_id.as_deref() == Some(prov.id.as_str()))
-            .map(|r| r.id)
-            .collect();
+        let mut receipts = app.db().list_household_receipts_by_txn(&bank.id).await?;
+        receipts.retain(|r| r.origin_txn_id.as_deref() == Some(prov.id.as_str()));
         let write = db::ProvisionalMatchWrite {
             bank: db::TxnEnrichmentWrite {
                 txn_id: bank.id.clone(),
@@ -503,7 +495,7 @@ pub async fn unmatch(
             provisional_txn_id: prov.id.clone(),
             provisional_posted_key: prov.posted_key.clone(),
             at: now,
-            receipt_ids,
+            receipt_ids: receipts.iter().map(|r| r.id.clone()).collect(),
         };
         if !app.db().unmatch_household_provisional(&write).await? {
             continue;
@@ -516,7 +508,7 @@ pub async fn unmatch(
             kept: Vec::new(),
             splits_scaled: false,
             splits_dropped: false,
-            receipts_moved: write.receipt_ids.len(),
+            receipts_moved: attached(&receipts),
         });
     }
     Err(conflict())
@@ -600,6 +592,12 @@ pub(super) async fn suggestions_for_account(
             transaction: bank[b].clone(),
         })
         .collect())
+}
+
+/// How many of these haven't been removed. A removed one moves with the others,
+/// but nobody sees it.
+fn attached(receipts: &[db::HouseholdReceipt]) -> usize {
+    receipts.iter().filter(|r| r.removed_at.is_none()).count()
 }
 
 fn conflict() -> anyhow::Error {

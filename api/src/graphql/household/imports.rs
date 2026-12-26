@@ -511,10 +511,11 @@ pub(super) struct HouseholdImportsMutation<A> {
 impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static>
     HouseholdImportsMutation<A>
 {
-    /// Import one bank export (`content` is the file's text; only NAB CSV so
-    /// far) into a household account. Checks everything first — the file's
-    /// account number against the account's, and its running balance — and
-    /// refuses a file that fails, writing nothing. Safe to repeat: the same
+    /// Import one bank export (`content` is the file's text) into a household
+    /// account: a NAB or Chase CSV, or an Apple Card or Capital One OFX, by the
+    /// account's `institution`. Checks everything first — the file's account
+    /// number (where it has one) against the account's, and its running balance
+    /// (where it has one) — and refuses a file that fails, writing nothing. Safe to repeat: the same
     /// file again reports `alreadyImported` (or finishes an interrupted
     /// import), and transactions already there from an overlapping file are
     /// skipped. Any member; `NOT_FOUND` for an account that's missing or not

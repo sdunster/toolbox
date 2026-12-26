@@ -253,7 +253,8 @@ fn spread_spec(v: &SpreadInput) -> std::result::Result<db::SpreadSpec, String> {
             backward: v.backward.unwrap_or(false),
         }),
         _ => Err(
-            "a spread is either from and to, or months (with backward if it runs back from              the payment)"
+            "a spread is either from and to, or months (with backward if it runs back from the \
+             payment)"
                 .into(),
         ),
     }

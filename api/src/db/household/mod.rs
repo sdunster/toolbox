@@ -354,6 +354,12 @@ pub trait HouseholdStore: Sync {
         id: &str,
         removed_at: u64,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Write these lines, over the ones with the same ids. For lines a receipt
+    /// already has; [`Self::set_household_receipt_items`] is what gives it them.
+    fn put_household_receipt_items(
+        &self,
+        items: &[HouseholdReceiptItem],
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Replace a receipt's item list with `items` (lines `1..=n`, in
     /// order) and record their count and `total_cents` on the receipt. Not
     /// one transaction — the keys are deterministic, so a call that failed

@@ -1234,3 +1234,136 @@ async fn a_holding_is_traded_priced_corrected_and_deleted() {
     let gone = portfolio::get(app, reader, &w.holding_id).await.unwrap();
     assert!(gone.is_none());
 }
+
+#[tokio::test]
+async fn a_receipts_lines_are_dated_as_it_is() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let (who, reader) = (writer(&w.agent), read_only(&w.agent));
+    let find = |day: &'static str| async move {
+        let found = receipts::search_items(app, reader, id, "apples", Some(day), Some(day), None);
+        found.await.unwrap().total
+    };
+    let dated = |purchased_on: Option<&str>| DetailsInput {
+        purchased_on: purchased_on.map(str::to_string),
+        total_cents: Some(30_000),
+        ..details("Apples and a cake")
+    };
+    // By its transaction until it says otherwise.
+    assert_eq!(find("2026-01-06").await, 1);
+    let updated = receipts::update(app, who, id, &w.receipt_id, &dated(Some("2026-01-04")))
+        .await
+        .unwrap();
+    assert!(updated.items.iter().all(|i| i.date == "2026-01-04"));
+    assert_eq!((find("2026-01-06").await, find("2026-01-04").await), (0, 1));
+    let kept = receipts::get(app, reader, id, &w.receipt_id).await.unwrap();
+    assert_eq!(kept.items, updated.items);
+    assert_eq!(kept.receipt.item_count, 2);
+
+    receipts::update(app, who, id, &w.receipt_id, &dated(None))
+        .await
+        .unwrap();
+    assert_eq!((find("2026-01-06").await, find("2026-01-04").await), (1, 0));
+}
+
+#[tokio::test]
+async fn a_full_transaction_takes_no_file() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let who = writer(&w.agent);
+    let coffee = w.txn("COFFEE").await;
+    for n in 0..db::MAX_HOUSEHOLD_RECEIPTS {
+        let said = details(&format!("Receipt {n}"));
+        receipts::attach(app, who, id, &coffee, None, None, Some(&said))
+            .await
+            .unwrap();
+    }
+    // Each file has a directory of its own, beside where this one would go.
+    let upload = receipts::create_upload(app, who, id, None, "r.txt", "text/plain")
+        .await
+        .unwrap();
+    let path = upload.upload_url.trim_start_matches("file://");
+    let path = std::path::Path::new(path.split(['#', '?']).next().unwrap());
+    let all = path.ancestors().nth(2).unwrap();
+    let files = || std::fs::read_dir(all).unwrap().count();
+    let before = files();
+    let text = "text/plain";
+    let full =
+        receipts::upload_inline(app, who, id, &coffee, "r.txt", text, "aGVsbG8=", None).await;
+    assert!(full.unwrap_err().to_string().contains("at most"));
+    assert_eq!(files(), before);
+}
+
+#[tokio::test]
+async fn a_match_counts_only_the_receipts_still_there() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let who = writer(&w.agent);
+    let coffee = w.txn("COFFEE").await;
+    let bought = ProvisionalInput {
+        amount_cents: -1_000,
+        ..purchase("2026-02-01")
+    };
+    let made = provisional::create(app, who, id, &bought, None, None, true)
+        .await
+        .unwrap();
+    let made = made.transaction.unwrap().id;
+    for text in ["Coffee", "The wrong one"] {
+        let receipt = receipts::attach(app, who, id, &made, None, None, Some(&details(text)))
+            .await
+            .unwrap();
+        if text != "Coffee" {
+            receipts::remove(app, who, id, &receipt.receipt.id)
+                .await
+                .unwrap();
+        }
+    }
+    let matched = provisional::match_to(app, who, id, &made, &coffee, 90, false)
+        .await
+        .unwrap();
+    assert_eq!(matched.receipts_moved, 1);
+    let undone = provisional::unmatch(app, who, id, &made).await.unwrap();
+    assert_eq!(undone.receipts_moved, 1);
+}
+
+/// They reach GraphQL and MCP clients alike, so they name neither's operations.
+#[tokio::test]
+async fn refusals_are_worded_for_every_client() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let who = writer(&w.agent);
+    let shop = w.txn("GROCER ONE").await;
+    let big = "A".repeat(2 * 1024 * 1024);
+    let (name, text) = ("r.txt", "text/plain");
+    let refusals = [
+        receipts::upload_inline(app, who, id, &shop, name, text, &big, None)
+            .await
+            .unwrap_err(),
+        receipts::upload_inline(app, who, id, &shop, name, text, "?", None)
+            .await
+            .unwrap_err(),
+        receipts::update(app, who, id, &w.receipt_id, &details("x"))
+            .await
+            .unwrap_err(),
+    ];
+    for refusal in refusals.map(|e| e.to_string()) {
+        assert!(!refusal.contains("ousehold"), "{refusal}");
+        assert!(!refusal.contains("Base64"), "{refusal}");
+    }
+
+    let half = EnrichmentInput {
+        spread: Some(toolbox::household::service::enrichment::SpreadInput {
+            from: Some("2026-01-01".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proposal = Proposal {
+        txn_id: shop,
+        values: half,
+        confidence: 90,
+    };
+    let refused = enrichment::propose(app, who, id, &[proposal]).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("runs back from the payment"), "{refused}");
+}

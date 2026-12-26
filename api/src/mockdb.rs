@@ -1426,6 +1426,13 @@ impl db::HouseholdStore for Handler {
         Self::unsupported()
     }
 
+    async fn put_household_receipt_items(
+        &self,
+        _items: &[db::HouseholdReceiptItem],
+    ) -> db::Result<()> {
+        Self::unsupported()
+    }
+
     async fn set_household_receipt_items(
         &self,
         _receipt: &db::HouseholdReceipt,

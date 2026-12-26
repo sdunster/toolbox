@@ -2306,6 +2306,18 @@ impl db::HouseholdStore for Handler {
         Ok(())
     }
 
+    async fn put_household_receipt_items(
+        &self,
+        items: &[db::HouseholdReceiptItem],
+    ) -> db::Result<()> {
+        self.batch_put_items(
+            "household_receipt_item",
+            "put_household_receipt_items",
+            items.iter().map(household_receipt_item_item).collect(),
+        )
+        .await
+    }
+
     async fn set_household_receipt_items(
         &self,
         receipt: &db::HouseholdReceipt,
@@ -2313,12 +2325,7 @@ impl db::HouseholdStore for Handler {
         total_cents: i64,
     ) -> db::Result<()> {
         self.ensure_writable()?;
-        self.batch_put_items(
-            "household_receipt_item",
-            "set_household_receipt_items",
-            items.iter().map(household_receipt_item_item).collect(),
-        )
-        .await?;
+        self.put_household_receipt_items(items).await?;
         for line in (items.len() as u32 + 1)..=receipt.item_count {
             self.client
                 .delete_item()
