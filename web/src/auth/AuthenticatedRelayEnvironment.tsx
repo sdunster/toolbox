@@ -1,13 +1,12 @@
 import { RelayEnvironmentProvider } from "react-relay";
-import { Suspense, useCallback, useMemo, type ReactNode } from "react";
-import { createAuthenticatedGraphQLEnvironment } from "../lib/environments";
+import { Suspense, useEffect, useState, type ReactNode } from "react";
 import LoadingIndicator from "../components/LoadingIndicator";
-import { getSessionToken } from "../lib/sessionToken";
+import { startSessionEnvironment } from "./sessionEnvironment";
 
 /**
  * Relay environment provider for `/app/*`. Uses the stored session token;
- * if there's none, `getToken` throws and the caller's `onTokenError` sends
- * the user back to the login screen.
+ * if there's none, the caller's `onTokenError` sends the user back to the
+ * login screen.
  */
 export default function AuthenticatedRelayEnvironment({
   onUnauthorized,
@@ -18,23 +17,15 @@ export default function AuthenticatedRelayEnvironment({
   onTokenError: () => void;
   children: ReactNode;
 }) {
-  const getToken = useCallback(async () => {
-    const stored = getSessionToken();
-    if (!stored) throw new Error("No session token");
-    return stored;
-  }, []);
+  // Not created here: see `startSessionEnvironment`.
+  const [session] = useState(startSessionEnvironment);
 
-  // Pass getToken directly so it's called lazily per-request. This keeps
-  // the Environment object stable across renders, preserving the Relay
-  // store and preventing a Suspense remount loop.
-  const environment = useMemo(
+  useEffect(
     () =>
-      createAuthenticatedGraphQLEnvironment(
-        getToken,
-        onTokenError,
-        onUnauthorized,
+      session.attach((ending) =>
+        ending === "unauthorized" ? onUnauthorized() : onTokenError(),
       ),
-    [getToken, onTokenError, onUnauthorized],
+    [session, onUnauthorized, onTokenError],
   );
 
   // The Suspense boundary must be INSIDE RelayEnvironmentProvider so that
@@ -42,7 +33,7 @@ export default function AuthenticatedRelayEnvironment({
   // mounted. If Suspense were above this component, every suspension would
   // unmount the Environment and wipe the Relay store, restarting the loop.
   return (
-    <RelayEnvironmentProvider environment={environment}>
+    <RelayEnvironmentProvider environment={session.environment}>
       <Suspense fallback={<LoadingIndicator />}>{children}</Suspense>
     </RelayEnvironmentProvider>
   );

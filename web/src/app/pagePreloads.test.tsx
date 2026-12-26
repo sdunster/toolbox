@@ -310,6 +310,8 @@ describe("opening a page whose code hasn't been downloaded", () => {
         return new Promise<never>(() => {});
       }),
     );
+    // Its own token, as this session is left waiting for its answer.
+    localStorage.setItem("mt_session_token", "mtu_testid.never-answered");
     window.history.replaceState(null, "", "/app/ledger/invoices");
     render(<Router />);
     await waitFor(() => expect(asked).toEqual(["CurrentUserProviderQuery"]));
