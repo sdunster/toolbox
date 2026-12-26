@@ -595,12 +595,19 @@ pub async fn resolve_instance_id(db: &impl Handler, slug_or_id: &str) -> Result<
     )))
 }
 
-/// Validate a candidate instance slug's *format*: lowercase ASCII letters,
+/// Addresses under `/app/` that are the web app's own (`APP_OWN` in
+/// `web/src/app/appLocation.ts`): an instance with one as its slug couldn't be
+/// opened there.
+const RESERVED_SLUGS: [&str; 3] = ["settings", "admin", "oauth"];
+
+/// Validate a new instance's slug: lowercase ASCII letters,
 /// digits and hyphens only, non-empty, no leading/trailing hyphen, capped at
 /// a sane length (DNS-label-sized, since a slug also has to look reasonable
-/// in a URL path segment and in a `[#{slug}-{number}]` subject tag).
+/// in a URL path segment and in a `[#{slug}-{number}]` subject tag), and not
+/// one of [`RESERVED_SLUGS`]. Only for creating one: a row that already has such
+/// a slug still loads.
 ///
-/// This checks format only — whether the slug is already *taken* is a
+/// Whether the slug is already *taken* is a
 /// separate, deliberately racy pre-check (`get_instance_id_by_slug`; see
 /// [`AccountStore::create_instance`]'s doc comment for why). Shared by
 /// `bin/cli.rs`'s `instance create` and the `createInstance` GraphQL
@@ -623,6 +630,11 @@ pub fn validate_slug(slug: &str) -> std::result::Result<(), String> {
     }
     if slug.starts_with('-') || slug.ends_with('-') {
         return Err("slug cannot start or end with a hyphen".to_string());
+    }
+    if RESERVED_SLUGS.contains(&slug) {
+        return Err(format!(
+            "slug {slug:?} is reserved: the web app uses that address itself"
+        ));
     }
     Ok(())
 }
@@ -894,6 +906,18 @@ mod tests {
     #[test]
     fn validate_slug_rejects_empty() {
         assert!(validate_slug("").is_err());
+    }
+
+    #[test]
+    fn validate_slug_rejects_the_apps_own_addresses() {
+        for slug in ["settings", "admin", "oauth"] {
+            let refusal = validate_slug(slug).unwrap_err();
+            assert!(refusal.contains(slug), "{refusal}");
+        }
+        // A section's name is fine: the web app tells the two apart.
+        for slug in ["tickets", "household", "admin-team"] {
+            assert!(validate_slug(slug).is_ok(), "{slug}");
+        }
     }
 
     #[test]

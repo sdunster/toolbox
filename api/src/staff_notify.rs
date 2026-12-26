@@ -406,7 +406,7 @@ fn build_staff_mime(
     // below, which pins it.
     let subject = format!("[{} #{}] {}", instance.name, ticket.number, ticket.subject);
 
-    let view_url = format!("{base_url}/app/tickets/{}", ticket.id);
+    let view_url = format!("{base_url}/app/{}/tickets/{}", instance.slug, ticket.id);
     let settings_url = format!("{base_url}/app/settings");
 
     let mut body = String::new();
@@ -1290,7 +1290,7 @@ mod tests {
         let text = msg.body_text(0).unwrap().into_owned();
         assert!(text.contains("Someone replied"));
         assert!(text.contains("the excerpt text"));
-        assert!(text.contains("https://acme.toolbox.test/app/tickets/tick1"));
+        assert!(text.contains("https://acme.toolbox.test/app/acme/tickets/tick1"));
         assert!(text.contains("https://acme.toolbox.test/app/settings"));
         assert!(text.contains(recipient().reason.footer_text()));
         assert!(text.contains("not delivered to the customer"));

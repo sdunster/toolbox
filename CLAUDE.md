@@ -330,14 +330,14 @@ delete-suppressed-destination` command for SES's own list).
   - **Build every per-instance link with `useInstancePaths()`** (`web/src/app/paths.ts`), or
     `instancePaths(slug)` for another instance's record. Don't write `"/app/…"` out by hand.
   - **The addresses from before (`/app/tickets/:id`, `/app/household/review`) must keep working**:
-    they are in emails already sent, and staff notices still use them. `InstanceRoute` redirects
-    them to the last-used instance of the right kind, and the ticket, project and invoice pages
-    then move to the record's own instance (`useOwnerLocation`). A new record page whose query can
-    read its instance's slug should do the same.
+    they are in emails already sent (staff notices now link to `/app/{slug}/tickets/{id}`).
+    `InstanceRoute` redirects them to the last-used instance of the right kind, and the ticket,
+    project and invoice pages then move to the record's own instance (`useOwnerLocation`). A new
+    record page whose query can read its instance's slug should do the same.
   - **A new section goes in `SECTION_KINDS`** (`appLocation.ts`) as well as its product's routes. The
     first segment is a slug only if what follows is a section, which is what lets an instance be called
     `household` or `tickets`; `settings`, `admin` and `oauth` are always the app's own, so an
-    instance with one of those slugs can't be opened.
+    instance can't be created with one of those slugs (`db::validate_slug`).
   - **Each product is its own chunk** (`web/src/app/products.ts`: `support/SupportRoutes.tsx`,
     `finance/FinanceRoutes.tsx`, `household/HouseholdRoutes.tsx`). It imports nothing from another
     product, and the shell nothing from any; `productSplit.test.ts` fails otherwise. Shared code
