@@ -346,7 +346,8 @@ pub fn txn_schema() -> Value {
         "type": "object",
         "properties": {
             "id": { "type": "string" },
-            "accountId": { "type": "string" },
+            "accountId": { "type": ["string", "null"], "description": "Null only for one \
+                entered by hand whose account isn't known." },
             "postedDate": { "type": "string" },
             "amountCents": { "type": "integer", "description": "Signed: negative is money out \
                 of the account." },

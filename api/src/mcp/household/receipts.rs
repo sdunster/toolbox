@@ -249,9 +249,8 @@ pub fn tools<A: ToolApp>() -> Vec<Tool<A>> {
 // ── Arguments ───────────────────────────────────────────────────────────────
 
 tool_args! {
-    /// What a receipt says. A value of the wrong type is refused: the receipt
-    /// would be recorded without it.
-    pub(super) struct Details, reading: Typed {
+    /// What a receipt says.
+    pub(super) struct Details {
         text: Option<String> = "The receipt transcribed in full (at most 20,000 characters), so a \
             later reader rarely needs the file. Copy what it says; don't summarise.",
         merchant_name: Option<String> = "The merchant as the receipt names it.",

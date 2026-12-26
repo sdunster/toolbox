@@ -57,13 +57,13 @@ tool_args! {
         include_archived: bool,
     }
 
-    struct Create, reading: Typed {
+    struct Create {
         instance_id: String,
         name: String = "At most 60 characters.",
         description: Option<String> = "At most 500 characters.",
     }
 
-    struct Update, reading: Typed {
+    struct Update {
         instance_id: String,
         id: String,
         name: Option<String> = "At most 60 characters.",

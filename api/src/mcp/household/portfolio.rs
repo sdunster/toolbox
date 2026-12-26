@@ -204,9 +204,8 @@ tool_args! {
         holding_id: String,
     }
 
-    /// Written whole, so one that isn't understood is refused: leaving it out
-    /// would clear it.
-    struct HoldingFields, reading: Typed {
+    /// Written whole: one left out is cleared.
+    struct HoldingFields {
         symbol: String = "e.g. `VAS.AX`, `AAPL`. Stored uppercase; use the same one for \
             everybody's holding of it.",
         name: String,
@@ -229,7 +228,7 @@ tool_args! {
 
     /// Which fields apply depends on `kind`; the service refuses one that
     /// doesn't.
-    struct EventFields, reading: Typed {
+    struct EventFields {
         kind: pf::EventKind = "BUY also covers shares from a dividend reinvestment (record the \
             DIVIDEND too) and vested employee shares (at market value on the vesting day). \
             BECAME_RESIDENT: the owner became an Australian tax resident, so cost base and \

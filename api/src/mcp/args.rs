@@ -7,7 +7,7 @@
 //!     pub struct FinalizeInvoice {
 //!         invoice_id: String,
 //!         issue_date: String = "YYYY-MM-DD; may be in the past.",
-//!         number: Option<WholeNumber> = "Owner-only: …" => { "minimum": 1 },
+//!         number: Option<i32> = "Owner-only: …" => { "minimum": 1 },
 //!         due_date: Option<String> = "YYYY-MM-DD, on or after issueDate. Optional.",
 //!     }
 //! }
@@ -21,11 +21,12 @@
 //! an [`Arg`], for an object or (in a `Vec`) a list of them, and [`Flat`]
 //! includes its fields in another's.
 //!
-//! **Reading is lenient**, as an AI client's calls need: an argument of the
-//! wrong type counts as left out, and one the tool doesn't have is ignored. A
-//! required one that is missing is refused by name. A struct can ask for more
-//! care with `reading: …` (see [`Reading`]), for when guessing what was meant
-//! would do harm. So can a list, by its type ([`Every`], [`OrOne`]).
+//! **An argument of the wrong type is refused** by name, before the tool does
+//! anything: taking it for one left out would do something else than was asked,
+//! like crediting a whole invoice for a `lines` that isn't a list. So is a
+//! required one that is missing. A `null` is an argument left out, and one the
+//! tool doesn't have is ignored; a struct can ask for more care there with
+//! `reading: …` (see [`Reading`]).
 //!
 //! Only the shape is checked here. What a value may be (a real date, a price
 //! in range, an id the caller can see) is the service's to say.
@@ -79,18 +80,16 @@ pub trait Arg: Sized {
     }
 }
 
-/// What a struct makes of arguments it doesn't understand. In all but
-/// [`Strict`](Self::Strict) a `null` is an argument left out, and a required
-/// one of the wrong type is a missing one.
+/// What a struct makes of arguments it doesn't understand. One of the wrong
+/// type is always refused (a required one as missing). In all but
+/// [`Strict`](Self::Strict) a `null` is an argument left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reading {
-    /// One of the wrong type is left out, and an unknown one ignored.
-    Lenient,
-    /// One of the wrong type is refused, and an unknown one ignored.
+    /// An unknown one is ignored. What a struct does unless it says otherwise.
     Typed,
-    /// Both are refused.
+    /// An unknown one is refused.
     Exact,
-    /// Both are refused, and so is a `null`.
+    /// An unknown one is refused, and so is a `null`.
     Strict,
 }
 
@@ -153,7 +152,6 @@ impl Reader<'_> {
                 Ok(Some(parsed)) => return Some(parsed),
                 Ok(None) => {
                     let refused = match self.reading {
-                        Reading::Lenient => false,
                         Reading::Typed | Reading::Exact => absent.is_some() && !value.is_null(),
                         Reading::Strict => true,
                     };
@@ -183,8 +181,7 @@ impl Reader<'_> {
                 .unwrap_or(&all);
             return Some(missing(&self.path_of(group)));
         }
-        let ignores_unknown = matches!(self.reading, Reading::Lenient | Reading::Typed);
-        if self.invalid.is_some() || ignores_unknown {
+        if self.invalid.is_some() || self.reading == Reading::Typed {
             return self.invalid;
         }
         self.source?
@@ -271,7 +268,7 @@ macro_rules! tool_args {
             const READING: $crate::mcp::args::Reading = {
                 use $crate::mcp::args::Reading;
                 let given: &[Reading] = &[$(Reading::$reading)?];
-                if given.is_empty() { Reading::Lenient } else { given[0] }
+                if given.is_empty() { Reading::Typed } else { given[0] }
             };
             const MISSING: &'static [&'static str] = &[$($($group),+)?];
 
@@ -377,7 +374,7 @@ impl<T: Arg> Arg for Option<T> {
     }
 }
 
-/// Empty when left out. An element of the wrong type is left out too.
+/// Empty when left out. See [`Every`] for one that can't be.
 impl<T: Arg> Arg for Vec<T> {
     fn schema() -> Value {
         json!({ "type": "array", "items": T::schema() })
@@ -386,11 +383,15 @@ impl<T: Arg> Arg for Vec<T> {
         let Some(elements) = value.as_array() else {
             return Ok(None);
         };
-        let mut parsed = Vec::with_capacity(elements.len());
-        for (i, element) in elements.iter().enumerate() {
-            parsed.extend(T::parse(&format!("{path}[{i}]"), element)?);
-        }
-        Ok(Some(parsed))
+        elements
+            .iter()
+            .enumerate()
+            .map(|(i, element)| {
+                let path = format!("{path}[{i}]");
+                T::parse(&path, element)?.ok_or_else(|| wrong_type(&path))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
     fn absent() -> Option<Self> {
         Some(vec![])
@@ -410,8 +411,7 @@ impl<T: Arg> Arg for NonEmpty<T> {
     }
 }
 
-/// A list that is refused for having an element of the wrong type in it. It
-/// can be empty, but not left out.
+/// A list that can be empty, but not left out.
 #[derive(Clone, Debug)]
 pub struct Every<T>(pub Vec<T>);
 
@@ -420,18 +420,7 @@ impl<T: Arg> Arg for Every<T> {
         Vec::<T>::schema()
     }
     fn parse(path: &str, value: &Value) -> Result<Option<Self>, String> {
-        let Some(elements) = value.as_array() else {
-            return Ok(None);
-        };
-        elements
-            .iter()
-            .enumerate()
-            .map(|(i, element)| {
-                let path = format!("{path}[{i}]");
-                T::parse(&path, element)?.ok_or_else(|| wrong_type(&path))
-            })
-            .collect::<Result<_, _>>()
-            .map(|parsed| Some(Self(parsed)))
+        Ok(Vec::parse(path, value)?.map(Self))
     }
 }
 
@@ -510,27 +499,6 @@ impl Arg for Id {
             Value::Number(n) if !n.is_f64() => Some(Self(n.to_string())),
             _ => None,
         })
-    }
-}
-
-/// A number that is refused, not ignored, when it isn't a whole one: for
-/// where leaving it out would do something else that can't be undone.
-#[derive(Clone, Copy, Debug)]
-pub struct WholeNumber(pub i32);
-
-impl Arg for WholeNumber {
-    fn schema() -> Value {
-        i32::schema()
-    }
-    fn parse(path: &str, value: &Value) -> Result<Option<Self>, String> {
-        if value.is_null() {
-            return Ok(None);
-        }
-        value
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .map(|n| Some(Self(n)))
-            .ok_or_else(|| format!("{path} must be a whole number"))
     }
 }
 
@@ -760,7 +728,7 @@ mod tests {
             colours: Vec<Colour>,
             terms: Patch<i32>,
             name: Patch<String>,
-            number: Option<WholeNumber> => { "minimum": 1 },
+            number: Option<i32> => { "minimum": 1 },
             quantity: Option<Decimal>,
         }
     }
@@ -849,7 +817,7 @@ mod tests {
         );
         assert_eq!(args.only.unwrap().amount_cents, 6);
         assert_eq!(args.colours, [Colour::Red, Colour::DarkBlue]);
-        assert_eq!(args.number.unwrap().0, 3);
+        assert_eq!(args.number.unwrap(), 3);
     }
 
     #[test]
@@ -870,12 +838,28 @@ mod tests {
     }
 
     #[test]
-    fn the_wrong_type_counts_as_left_out() {
-        let args = with("on", json!("yes")).unwrap();
+    fn the_wrong_type_is_refused_and_a_null_is_left_out() {
+        for (name, bad, path) in [
+            ("on", json!("yes"), "on"),
+            ("note", json!(5), "note"),
+            ("tags", json!(["a", null]), "tags[1]"),
+            ("parts", json!("all"), "parts"),
+            ("colour", json!(1), "colour"),
+            ("colours", json!(["RED", 1]), "colours[1]"),
+            ("terms", json!("30"), "terms"),
+            ("name", json!(5), "name"),
+            ("number", json!("5"), "number"),
+            ("number", json!(1.5), "number"),
+            ("quantity", json!([1]), "quantity"),
+        ] {
+            let refused = with(name, bad).map(|_| ()).unwrap_err();
+            assert_eq!(refused, wrong_type(path));
+        }
+        let args = with("on", json!(null)).unwrap();
         assert!(!args.on);
+        assert_eq!(args.tags.0, ["t"]);
         assert_eq!(args.colour.0, Colour::Red);
-        assert_eq!(with("tags", json!([1, "a", null])).unwrap().tags.0, ["a"]);
-        assert!(with("parts", json!("all")).unwrap().parts.is_empty());
+        assert!(with("parts", json!(null)).unwrap().parts.is_empty());
         assert!(with("bogus", json!(1)).is_ok());
     }
 
@@ -884,7 +868,6 @@ mod tests {
         let terms = |v| with("terms", v).unwrap().terms.over(Some(7));
         assert_eq!(terms(json!(null)), None);
         assert_eq!(terms(json!(30)), Some(30));
-        assert_eq!(terms(json!("30")), Some(7));
         let name = |v| with("name", v).unwrap().name.over(Some("old".into()));
         assert_eq!(name(json!("")), None);
         assert_eq!(name(json!(null)).as_deref(), Some("old"));
@@ -901,12 +884,6 @@ mod tests {
             with("terms", json!(3_000_000_000_i64)).unwrap_err(),
             "\"terms\" is out of range"
         );
-        for bad in [json!("5"), json!(1.5), json!(3_000_000_000_i64)] {
-            assert_eq!(
-                with("number", bad).unwrap_err(),
-                "number must be a whole number"
-            );
-        }
         assert!(with("number", json!(null)).unwrap().number.is_none());
         let quantity = |v| with("quantity", v).unwrap().quantity.map(|q| q.0);
         assert_eq!(quantity(json!(1.5)).as_deref(), Some("1.5"));
@@ -932,7 +909,7 @@ mod tests {
     }
 
     tool_args! {
-        struct Details, reading: Typed {
+        struct Details {
             text: Option<String>,
             total: Option<i64>,
         }
@@ -956,8 +933,7 @@ mod tests {
         let read = |v| read_object::<Careful>("", &v);
         let line = |v| read(json!({ "lines": [v] })).map(|a| a.lines.0[0].clone());
 
-        // A flat struct's fields are read its way, the others the outer one's.
-        let args = read(json!({ "id": 5, "text": null, "lines": [], "more": 1 })).unwrap();
+        let args = read(json!({ "id": null, "text": null, "lines": [], "more": 1 })).unwrap();
         assert!(args.id.is_none() && args.details.0.text.is_none());
         assert_eq!(args.details.0.total, None);
         assert_eq!(
@@ -966,7 +942,7 @@ mod tests {
         );
         // Without a required field, a struct can still tell it wasn't given one.
         let nested = |v| read(json!({ "lines": [], "nested": v })).unwrap().nested;
-        assert!(nested(json!("x")).is_none());
+        assert!(nested(json!(null)).is_none());
         assert!(nested(json!({ "more": 1 })).is_some());
 
         let bare = line(json!({ "name": "a", "tags": null })).unwrap();
@@ -1025,13 +1001,13 @@ mod tests {
     fn a_page_size_is_brought_into_range() {
         let first = |v| {
             read_object::<Paging>("", &json!({ "first": v }))
-                .unwrap()
-                .first
-                .0
+                .map(|p| p.first.0)
+                .ok()
         };
-        assert_eq!(first(json!(0)), 1);
-        assert_eq!(first(json!(5)), 5);
-        assert_eq!(first(json!(9_000_000_000_i64)), 50);
-        assert_eq!(first(json!("5")), 20);
+        assert_eq!(first(json!(0)), Some(1));
+        assert_eq!(first(json!(5)), Some(5));
+        assert_eq!(first(json!(9_000_000_000_i64)), Some(50));
+        assert_eq!(first(json!(null)), Some(20));
+        assert_eq!(first(json!("5")), None);
     }
 }

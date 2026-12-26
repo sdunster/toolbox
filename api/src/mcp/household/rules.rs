@@ -126,7 +126,7 @@ tool_args! {
         set: Enrichment = "The enrichment values matching transactions get; at least one.",
     }
 
-    struct Settings, reading: Typed {
+    struct Settings {
         priority: Option<i32> = "Lower runs first; for each field the first matching rule wins, \
             so give a specific rule a lower number than the general one it overrides." => { "default": 100, "minimum": 0, "maximum": 10000 },
         disabled: bool = "Keep the rule but never apply it.",

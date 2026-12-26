@@ -123,7 +123,7 @@ pub fn tools<A: ToolApp>() -> Vec<Tool<A>> {
         Tool::read(
             "get_vehicle_km_summary",
             "Vehicle km this financial year",
-            "Your own cents-per-km vehicle trips (VEHICLE_KM expenses) in an \
+            "Your own cents-per-km vehicle trips (VEHICLE_KM expenses) in a \
              FINANCE instance for one Australian financial year, against the ATO cap of \
              5,000 business km per car. `financialYear` is the year it starts in (2026 = \
              1 July 2026 to 30 June 2027); defaults to the current one. Informational: \

@@ -9,13 +9,13 @@
 
 use std::marker::PhantomData;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::access::{Actor, Writer};
 use crate::db;
 use crate::household::service::links::{self, LinkKind, Linked, SplitInput};
-use crate::mcp::args::{Arg, Every, Flat, choices, tool_args};
+use crate::mcp::args::{Arg, Every, Flat, choices, tool_args, wrong_type};
 use crate::mcp::typed::{Tool, ToolApp, log_failure, wrap};
 
 use super::inputs::{Enrichment, VERBOSE};
@@ -386,7 +386,8 @@ fn pairs(pairs: &[Value], confidence: Option<i64>) -> Result<Vec<(&str, &str, i6
     }
     let mut read = Vec::with_capacity(pairs.len());
     for (n, pair) in (1..).zip(pairs) {
-        let Some(confidence) = own_or(pair, confidence) else {
+        let own = own_or(pair, confidence).map_err(|e| anyhow!("Pair {n}: {e}"))?;
+        let Some(confidence) = own else {
             bail!("Pair {n}: no \"confidence\", and the call gives none");
         };
         let Some(a) = pair["txnId"].as_str() else {
@@ -401,8 +402,13 @@ fn pairs(pairs: &[Value], confidence: Option<i64>) -> Result<Vec<(&str, &str, i6
 }
 
 /// `item`'s confidence, or else the call's.
-fn own_or(item: &Value, confidence: Option<i64>) -> Option<i64> {
-    item["confidence"].as_i64().or(confidence)
+fn own_or(item: &Value, confidence: Option<i64>) -> std::result::Result<Option<i64>, String> {
+    let own = &item["confidence"];
+    if own.is_null() {
+        return Ok(confidence);
+    }
+    let read = i64::parse("confidence", own)?;
+    read.map(Some).ok_or_else(|| wrong_type("confidence"))
 }
 
 fn in_range(confidence: i64) -> Result<i32> {
@@ -492,7 +498,8 @@ fn amounts(amounts: &[Value], confidence: Option<i64>) -> Result<Vec<(&str, i64,
         let Some(cents) = amount["audCents"].as_i64() else {
             bail!("Amount {n}: missing or invalid \"audCents\" (whole AUD cents)");
         };
-        let Some(confidence) = own_or(amount, confidence) else {
+        let own = own_or(amount, confidence).map_err(|e| anyhow!("Amount {n}: {e}"))?;
+        let Some(confidence) = own else {
             bail!("Amount {n}: no \"confidence\", and the call gives none");
         };
         read.push((txn, cents, confidence));

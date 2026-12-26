@@ -1402,9 +1402,11 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
     above); an async function `(app, Actor or Writer, args) -> Result<Value>` (or a `ToolOutcome`,
     to send a file beside the JSON); and a struct of arguments declared with `tool_args!`
     (`mcp/args.rs`), from which both its `inputSchema` and the reading of a call come, so they
-    can't disagree. A wrong-typed optional argument is ignored unless its struct says
-    `reading: Typed`, `Exact` or `Strict` (`args::Reading`). What a value may be is still the
-    service's to check. Enum values come from the `db` enums (`choices!`).
+    can't disagree. An argument of the wrong type is refused by name before the tool does
+    anything, an optional one included: ignoring it would do something else than was asked (a
+    `lines` that isn't a list would credit the whole invoice). `null` is left out and an unknown
+    argument ignored, unless the struct says `reading: Exact` or `Strict` (`args::Reading`). What
+    a value may be is still the service's to check. Enum values come from the `db` enums (`choices!`).
   - **Rows that others point at are read together** (`finance/linked.rs`, the services' `by_ids`,
     `accounts::linked`, `imports::conflicting_txns`): no read per row. What household tools'
     arguments and results share is in `mcp/household/{inputs,views}.rs`.

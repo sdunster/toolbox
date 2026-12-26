@@ -1116,7 +1116,7 @@ async fn owner_can_import_an_invoice_with_its_original_number_and_dates() {
         )
         .await
         .unwrap_err()
-        .contains("whole number")
+        .contains("\"number\" is the wrong type")
     );
 }
 
@@ -1494,4 +1494,76 @@ async fn discounts_units_and_invoice_details() {
     .unwrap()["creditNote"]
         .clone();
     assert_eq!(note["totalCents"], 22_000);
+}
+
+/// Taking a wrong-typed argument for one left out would credit a whole
+/// invoice, mail the wrong person or forget a payment.
+#[tokio::test]
+async fn an_argument_of_the_wrong_type_is_refused_and_changes_nothing() {
+    let Some(w) = world().await else { return };
+    let t = &w.member_token;
+    set_business_name(&w).await;
+    let client_id = client(&w, json!({"email": "accounts@acme.example.com"})).await;
+    let project = json!({"instanceId": w.instance, "name": "Fitout", "clientId": client_id});
+    let project = call_tool(&w.f, t, "create_project", project).await.unwrap();
+    let it = item(&w, &id(&project["project"]), json!("1"), 10_000).await;
+    let draft = json!({"projectId": id(&project["project"]), "itemIds": [id(&it)]});
+    let draft = call_tool(&w.f, t, "create_invoice", draft).await.unwrap();
+    let invoice = id(&draft["invoice"]);
+    let finalize = json!({"invoiceId": invoice, "issueDate": "2026-09-01"});
+    call_tool(&w.f, t, "finalize_invoice", finalize)
+        .await
+        .unwrap();
+    let pay = json!({"invoiceId": invoice, "date": "2026-09-05", "amountCents": 1_000});
+    call_tool(&w.f, t, "record_invoice_payment", pay)
+        .await
+        .unwrap();
+    let stored = || async {
+        call_tool(&w.f, t, "get_invoice", json!({"invoiceId": invoice}))
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+
+    let credit = |lines: Value| {
+        json!({"invoiceId": invoice, "issueDate": "2026-09-06", "reason": "Discount",
+               "lines": lines})
+    };
+    let line = json!({"description": "Discount", "amountCents": 100});
+    for (tool, args, refusal) in [
+        ("issue_credit_note", credit(line), "lines"),
+        ("issue_credit_note", credit(json!([5])), "lines[0]"),
+        (
+            "send_invoice",
+            json!({"invoiceId": invoice, "to": "boss@acme.example.com"}),
+            "\"to\" is the wrong type",
+        ),
+        (
+            "send_invoice",
+            json!({"invoiceId": invoice, "to": ["boss@acme.example.com", 5]}),
+            "\"to[1]\" is the wrong type",
+        ),
+        (
+            "set_invoice_paid",
+            json!({"invoiceId": invoice, "paidDate": 20260905}),
+            "\"paidDate\" is the wrong type",
+        ),
+        (
+            "list_invoices",
+            json!({"instanceId": w.instance, "projectId": 5}),
+            "\"projectId\" is the wrong type",
+        ),
+    ] {
+        let refused = call_tool(&w.f, t, tool, args).await.expect_err(tool);
+        assert!(refused.contains(refusal), "{tool}: {refused}");
+    }
+    assert_eq!(stored().await, before);
+    assert!(w.f.app.mail.sent_raw().is_empty());
+
+    // `null` is still left out, which here is how payments are removed.
+    let unpaid = json!({"invoiceId": invoice, "paidDate": null, "bogus": 1});
+    let unpaid = call_tool(&w.f, t, "set_invoice_paid", unpaid)
+        .await
+        .unwrap();
+    assert_eq!(unpaid["invoice"]["balanceCents"], 11_000);
 }

@@ -286,3 +286,118 @@ async fn boundaries() {
         assert!(names.contains(&expected), "{expected} missing");
     }
 }
+
+#[tokio::test]
+async fn an_argument_of_the_wrong_type_is_refused_and_changes_nothing() {
+    let Some(w) = world().await else { return };
+    let sam = person(&w, "Sam").await;
+    let i = &w.instance;
+    let account = json!({"instanceId": i, "name": "Everyday", "institution": "nab",
+                         "accountType": "TRANSACTION"});
+    let account = call(&w, "create_household_account", account).await.unwrap();
+    let account = id(&account["account"]);
+    let entry = json!({"instanceId": i, "date": "2026-01-05", "amountCents": -500,
+                       "currency": "AUD", "description": "Cafe"});
+    let with = |more: Value| {
+        let mut args = entry.clone();
+        for (k, v) in more.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let enter = "create_household_provisional_transaction";
+    let buy = "record_household_purchase";
+    for (tool, args, field) in [
+        (enter, with(json!({"accountId": 5})), "accountId"),
+        (enter, with(json!({"sourceRef": 5})), "sourceRef"),
+        (enter, with(json!({"enrichment": "food"})), "enrichment"),
+        (buy, with(json!({"accountId": 5})), "accountId"),
+        (
+            buy,
+            with(json!({"receipt": {"text": "5.00", "contentType": 5}})),
+            "receipt.contentType",
+        ),
+        (
+            "update_household_person",
+            json!({"id": sam, "name": "Sam", "archived": "yes"}),
+            "archived",
+        ),
+        (
+            "update_household_account",
+            json!({"id": account, "closedOn": 20260101}),
+            "closedOn",
+        ),
+        (
+            "record_household_balance",
+            json!({"accountId": account, "date": "2026-01-05", "balanceCents": 1, "note": 5}),
+            "note",
+        ),
+        (
+            "flag_household_follow_up",
+            json!({"instanceId": i, "txnIds": ["x"], "note": 5}),
+            "note",
+        ),
+        (
+            "list_household_portfolio",
+            json!({"instanceId": i, "personId": 5}),
+            "personId",
+        ),
+        (
+            "link_household_transfers",
+            json!({"instanceId": i, "confidence": 90,
+                   "pairs": [{"txnId": "a", "otherTxnId": "b", "confidence": "10"}]}),
+            "confidence",
+        ),
+    ] {
+        let refused = call(&w, tool, args).await.expect_err(tool);
+        let expected = format!("\"{field}\" is the wrong type");
+        assert!(refused.contains(&expected), "{tool}: {refused}");
+    }
+    let open = json!({"instanceId": i});
+    let open = call(&w, "list_household_provisional_transactions", open)
+        .await
+        .unwrap();
+    let checks = call(
+        &w,
+        "list_household_balance_checks",
+        json!({"instanceId": i}),
+    )
+    .await
+    .unwrap();
+    let none = |v: &Value| v.as_object().unwrap().values().all(|l| *l == json!([]));
+    assert!(none(&open) && none(&checks), "{open} {checks}");
+}
+
+#[tokio::test]
+async fn schemas_say_what_the_household_tools_return() {
+    let Some(w) = world().await else { return };
+    let list = rpc(&w.f, &w.member_token, "tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let returns = |name: &str| {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        &tool["outputSchema"]["properties"]
+    };
+    let history = &returns("get_household_enrichment_history")["history"];
+    assert_eq!(
+        history["items"]["properties"]["action"]["enum"],
+        json!([
+            "PROPOSE",
+            "CONFIRM",
+            "FOLLOW_UP",
+            "MATCH",
+            "UNMATCH",
+            "EDIT"
+        ])
+    );
+    let txns = &returns("list_household_transactions")["transactions"];
+    assert_eq!(
+        txns["items"]["properties"]["accountId"]["type"],
+        json!(["string", "null"])
+    );
+    let text = list.to_string();
+    let slip = text.find("  ").or_else(|| text.find("an FINANCE"));
+    assert_eq!(
+        slip.map(|at| text[at - 40..].chars().take(120).collect::<String>()),
+        None
+    );
+}

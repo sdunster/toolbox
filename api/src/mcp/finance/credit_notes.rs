@@ -13,7 +13,7 @@ use crate::finance::service::credit_notes::{
 };
 use crate::finance::service::{documents, invoices};
 use crate::finance::snapshot::InvoiceSnapshot;
-use crate::mcp::args::{Flat, Paging, WholeNumber, tool_args};
+use crate::mcp::args::{Flat, Paging, tool_args};
 use crate::mcp::typed::{Tool, ToolApp, listing, listing_schema, split_page, wrap};
 
 use super::linked::{BrandRef, brand_ref, instance_of, required};
@@ -74,7 +74,7 @@ tool_args! {
         invoice_id: String,
         issue_date: String = "YYYY-MM-DD, not before the invoice's issue date.",
         reason: String = "Printed on the credit note.",
-        number: Option<WholeNumber> = "Owner-only: use exactly this credit-note number instead of the next \
+        number: Option<i32> = "Owner-only: use exactly this credit-note number instead of the next \
             in sequence. For importing existing credit notes; omit otherwise." => { "minimum": 1 },
         lines: Option<Vec<CreditLine>>,
     }
@@ -112,7 +112,7 @@ async fn issue(app: &impl ToolApp, who: Writer<'_>, args: IssueCreditNote) -> Re
         lines: args
             .lines
             .map(|lines| lines.into_iter().map(line).collect()),
-        number: args.number.map(|n| n.0),
+        number: args.number,
     };
     let note = credit_notes::issue(app, who, &args.invoice_id, input).await?;
     one(app, *who, note).await

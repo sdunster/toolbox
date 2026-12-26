@@ -318,7 +318,6 @@ async fn get_ticket(app: &impl ToolApp, who: Actor<'_>, args: GetTicket) -> Resu
     let ticket = TicketDetail {
         ticket: TicketView::from(&ticket),
         undeliverable_emails: undeliverable.iter().map(Undeliverable::from).collect(),
-        messages: (),
     };
     let messages: Vec<_> = messages.iter().map(MessageView::from).collect();
     Ok(json!({ "ticket": ticket, "messages": messages }))
@@ -424,9 +423,6 @@ struct TicketDetail<'a> {
     #[serde(flatten)]
     ticket: TicketView<'a>,
     undeliverable_emails: Vec<Undeliverable<'a>>,
-    /// Always `null`: the conversation is beside the ticket, not in it. Kept
-    /// because clients have always been sent it.
-    messages: (),
 }
 
 #[derive(Serialize)]

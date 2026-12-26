@@ -13,7 +13,7 @@ use crate::finance::service::invoices::{
 use crate::finance::service::{credit_notes, documents};
 use crate::finance::snapshot::InvoiceSnapshot;
 use crate::finance::{self, report};
-use crate::mcp::args::{Flat, NonEmpty, OrDefault, Paging, WholeNumber, choices, tool_args};
+use crate::mcp::args::{Flat, NonEmpty, OrDefault, Paging, choices, tool_args};
 use crate::mcp::typed::{Tool, ToolApp, listing, listing_schema, split_page, wrap};
 
 use super::items::{ItemFields, ItemView, invoice_statuses};
@@ -153,7 +153,10 @@ choices! {
 
 /// `newItems`: lines entered directly on a draft, with the same fields as
 /// `create_billable_item` but no project.
-const NEW_ITEMS: &str = "Lines to enter directly on the invoice, each created already on it             (they never sit in the project's UNBILLED pool) — no need to create_billable_item             first. Same fields and rules as create_billable_item: an omitted unitPriceCents on             a CHARGE takes the project's default rate. Refused for an archived project.";
+const NEW_ITEMS: &str = "Lines to enter directly on the invoice, each created already on it \
+    (they never sit in the project's UNBILLED pool) — no need to create_billable_item first. Same \
+    fields and rules as create_billable_item: an omitted unitPriceCents on a CHARGE takes the \
+    project's default rate. Refused for an archived project.";
 
 tool_args! {
     struct ListInvoices {
@@ -192,7 +195,7 @@ tool_args! {
     struct Finalize {
         invoice_id: String,
         issue_date: String = "YYYY-MM-DD; may be in the past.",
-        number: Option<WholeNumber> = "Owner-only: use exactly this invoice number (e.g. 8 for \"INV-008\") \
+        number: Option<i32> = "Owner-only: use exactly this invoice number (e.g. 8 for \"INV-008\") \
             instead of the next in sequence. For importing existing invoices; omit otherwise." => { "minimum": 1 },
         due_date: Option<String> = "YYYY-MM-DD, on or after issueDate. Optional.",
     }
@@ -254,7 +257,7 @@ async fn delete_invoice(app: &impl ToolApp, who: Writer<'_>, args: ByInvoice) ->
 async fn finalize_invoice(app: &impl ToolApp, who: Writer<'_>, args: Finalize) -> Result<Value> {
     let input = FinalizeInvoiceInput {
         issue_date: args.issue_date,
-        number: args.number.map(|n| n.0),
+        number: args.number,
         due_date: args.due_date,
     };
     let invoice = invoices::finalize(app, who, &args.invoice_id, input).await?;

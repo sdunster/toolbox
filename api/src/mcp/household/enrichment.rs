@@ -89,7 +89,7 @@ pub fn tools<A: ToolApp>() -> Vec<Tool<A>> {
                 json!({ "type": "array", "items": { "type": "object", "properties": {
                     "id": { "type": "string" },
                     "createdAt": { "type": "integer" },
-                    "action": { "type": "string", "enum": ["PROPOSE", "CONFIRM", "FOLLOW_UP"] },
+                    "action": { "type": "string", "enum": db::EnrichmentAction::names() },
                     "source": { "type": "string", "enum": db::EnrichmentSource::names() },
                     "confidence": { "type": ["integer", "null"] },
                     "fields": { "type": "array", "items": {

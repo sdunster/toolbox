@@ -154,6 +154,8 @@ async fn list_and_get_follow_membership() {
     .unwrap();
     assert_eq!(got["ticket"]["subject"], "first");
     assert_eq!(got["ticket"]["undeliverableEmails"], json!([]));
+    // The conversation is beside the ticket, not in it.
+    assert!(got["ticket"].get("messages").is_none());
     assert_eq!(got["messages"][0]["kind"], "INBOUND");
     assert_eq!(got["messages"][0]["bodyText"], "Something is broken");
 
@@ -588,4 +590,41 @@ async fn ticket_tools_are_listed_with_schemas_and_missing_args_are_errors() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn an_argument_of_the_wrong_type_is_refused_and_changes_nothing() {
+    let Some(w) = world().await else { return };
+    let ticket = make_ticket(&w, "assigned").await;
+    let t = &w.agent_token;
+    let assign = json!({"ticketId": ticket.id, "userId": w.agent});
+    call_tool(&w.f, t, "assign_ticket", assign).await.unwrap();
+    let get = || call_tool(&w.f, t, "get_ticket", json!({"ticketId": ticket.id}));
+    let before = get().await.unwrap();
+    for (tool, args, refusal) in [
+        (
+            "set_ticket_status",
+            json!({"ticketId": ticket.id, "status": "CLOSED", "quiet": "true"}),
+            "\"quiet\" is the wrong type",
+        ),
+        (
+            "assign_ticket",
+            json!({"ticketId": ticket.id, "userId": 5}),
+            "\"userId\" is the wrong type",
+        ),
+        (
+            "list_tickets",
+            json!({"instanceId": w.instance, "assignedTo": ["x"]}),
+            "\"assignedTo\" is the wrong type",
+        ),
+    ] {
+        let refused = call_tool(&w.f, t, tool, args).await.expect_err(tool);
+        assert_eq!(refused, refusal, "{tool}");
+    }
+    assert_eq!(get().await.unwrap(), before);
+    assert_eq!(customer_mail(&w), 0);
+
+    let unassign = json!({"ticketId": ticket.id, "userId": null});
+    let row = call_tool(&w.f, t, "assign_ticket", unassign).await.unwrap();
+    assert!(row["ticket"]["assigneeUserId"].is_null());
 }
