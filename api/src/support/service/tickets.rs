@@ -71,6 +71,9 @@ pub async fn list(
     if input.status == Some(db::TicketStatus::Deleted) && !user.is_owner(instance_id) {
         return Err(ApiError::forbidden("Only an owner can list deleted tickets").into());
     }
+    live_instance(app, instance_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
 
     let after = input
         .page
@@ -143,6 +146,9 @@ pub async fn search(
     if status == Some(db::TicketStatus::Deleted) && !user.is_owner(instance_id) {
         return Err(ApiError::forbidden("Only an owner can search deleted tickets").into());
     }
+    live_instance(app, instance_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Instance", instance_id))?;
     let search = TicketSearch::parse(query).map_err(|e| anyhow!(e))?;
 
     let mut tickets = app
@@ -174,8 +180,8 @@ pub async fn search(
 }
 
 /// One ticket by id, for a member of its instance or the requester who opened
-/// it. `None` for anyone else who is signed in, a superuser included, exactly
-/// as for an id that doesn't exist.
+/// it. `None` for anyone else who is signed in, a superuser included, and for a
+/// ticket of a deleted instance, exactly as for an id that doesn't exist.
 pub async fn get(
     app: &(impl HasDb + Sync),
     who: Actor<'_>,
@@ -192,7 +198,10 @@ pub async fn get(
     } else {
         false
     };
-    Ok(visible.then_some(ticket))
+    if !visible || live_instance(app, &ticket.instance_id).await?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ticket))
 }
 
 /// Every message on `ticket`, oldest first. **Internal notes are left out for
@@ -279,8 +288,8 @@ pub async fn create_attachment_upload(
 /// ([`notices::send`]), whose failures are only logged: what they are about has
 /// already happened. Staff hear of a reply only once it has been sent.
 ///
-/// A reply that couldn't be sent to anyone, or can't be built, is refused before
-/// anything is written.
+/// A reply that couldn't be sent to anyone or can't be built, or with an
+/// attachment that isn't this instance's, is refused before anything is written.
 pub async fn reply(
     app: &(impl App + HasDb + HasMail + HasStorage + Send + Sync),
     who: Writer<'_>,
@@ -288,9 +297,10 @@ pub async fn reply(
     body: &str,
     attachment_keys: &[String],
 ) -> Result<db::TicketMessage> {
-    let ticket = require_ticket_member(app, *who, ticket_id).await?;
+    let (ticket, instance) = require_ticket_and_instance(app, *who, ticket_id).await?;
     let user_id = who.require_user()?.id;
     let body = require_text(body, "body")?;
+    check_attachment_keys(&ticket, attachment_keys)?;
 
     // Threading is computed from the ticket's *existing* messages,
     // before this reply is created — see `outbound::threading_for`'s
@@ -299,11 +309,6 @@ pub async fn reply(
     let prior_messages = app.db().list_ticket_messages(&ticket.id).await?;
     let threading = outbound::threading_for(&prior_messages);
 
-    let instance = one(app
-        .db()
-        .get_instances(&[ticket.instance_id.as_str()])
-        .await?)
-    .ok_or_else(|| ApiError::not_found("Instance", &ticket.instance_id))?;
     let addresses = app
         .db()
         .list_inbound_addresses_by_instance(&instance.id)
@@ -746,20 +751,42 @@ pub async fn remove_cc(
 }
 
 /// The authorization of every operation on one ticket: fetch it, then check
-/// that the caller is a member of *its* instance. One that doesn't exist and
-/// one in an instance they aren't a member of are the same `NOT_FOUND`, so
-/// this can't be used to learn which ids exist elsewhere. Superusers get no
-/// access.
+/// that the caller is a member of *its* instance. One that doesn't exist, one
+/// in an instance they aren't a member of and one in a deleted instance are the
+/// same `NOT_FOUND`, so this can't be used to learn which ids exist elsewhere.
+/// Superusers get no access.
 async fn require_ticket_member(
     app: &(impl HasDb + Sync),
     who: Actor<'_>,
     ticket_id: &str,
 ) -> Result<db::Ticket> {
+    let (ticket, _) = require_ticket_and_instance(app, who, ticket_id).await?;
+    Ok(ticket)
+}
+
+/// [`require_ticket_member`], with the instance it read.
+async fn require_ticket_and_instance(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    ticket_id: &str,
+) -> Result<(db::Ticket, db::Instance)> {
     who.require_authenticated()?;
-    let ticket = one(app.db().get_tickets(&[ticket_id]).await?)
-        .ok_or_else(|| ApiError::not_found("Ticket", ticket_id))?;
+    let not_found = || ApiError::not_found("Ticket", ticket_id);
+    let ticket = one(app.db().get_tickets(&[ticket_id]).await?).ok_or_else(not_found)?;
     let user = who.require_user()?;
-    Ok(user.member_record("Ticket", ticket_id, Some(ticket), |t| &t.instance_id)?)
+    let ticket = user.member_record("Ticket", ticket_id, Some(ticket), |t| &t.instance_id)?;
+    let instance = live_instance(app, &ticket.instance_id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok((ticket, instance))
+}
+
+/// The instance a ticket is in, unless that has been deleted.
+async fn live_instance(
+    app: &(impl HasDb + Sync),
+    instance_id: &str,
+) -> Result<Option<db::Instance>> {
+    Ok(one(app.db().get_instances(&[instance_id]).await?).filter(|i| !i.deleted))
 }
 
 /// Whether this is the requester who opened `ticket`: their token's address
@@ -773,9 +800,22 @@ fn not_a_member() -> ApiError {
     ApiError::forbidden("Not a member of this ticket's instance")
 }
 
-/// Move every pending upload in `keys` to where `message_id`'s attachments are
-/// kept, returning what to record on the message. A key outside the pending
-/// uploads of the ticket's instance is `FORBIDDEN`.
+/// A key outside the pending uploads of the ticket's instance is `FORBIDDEN`.
+fn check_attachment_keys(ticket: &db::Ticket, keys: &[String]) -> Result<()> {
+    for key in keys {
+        if !attachments::is_pending_key_for_instance(key, &ticket.instance_id) {
+            return Err(ApiError::forbidden(format!(
+                "attachment key {key:?} is not a pending upload for this ticket's instance"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Move every pending upload in `keys`, already checked
+/// ([`check_attachment_keys`]), to where `message_id`'s attachments are kept,
+/// returning what to record on the message.
 async fn move_attachments(
     app: &(impl HasStorage + Sync),
     ticket: &db::Ticket,
@@ -784,12 +824,6 @@ async fn move_attachments(
 ) -> Result<Vec<db::Attachment>> {
     let mut stored = Vec::with_capacity(keys.len());
     for (index, key) in keys.iter().enumerate() {
-        if !attachments::is_pending_key_for_instance(key, &ticket.instance_id) {
-            return Err(ApiError::forbidden(format!(
-                "attachment key {key:?} is not a pending upload for this ticket's instance"
-            ))
-            .into());
-        }
         let filename = key.rsplit('/').next().unwrap_or("attachment").to_string();
         let content_type = attachments::guess_content_type(&filename).to_string();
         let final_key = attachments::attachment_key(&ticket.id, message_id, index, &filename);

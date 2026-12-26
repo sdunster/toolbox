@@ -588,6 +588,11 @@ async fn each_ticket_change_emails_exactly_who_it_should() {
         .await
         .unwrap();
     assert_eq!(w.outbox(), nobody, "recipients, delete");
+    // A restore is a reopen, and says so.
+    tickets::set_status(app, agent, id, open, false)
+        .await
+        .unwrap();
+    assert_eq!(w.outbox(), (customer(), owner()), "restore");
 
     // Kept, oldest first: the reply, the note, and a record of each notice.
     let kinds: Vec<_> = tickets::messages(app, *agent, &w.ticket)
@@ -599,7 +604,7 @@ async fn each_ticket_change_emails_exactly_who_it_should() {
     let count = |kind| kinds.iter().filter(|k| **k == kind).count();
     assert_eq!(count(db::TicketMessageKind::Reply), 1);
     assert_eq!(count(db::TicketMessageKind::Note), 1);
-    assert_eq!(count(db::TicketMessageKind::System), 2);
+    assert_eq!(count(db::TicketMessageKind::System), 3);
 }
 
 #[tokio::test]
@@ -818,5 +823,59 @@ async fn settings_can_be_changed_by_those_they_belong_to() {
     tickets::add_note(app, owner, &w.ticket.id, "Hello")
         .await
         .unwrap();
+    assert_eq!(w.outbox(), (vec![], vec![]));
+}
+
+#[tokio::test]
+async fn a_deleted_instances_tickets_are_not_found() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.ticket.id.as_str());
+    let before = w.stored_ticket().await;
+    let delete = |deleted| {
+        let shape = db::InstanceUpdateShape::SetDeleted(deleted);
+        app.db.update_instance(&w.instance.id, shape)
+    };
+    delete(true).await.unwrap();
+
+    let agent = writer(&w.agent.auth);
+    let tried = ticket_writes(&w, agent).await;
+    assert_all(&tried, Some(ErrorCode::NotFound), "a member");
+    // Exactly what a ticket that never existed says.
+    let refused = tickets::add_note(app, agent, id, "Hello")
+        .await
+        .unwrap_err();
+    let missing = tickets::add_note(app, agent, "nope", "Hello")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string().replace(id, "nope"), missing.to_string());
+    for auth in [&w.agent.auth, &w.requester()] {
+        let got = tickets::get(app, read_write(auth), id).await.unwrap();
+        assert!(got.is_none());
+    }
+    let instance = w.instance.id.as_str();
+    let listed = tickets::list(app, *agent, instance, ListTicketsInput::default()).await;
+    assert_eq!(code(&listed.unwrap_err()), ErrorCode::NotFound);
+    let found = tickets::search(app, *agent, instance, "printer", None).await;
+    assert_eq!(code(&found.unwrap_err()), ErrorCode::NotFound);
+    assert_eq!(w.stored_ticket().await, before);
+    assert_eq!(w.outbox(), (vec![], vec![]));
+
+    // Restored, it is all there again.
+    delete(false).await.unwrap();
+    assert!(tickets::get(app, *agent, id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_reply_with_someone_elses_attachment_is_refused_before_anything_is_written() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.ticket.id.as_str());
+    let agent = writer(&w.agent.auth);
+    let before = w.stored_ticket().await;
+    let keys = ["pending/other-instance/x/b.txt".to_string()];
+    let refused = tickets::reply(app, agent, id, "Hello", &keys).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::Forbidden);
+    let messages = tickets::messages(app, *agent, &w.ticket).await.unwrap();
+    assert!(messages.is_empty());
+    assert_eq!(w.stored_ticket().await, before);
     assert_eq!(w.outbox(), (vec![], vec![]));
 }

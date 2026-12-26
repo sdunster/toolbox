@@ -216,14 +216,13 @@ pub const ACKNOWLEDGEMENT_BODY: &str =
 /// close or reopen, or `None` when `new_status` shouldn't be mailed at all.
 ///
 /// **Only close/reopen mail — assignment, requester/CC edits, and deletion
-/// do not.** This is a documented product decision (see `CLAUDE.md`'s
+/// do not.** Restoring a deleted ticket to open is a reopen. This is a documented product decision (see `CLAUDE.md`'s
 /// "Outbound mail: which ticket updates email" entry): assignment and
 /// requester/CC edits are internal bookkeeping that a customer has no
 /// reason to be notified about, and deleting a ticket is the same kind of
 /// admin housekeeping (spam cleanup, a mistakenly-opened ticket) — not a
-/// resolution a customer is waiting on, so `Deleted` is excluded in either
-/// direction (closing *into* delete, or restoring *out of* it) even though
-/// both go through this same mutation.
+/// resolution a customer is waiting on, so a transition *into* `Deleted` sends
+/// nothing even though it goes through this same mutation.
 pub fn status_notice_body(
     old_status: db::TicketStatus,
     new_status: db::TicketStatus,
