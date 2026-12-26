@@ -288,7 +288,6 @@ pub(crate) fn render_text(body: &str, signature: &str) -> String {
 /// `X-Toolbox-Loop: 1`; `In-Reply-To`/`References` from `threading`; and
 /// a `multipart/alternative` plain-text + HTML body with the instance's
 /// signature appended.
-#[allow(clippy::too_many_arguments)]
 pub fn build_outbound(
     instance: &db::Instance,
     addresses: &[db::InboundAddress],
@@ -297,6 +296,38 @@ pub fn build_outbound(
     cc_emails: &[String],
     body: &str,
     threading: &Threading,
+) -> Result<BuiltMessage> {
+    build_outbound_with_files(
+        instance,
+        addresses,
+        ticket,
+        requester_emails,
+        cc_emails,
+        body,
+        threading,
+        &[],
+    )
+}
+
+/// A file to go with an email.
+#[derive(Clone, Debug)]
+pub struct OutgoingFile {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// [`build_outbound`], with `files` attached.
+#[allow(clippy::too_many_arguments)]
+pub fn build_outbound_with_files(
+    instance: &db::Instance,
+    addresses: &[db::InboundAddress],
+    ticket: &db::Ticket,
+    requester_emails: &[String],
+    cc_emails: &[String],
+    body: &str,
+    threading: &Threading,
+    files: &[OutgoingFile],
 ) -> Result<BuiltMessage> {
     let from_address = primary_inbound_address(addresses).ok_or_else(|| {
         anyhow!(
@@ -364,6 +395,14 @@ pub fn build_outbound(
     }
     if let Some(refs) = &threading.references {
         builder = builder.header("References", Raw::new(refs.clone()));
+    }
+
+    for file in files {
+        builder = builder.attachment(
+            file.content_type.as_str(),
+            file.filename.as_str(),
+            file.bytes.as_slice(),
+        );
     }
 
     let raw = builder

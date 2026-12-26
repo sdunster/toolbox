@@ -69,6 +69,16 @@ local setup, and `SCHEMA.md` for the data model.
   hands internally. That's noise, not signal, so the actual rule implemented (`support/service/`)
   is narrower:
   - `replyToTicket` sends the reply itself (`kind: REPLY`) — the agent's own words, always.
+  - `openTicket` (`tickets::open`, MCP `open_ticket`) **writes to someone first**: any member emails
+    `to`/`cc` (≤ 20, as `submitVerifiedTicket`) from the instance's own address, and that email is
+    the first message (`kind: REPLY`) of a new ticket assigned to the sender. It is built exactly as
+    a reply is, so it carries the ticket's `Reply-To` and answers thread into it; everyone on it
+    shares the one ticket. No acknowledgement. An own inbound address, an instance with none, and
+    a list with nobody deliverable are refused before anything is written.
+  - **Files attached to a reply or an `openTicket` go in the email** as well as being stored
+    (`tickets::load_attachments`, `outbound::build_outbound_with_files`), at most 10 MB in all
+    (`MAX_EMAILED_BYTES`), checked before anything is written. `openTicket`'s are uploaded with
+    `createNewTicketAttachmentUpload`, by instance, since there is no ticket yet.
   - `submitTicket` sends the requester a brief acknowledgement (`kind: SYSTEM`), so the public
     form's result lands in their inbox with the `Reply-To` thread already wired up.
     `submitVerifiedTicket` sends the same acknowledgement to every `to`/`cc` address — see the "API
@@ -88,7 +98,9 @@ local setup, and `SCHEMA.md` for the data model.
     "Broadcasts" entry below.
   - A send failure is handled differently depending on whether the mail _is_ the mutation's
     primary effect or a secondary side effect of one: `replyToTicket` fails the mutation (the
-    message row survives, but the caller is told delivery didn't happen); `submitTicket`'s
+    message row survives, but the caller is told delivery didn't happen); `openTicket` succeeds with
+    `emailSent: false`, because an error would invite a second try and so a second ticket (either
+    way the thread marks a REPLY with no `rfcMessageId` as not sent); `submitTicket`'s
     acknowledgement and `setTicketStatus`'s notice are best-effort — logged on failure, never
     surfacing as a mutation error, since the ticket already exists / the status already changed by
     the time mail is attempted. See the doc comment of `support::service::tickets::reply` for
@@ -103,7 +115,7 @@ local setup, and `SCHEMA.md` for the data model.
 
   | Setting                   | Attribute                           | Default | Meaning                                                                                                                           |
   | ------------------------- | ----------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------- |
-  | `newTicket`               | `notify_new_ticket`                 | `true`  | A new ticket is opened (inbound email or the public submit form)                                                                  |
+  | `newTicket`               | `notify_new_ticket`                 | `true`  | A new ticket is opened (inbound email, the public submit form, or a member's `openTicket`)                                        |
   | `assignedToMe`            | `notify_assigned_to_me`             | `true`  | Someone else assigns a ticket to this member                                                                                      |
   | `assignedToMeUpdated`     | `notify_assigned_to_me_updated`     | `true`  | A ticket assigned to this member gets an update (also covers being unassigned/reassigned away — see below)                        |
   | `unassignedUpdated`       | `notify_unassigned_updated`         | `true`  | An unassigned ticket gets an update                                                                                               |
@@ -1417,7 +1429,7 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
     after the older ones, whose place in `tools/list` is `ORDER` in `mcp/household/mod.rs`.
 
   The ticket tools (`mcp/tickets.rs`) send customer mail exactly as the same action on the site does —
-  see the "Outbound mail" rule above — and say so in their descriptions (`reply_to_ticket` always,
+  see the "Outbound mail" rule above — and say so in their descriptions (`reply_to_ticket` and `open_ticket` always,
   `set_ticket_status` on a close or reopen). Attachments are deliberately not exposed.
   The finance tools are refused for a support instance by the services' own kind check; only
   `send_invoice`/`send_credit_note` send email, and say so in capitals.

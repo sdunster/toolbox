@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use async_graphql::connection::{Connection, EmptyFields};
 use async_graphql::dataloader::DataLoader;
-use async_graphql::{Context, Enum, ID, Object};
+use async_graphql::{Context, Enum, ID, InputObject, Object};
 
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::db;
@@ -570,6 +570,39 @@ impl<A: App + HasDb + HasStorage + Send + Sync + 'static> TicketsQuery<A> {
     }
 }
 
+/// Who to email, and what, to open a ticket with `openTicket`.
+#[derive(InputObject)]
+pub struct OpenTicketInput {
+    /// The ticket's requesters. At least one.
+    to: Vec<String>,
+    #[graphql(default)]
+    cc: Vec<String>,
+    subject: String,
+    /// Plain text.
+    body: String,
+    /// Keys from `createNewTicketAttachmentUpload`, at most 10 MB in all.
+    #[graphql(default)]
+    attachment_keys: Vec<String>,
+}
+
+pub struct OpenedTicket<A: App + HasDb + HasStorage + Send + Sync> {
+    ticket: Ticket<A>,
+    email_sent: bool,
+}
+
+/// What `openTicket` opened.
+#[Object]
+impl<A: App + HasDb + HasStorage + Send + Sync + 'static> OpenedTicket<A> {
+    async fn ticket(&self) -> &Ticket<A> {
+        &self.ticket
+    }
+
+    /// Whether the email went out.
+    async fn email_sent(&self) -> bool {
+        self.email_sent
+    }
+}
+
 pub(super) struct TicketsMutation<A> {
     pub(super) app: Arc<A>,
 }
@@ -609,6 +642,65 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> T
         })
     }
 
+    /// `createAttachmentUpload` for a ticket that isn't open yet, to attach
+    /// with `openTicket`. Members of the instance only.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_new_ticket_attachment_upload(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        filename: String,
+        content_type: String,
+    ) -> Result<AttachmentUpload> {
+        let upload = tickets::create_new_ticket_attachment_upload(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &filename,
+            &content_type,
+        )
+        .await?;
+        Ok(AttachmentUpload {
+            key: upload.key,
+            upload_url: upload.upload_url,
+        })
+    }
+
+    /// **Sends email.** Open a ticket by writing to someone: the email is its
+    /// first message (`kind: REPLY`), from the instance's own address and
+    /// signed like any reply, and the answers to it go into the ticket, which
+    /// is assigned to the caller. Everyone in `to` and `cc` (at most 20)
+    /// shares the one ticket. Any member may.
+    ///
+    /// If the email can't be sent the ticket stays and `emailSent` is
+    /// `false`: calling this again would open a second ticket, so send it
+    /// again with `replyToTicket`.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn open_ticket(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        input: OpenTicketInput,
+    ) -> Result<OpenedTicket<A>> {
+        let opened = tickets::open(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            tickets::OpenTicketInput {
+                to: input.to,
+                cc: input.cc,
+                subject: input.subject,
+                body: input.body,
+                attachment_keys: input.attachment_keys,
+            },
+        )
+        .await?;
+        Ok(OpenedTicket {
+            ticket: Ticket::new(opened.ticket),
+            email_sent: opened.email_sent,
+        })
+    }
+
     /// Reply to a ticket as a member (agent/owner): persists the reply
     /// (`kind: REPLY`), bumps the ticket's activity, builds the outbound
     /// RFC 5322 message (`crate::outbound`) and sends it via
@@ -624,13 +716,8 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> T
     /// upload, this way. Moved (and the message row's `attachments`
     /// stamped) *before* the send is attempted, so a send failure still
     /// leaves a fully-formed, attachment-bearing row behind — consistent
-    /// with the "the row survives" reasoning below. **Not embedded in the
-    /// outbound MIME message itself** — that would mean fetching every
-    /// attachment's bytes back out of storage and re-encoding them into the
-    /// raw message on every reply, which is a real feature but a separate
-    /// one from wiring up storage/move/record; deferred rather than
-    /// half-built here. The stored attachment is still visible (and
-    /// downloadable) in the thread view either way.
+    /// with the "the row survives" reasoning below. They go with the email, and
+    /// are refused before anything is written if they add up to more than 10 MB.
     ///
     /// **On a send failure, this mutation returns `Err` — but the
     /// `ticket_message` row it already created is *not* rolled back.**

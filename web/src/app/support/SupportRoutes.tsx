@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from "react-router";
 import { BroadcastPage } from "../broadcast/BroadcastPage";
 import { NothingHere } from "../NothingHere";
+import { NewTicketPage } from "../tickets/NewTicketPage";
 import { TicketListPage } from "../tickets/TicketListPage";
 import { TicketThreadPage } from "../tickets/TicketThreadPage";
 
@@ -60,6 +61,7 @@ export default function SupportRoutes() {
           />
         }
       />
+      <Route path="tickets/new" element={<NewTicketPage />} />
       <Route path="tickets/:id" element={<TicketThreadPage />} />
       <Route path="broadcast" element={<BroadcastPage />} />
       <Route path="*" element={<NothingHere />} />

@@ -136,6 +136,7 @@ describe("rewriting a pathname", () => {
   it("knows a record's page from a list", () => {
     expect(isRecordPath("/app/acme/tickets/t1")).toBe(true);
     expect(isRecordPath("/app/acme/tickets/mine")).toBe(false);
+    expect(isRecordPath("/app/acme/tickets/new")).toBe(false);
     expect(isRecordPath("/app/ledger/invoices")).toBe(false);
     expect(isRecordPath("/app/ledger/projects/p1")).toBe(true);
     expect(isRecordPath("/app/home/household/explore")).toBe(false);

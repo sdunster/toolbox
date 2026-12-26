@@ -139,6 +139,8 @@ pub struct Recipient {
 pub enum StaffEvent<'a> {
     /// A new ticket was opened — inbound mail or `submitTicket`.
     NewTicket { requester_email: &'a str },
+    /// A member opened a ticket by emailing someone (`openTicket`).
+    OpenedByStaff { to_email: &'a str },
     /// A customer sent a message on an existing ticket (inbound mail).
     CustomerMessage { from_email: &'a str, reopened: bool },
     /// A member replied (`replyToTicket`) — notified only after the
@@ -223,7 +225,9 @@ fn reason_for(
 ) -> Option<Reason> {
     let settings = &membership.notification_settings;
     match event {
-        StaffEvent::NewTicket { .. } => settings.new_ticket.then_some(Reason::NewTicket),
+        StaffEvent::NewTicket { .. } | StaffEvent::OpenedByStaff { .. } => {
+            settings.new_ticket.then_some(Reason::NewTicket)
+        }
         // Assignment doesn't fan out to the rest of the team — only the
         // person handed the ticket and the person it was taken from. Both
         // checked against *this event's* old/new, never the ticket's
@@ -314,6 +318,9 @@ fn headline(
 ) -> String {
     match event {
         StaffEvent::NewTicket { requester_email } => format!("New ticket from {requester_email}"),
+        StaffEvent::OpenedByStaff { to_email } => {
+            format!("{actor_name} opened a ticket by emailing {to_email}")
+        }
         StaffEvent::CustomerMessage {
             from_email,
             reopened: false,

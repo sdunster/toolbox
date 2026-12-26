@@ -93,6 +93,7 @@ function baseTicket() {
         createdAt: Math.floor(Date.now() / 1000) - 7200,
         attachments: [],
         deliveries: [],
+        rfcMessageId: null as string | null,
         openedAt: null as number | null,
         clickedAt: null as number | null,
       },
@@ -113,6 +114,7 @@ function baseTicket() {
         createdAt: Math.floor(Date.now() / 1000) - 3600,
         attachments: [],
         deliveries: [],
+        rfcMessageId: null as string | null,
         openedAt: null as number | null,
         clickedAt: null as number | null,
       },
@@ -182,6 +184,7 @@ describe("TicketThread — delivery status", () => {
       __typename: "TicketMessage",
       id: "msg-sent",
       kind: "REPLY",
+      rfcMessageId: "<sent@example.com>",
       fromEmail: null,
       author: {
         __typename: "User",
@@ -238,6 +241,26 @@ describe("TicketThread — delivery status", () => {
   });
 });
 
+describe("TicketThread — an email that couldn't be sent", () => {
+  it("says so on the message, and on no other kind", async () => {
+    const ticket = baseTicket();
+    ticket.messages.push({
+      ...ticket.messages[1],
+      id: "msg-unsent",
+      kind: "REPLY",
+      bodyText: "We're on it.",
+    });
+    server.use(
+      relayEndpoint.query("TicketThreadHarnessQuery", () =>
+        HttpResponse.json({ data: { ticket } }),
+      ),
+    );
+    renderHarness();
+    const unsent = await screen.findByText(/This email couldn’t be sent/);
+    expect(unsent.closest("li")).toHaveTextContent("We're on it.");
+  });
+});
+
 describe("TicketThread — undeliverable addresses", () => {
   it("flags a requester or CC that Toolbox won't mail", async () => {
     server.use(
@@ -287,6 +310,7 @@ describe("TicketThread — reply mutation", () => {
               __typename: "TicketMessage",
               id: "msg-3",
               kind: "REPLY",
+              rfcMessageId: "<sent@example.com>",
               fromEmail: null,
               author: {
                 __typename: "User",
@@ -331,7 +355,7 @@ describe("TicketThread — reply mutation", () => {
 
   it("shows why a reply was refused when nobody can receive it", async () => {
     const refusal =
-      "Every recipient of this ticket is undeliverable: customer@example.com (hard bounce). Add a working address before replying.";
+      "Every recipient of this ticket is undeliverable: customer@example.com (hard bounce). Add a working address before sending.";
     server.use(
       relayEndpoint.query("TicketThreadHarnessQuery", () =>
         HttpResponse.json({ data: { ticket: baseTicket() } }),

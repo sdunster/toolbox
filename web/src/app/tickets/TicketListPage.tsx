@@ -6,6 +6,8 @@ import type {
   TicketStatusFilterType,
 } from "./__generated__/TicketListPageQuery.graphql";
 import { ticketListQuery } from "../support/pageQueries";
+import { useInstancePaths } from "../SelectedInstanceContext";
+import { ButtonLink } from "../../components/ui/Button";
 import { RequireInstanceKind } from "../RequireInstanceKind";
 import { useCurrentUser } from "../../auth/useCurrentUser";
 import { useRetryableLazyLoadQuery } from "../../components/useRetryableLazyLoadQuery";
@@ -95,12 +97,16 @@ export function TicketListPage({
 }: TicketListPageProps) {
   // In the URL (`?q=`), so opening a result and going back keeps the search.
   const [params, setParams] = useSearchParams();
+  const paths = useInstancePaths();
   const query = params.get("q")?.trim() ?? "";
 
   return (
     <RequireInstanceKind kind="SUPPORT" purpose="see its tickets">
       {(instance) => (
         <>
+          <div className="mb-4 flex justify-end">
+            <ButtonLink to={paths.newTicket()}>New ticket</ButtonLink>
+          </div>
           <TicketSearchForm
             query={query}
             onSearch={(q) => {

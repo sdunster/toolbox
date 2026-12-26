@@ -142,7 +142,7 @@ const INSTRUCTIONS: &str = "Toolbox is a multi-tenant support-ticket and finance
     instances they belong to, and a superuser gets admin functions but no implicit access to \
     any instance's tickets or invoices. Call `whoami` first to learn who you are acting as \
     and which instances (and kinds of instance) you can work in. Ticket tools apply to SUPPORT \
-    instances only. `reply_to_ticket` and closing or reopening a ticket send email to the \
+    instances only. `reply_to_ticket`, `open_ticket` and closing or reopening a ticket send email to the \
     customer and cannot be unsent; internal notes and assignment do not. Finance tools apply \
     to FINANCE instances only. `send_invoice` and `send_credit_note` email the client and \
     cannot be unsent; no other finance tool sends email. `finalize_invoice` and \

@@ -72,6 +72,8 @@ export const pagePreloads: readonly PagePreload[] = [
   ticketList("tickets/all", "ALL"),
   ticketList("tickets/mine", "ALL", { assignedToMe: true }),
   ticketList("tickets/deleted", "DELETED", { ownerOnly: true }),
+  // A form, which asks for nothing: here so it isn't taken for a ticket's id.
+  { path: "tickets/new", queries: () => [] },
   {
     path: "tickets/:id",
     queries: ({ params }) => [

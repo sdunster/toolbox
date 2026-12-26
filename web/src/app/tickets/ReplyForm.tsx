@@ -4,17 +4,12 @@ import type { RecordSourceSelectorProxy } from "relay-runtime";
 import type { ReplyFormMutation } from "./__generated__/ReplyFormMutation.graphql";
 import type { ReplyFormCreateUploadMutation } from "./__generated__/ReplyFormCreateUploadMutation.graphql";
 import { Button } from "../../components/ui/Button";
+import { AttachmentPicker } from "./AttachmentPicker";
+import { useAttachments } from "./useAttachments";
 import {
   relayMutationErrorCode,
   relayMutationErrorMessage,
 } from "../../lib/relayMutationError";
-
-interface PendingAttachment {
-  id: string;
-  filename: string;
-  status: "uploading" | "done" | "error";
-  key?: string;
-}
 
 /**
  * Reply to the customer. Always sends mail (`replyToTicket`'s primary
@@ -32,7 +27,6 @@ interface PendingAttachment {
  */
 export function ReplyForm({ ticketId }: { ticketId: string }) {
   const [body, setBody] = useState("");
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const [commitUpload] = useMutation<ReplyFormCreateUploadMutation>(graphql`
@@ -69,68 +63,23 @@ export function ReplyForm({ ticketId }: { ticketId: string }) {
     }
   `);
 
-  async function handleFilesSelected(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    for (const file of Array.from(files)) {
-      const pendingId = `${file.name}-${Date.now()}-${Math.random()}`;
-      setAttachments((prev) => [
-        ...prev,
-        { id: pendingId, filename: file.name, status: "uploading" },
-      ]);
-      try {
-        const key = await new Promise<string>((resolve, reject) => {
-          commitUpload({
-            variables: {
-              ticketId,
-              filename: file.name,
-              contentType: file.type || "application/octet-stream",
-            },
-            onCompleted: (response) => {
-              const upload = response.createAttachmentUpload;
-              fetch(upload.uploadUrl, {
-                method: "PUT",
-                headers: {
-                  "Content-Type": file.type || "application/octet-stream",
-                },
-                body: file,
-              })
-                .then((res) => {
-                  if (!res.ok)
-                    throw new Error(`Upload failed: HTTP ${res.status}`);
-                  resolve(upload.key);
-                })
-                .catch(reject);
-            },
-            onError: reject,
-          });
+  const files = useAttachments(
+    (filename, contentType) =>
+      new Promise((resolve, reject) => {
+        commitUpload({
+          variables: { ticketId, filename, contentType },
+          onCompleted: (response) => resolve(response.createAttachmentUpload),
+          onError: reject,
         });
-        setAttachments((prev) =>
-          prev.map((a) =>
-            a.id === pendingId ? { ...a, status: "done", key } : a,
-          ),
-        );
-      } catch {
-        setAttachments((prev) =>
-          prev.map((a) => (a.id === pendingId ? { ...a, status: "error" } : a)),
-        );
-      }
-    }
-  }
+      }),
+  );
 
-  function removeAttachment(id: string) {
-    setAttachments((prev) => prev.filter((a) => a.id !== id));
-  }
-
-  const uploading = attachments.some((a) => a.status === "uploading");
-  const canSubmit = body.trim().length > 0 && !uploading && !isReplying;
+  const canSubmit = body.trim().length > 0 && files.ready && !isReplying;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!canSubmit) return;
     setError(null);
-    const attachmentKeys = attachments
-      .filter((a) => a.status === "done" && a.key)
-      .map((a) => a.key as string);
 
     const updater = (store: RecordSourceSelectorProxy) => {
       const ticketRecord = store.get(ticketId);
@@ -141,11 +90,11 @@ export function ReplyForm({ ticketId }: { ticketId: string }) {
     };
 
     commitReply({
-      variables: { ticketId, body, attachmentKeys },
+      variables: { ticketId, body, attachmentKeys: files.keys },
       updater,
       onCompleted: () => {
         setBody("");
-        setAttachments([]);
+        files.clear();
       },
       // CONFLICT is the API refusing a reply nobody could receive (every
       // recipient is undeliverable — see `replyToTicket`): its message names
@@ -175,45 +124,7 @@ export function ReplyForm({ ticketId }: { ticketId: string }) {
         onChange={(e) => setBody(e.target.value)}
       />
 
-      <div className="flex flex-col gap-2">
-        <label className="text-sm text-ink-muted">
-          Attach files
-          <input
-            type="file"
-            multiple
-            className="mt-1 block w-full text-sm text-ink"
-            onChange={(e) => {
-              void handleFilesSelected(e.target.files);
-              e.target.value = "";
-            }}
-          />
-        </label>
-        {attachments.length > 0 && (
-          <ul className="flex flex-col gap-1 text-sm">
-            {attachments.map((a) => (
-              <li key={a.id} className="flex items-center gap-2 text-ink-muted">
-                <span>{a.filename}</span>
-                <span>
-                  {a.status === "uploading" && "uploading…"}
-                  {a.status === "done" && "uploaded"}
-                  {a.status === "error" && (
-                    <span className="text-red-600 dark:text-red-400">
-                      upload failed
-                    </span>
-                  )}
-                </span>
-                <button
-                  type="button"
-                  className="cursor-pointer text-xs underline"
-                  onClick={() => removeAttachment(a.id)}
-                >
-                  Remove
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+      <AttachmentPicker files={files} />
 
       {error && (
         <p role="alert" className="text-sm text-red-600 dark:text-red-400">

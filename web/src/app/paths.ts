@@ -35,6 +35,7 @@ export function instancePaths(slug: string) {
     `${root}/${section}/${encodeURIComponent(id)}`;
   return {
     tickets: (list: TicketListName = "open") => `${root}/tickets/${list}`,
+    newTicket: () => `${root}/tickets/new`,
     ticket: (id: string) => record("tickets", id),
     broadcast: () => `${root}/broadcast`,
 

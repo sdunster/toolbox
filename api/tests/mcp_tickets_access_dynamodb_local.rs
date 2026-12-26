@@ -80,6 +80,9 @@ fn arguments(w: &World, tool: &str) -> Value {
         "search_tickets" => json!({ "instanceId": w.instance, "query": "printer" }),
         "get_ticket" => json!({ "ticketId": ticket }),
         "reply_to_ticket" | "add_internal_note" => json!({ "ticketId": ticket, "body": "Hello" }),
+        "open_ticket" => json!({
+            "instanceId": w.instance, "to": ["new@example.com"], "subject": "Hi", "body": "Hello",
+        }),
         "set_ticket_status" => json!({ "ticketId": ticket, "status": "CLOSED" }),
         "assign_ticket" => json!({ "ticketId": ticket, "userId": w.colleague }),
         "update_ticket_recipients" => json!({
@@ -91,7 +94,7 @@ fn arguments(w: &World, tool: &str) -> Value {
 
 fn family<'a>(w: &'a World, arguments: &'a dyn Fn(&str) -> Value) -> Family<'a> {
     let tools = access::ticket_tools();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     Family {
         f: &w.f,
         tools,
@@ -99,12 +102,23 @@ fn family<'a>(w: &'a World, arguments: &'a dyn Fn(&str) -> Value) -> Family<'a> 
     }
 }
 
-/// The ticket and its messages as stored, and how much mail has been sent.
+/// The instance's tickets and the ticket's messages as stored, and how much mail
+/// has been sent.
 async fn stored(w: &World) -> (String, String, usize) {
     let db = w.f.db();
     let mail = &w.f.app.mail;
+    let page = db::ListTicketsPage {
+        after: None,
+        before: None,
+        limit: 10,
+        descending: true,
+    };
+    let tickets = db
+        .list_tickets(&w.instance, db::TicketListFilter::Visible, page)
+        .await
+        .unwrap();
     (
-        format!("{:?}", db.get_tickets(&[&w.ticket]).await.unwrap()),
+        format!("{tickets:?}"),
         format!("{:?}", db.list_ticket_messages(&w.ticket).await.unwrap()),
         mail.sent().len() + mail.sent_raw().len(),
     )

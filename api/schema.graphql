@@ -4262,6 +4262,23 @@ type MutationRoot {
 	"""
 	createAttachmentUpload(ticketId: ID!, filename: String!, contentType: String!): AttachmentUpload!
 	"""
+	`createAttachmentUpload` for a ticket that isn't open yet, to attach
+	with `openTicket`. Members of the instance only.
+	"""
+	createNewTicketAttachmentUpload(instanceId: ID!, filename: String!, contentType: String!): AttachmentUpload!
+	"""
+	**Sends email.** Open a ticket by writing to someone: the email is its
+	first message (`kind: REPLY`), from the instance's own address and
+	signed like any reply, and the answers to it go into the ticket, which
+	is assigned to the caller. Everyone in `to` and `cc` (at most 20)
+	shares the one ticket. Any member may.
+	
+	If the email can't be sent the ticket stays and `emailSent` is
+	`false`: calling this again would open a second ticket, so send it
+	again with `replyToTicket`.
+	"""
+	openTicket(instanceId: ID!, input: OpenTicketInput!): OpenedTicket!
+	"""
 	Reply to a ticket as a member (agent/owner): persists the reply
 	(`kind: REPLY`), bumps the ticket's activity, builds the outbound
 	RFC 5322 message (`crate::outbound`) and sends it via
@@ -4277,13 +4294,8 @@ type MutationRoot {
 	upload, this way. Moved (and the message row's `attachments`
 	stamped) *before* the send is attempted, so a send failure still
 	leaves a fully-formed, attachment-bearing row behind — consistent
-	with the "the row survives" reasoning below. **Not embedded in the
-	outbound MIME message itself** — that would mean fetching every
-	attachment's bytes back out of storage and re-encoding them into the
-	raw message on every reply, which is a real feature but a separate
-	one from wiring up storage/move/record; deferred rather than
-	half-built here. The stored attachment is still visible (and
-	downloadable) in the thread view either way.
+	with the "the row survives" reasoning below. They go with the email, and
+	are refused before anything is written if they add up to more than 10 MB.
 	
 	**On a send failure, this mutation returns `Err` — but the
 	`ticket_message` row it already created is *not* rolled back.**
@@ -5406,6 +5418,37 @@ type OauthGrant {
 	The connection can look but not change anything.
 	"""
 	readOnly: Boolean!
+}
+
+"""
+Who to email, and what, to open a ticket with `openTicket`.
+"""
+input OpenTicketInput {
+	"""
+	The ticket's requesters. At least one.
+	"""
+	to: [String!]!
+	cc: [String!]! = []
+	subject: String!
+	"""
+	Plain text.
+	"""
+	body: String!
+	"""
+	Keys from `createNewTicketAttachmentUpload`, at most 10 MB in all.
+	"""
+	attachmentKeys: [String!]! = []
+}
+
+"""
+What `openTicket` opened.
+"""
+type OpenedTicket {
+	ticket: Ticket!
+	"""
+	Whether the email went out.
+	"""
+	emailSent: Boolean!
 }
 
 """

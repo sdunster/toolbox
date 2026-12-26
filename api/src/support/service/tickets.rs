@@ -6,7 +6,9 @@
 
 use anyhow::{Context as _, Result, anyhow};
 
-use super::{notices, one, require_text};
+use tracing::warn;
+
+use super::{notices, one, require_text, support_instance};
 use crate::access::{Actor, Requester, Writer};
 use crate::app::{App, HasDb, HasMail, HasStorage};
 use crate::db;
@@ -14,9 +16,9 @@ use crate::db::prelude::*;
 use crate::error::ApiError;
 use crate::inbound::attachments;
 use crate::mail::Handler as _;
-use crate::outbound;
+use crate::outbound::{self, OutgoingFile};
 use crate::page::{Page, TwoWayPageRequest, fetch_limit, pagination_args};
-use crate::recipients::normalize_ticket_email;
+use crate::recipients::{normalize_ticket_email, normalize_verified_recipients};
 use crate::staff_notify::{self, Performer, StaffEvent};
 use crate::storage::Handler as _;
 use crate::suppression;
@@ -48,6 +50,27 @@ pub struct SearchResult {
     pub searched_count: usize,
     /// Whether that was every ticket there is.
     pub complete: bool,
+}
+
+/// A ticket to open by emailing someone ([`open`]).
+#[derive(Clone, Debug, Default)]
+pub struct OpenTicketInput {
+    /// Who the email is to: the ticket's requesters. At least one.
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    /// From [`create_new_ticket_attachment_upload`].
+    pub attachment_keys: Vec<String>,
+}
+
+/// The ticket [`open`] opened.
+#[derive(Clone, Debug)]
+pub struct OpenedTicket {
+    pub ticket: db::Ticket,
+    /// `false` when the email couldn't be sent, though the ticket is there with
+    /// what it would have said.
+    pub email_sent: bool,
 }
 
 /// Where to upload an attachment: `key` is what [`reply`] takes, `upload_url`
@@ -267,18 +290,143 @@ pub async fn create_attachment_upload(
     content_type: &str,
 ) -> Result<AttachmentUpload> {
     let ticket = require_ticket_member(app, *who, ticket_id).await?;
+    attachment_upload(app, &ticket.instance_id, filename, content_type).await
+}
+
+/// [`create_attachment_upload`], for a ticket that isn't open yet ([`open`]).
+/// Members only.
+pub async fn create_new_ticket_attachment_upload(
+    app: &(impl HasDb + HasStorage + Sync),
+    who: Writer<'_>,
+    instance_id: &str,
+    filename: &str,
+    content_type: &str,
+) -> Result<AttachmentUpload> {
+    who.require_member(instance_id)?;
+    let instance = support_instance(app, instance_id).await?;
+    attachment_upload(app, &instance.id, filename, content_type).await
+}
+
+async fn attachment_upload(
+    app: &(impl HasStorage + Sync),
+    instance_id: &str,
+    filename: &str,
+    content_type: &str,
+) -> Result<AttachmentUpload> {
     let safe_name = attachments::sanitize_filename(Some(filename), 0);
-    let key = attachments::pending_key(&ticket.instance_id, &crate::dynamodb::new_id(), &safe_name);
+    let key = attachments::pending_key(instance_id, &crate::dynamodb::new_id(), &safe_name);
     let upload_url = app.storage().presign_put(&key, content_type).await?;
     Ok(AttachmentUpload { key, upload_url })
+}
+
+/// **Sends email.** Write to someone who hasn't written to us: a new ticket,
+/// assigned to whoever sends it, whose first message is the email. It goes from
+/// the instance's own address with the ticket's `Reply-To`, exactly as a
+/// [`reply`] does, so answers go into the ticket; everyone in `to` and `cc`
+/// shares the one ticket. No acknowledgement follows it. Any member may.
+///
+/// Refused before anything is written: a bad address, more than
+/// `recipients::MAX_VERIFIED_TICKET_RECIPIENTS`, one of the instance's own
+/// inbound addresses, nobody who can be delivered to, attachments that aren't
+/// this instance's or are too big, and an instance with no address to send from.
+///
+/// **A send failure doesn't fail this**: the ticket is open by then, and an error
+/// would invite another try and a second ticket. `email_sent` says so instead,
+/// and the message stays on the ticket without an `rfc_message_id`.
+pub async fn open(
+    app: &(impl App + HasDb + HasMail + HasStorage + Send + Sync),
+    who: Writer<'_>,
+    instance_id: &str,
+    input: OpenTicketInput,
+) -> Result<OpenedTicket> {
+    who.require_member(instance_id)?;
+    let user_id = who.require_user()?.id;
+    let instance = support_instance(app, instance_id).await?;
+    let subject = require_text(&input.subject, "subject")?;
+    let body = require_text(&input.body, "body")?;
+    let (to, cc) = normalize_verified_recipients(&input.to, &input.cc)?;
+
+    let addresses = app
+        .db()
+        .list_inbound_addresses_by_instance(&instance.id)
+        .await?;
+    if outbound::primary_inbound_address(&addresses).is_none() {
+        return Err(ApiError::conflict(
+            "This instance has no inbound address to send email from. Add one first.",
+        )
+        .into());
+    }
+    if let Some(own) = to
+        .iter()
+        .chain(&cc)
+        .find(|email| outbound::is_own_address(&addresses, email))
+    {
+        return Err(anyhow!(
+            "{own:?} is one of this instance's own addresses, so it can't be emailed from here"
+        ));
+    }
+    let recipients = deliverable(app, &to, &cc, "openTicket").await?;
+    let files = load_attachments(app, &instance.id, &input.attachment_keys).await?;
+
+    let number = app.db().increment_ticket_counter(&instance.id).await?;
+    let mut ticket = app
+        .db()
+        .create_ticket(&instance.id, number, subject, &to, &cc)
+        .await?;
+    app.db()
+        .update_ticket(
+            &ticket.id,
+            db::TicketUpdateShape::SetStatusAndAssignee {
+                instance_id: &instance.id,
+                status: ticket.status,
+                assignee_user_id: Some(user_id),
+                now: ticket.last_activity_at,
+            },
+        )
+        .await?;
+    ticket.assignee_user_id = Some(user_id.to_string());
+    ticket.has_attachments = !files.is_empty();
+
+    let threading = outbound::Threading::default();
+    let built = outbound::build_outbound_with_files(
+        &instance,
+        &addresses,
+        &ticket,
+        &recipients.to,
+        &recipients.cc,
+        body,
+        &threading,
+        &files,
+    )?;
+    let keys = &input.attachment_keys;
+    let msg = store_reply(app, &ticket, user_id, body, &built, &threading, keys, files).await?;
+    let email_sent = match send_reply(app, &ticket, &msg, &built).await {
+        Ok(_) => true,
+        Err(e) => {
+            warn!("open_ticket: ticket {} is open but {e:#}", ticket.id);
+            false
+        }
+    };
+
+    staff_notify::notify_staff(
+        app,
+        &ticket,
+        Some(user_id),
+        StaffEvent::OpenedByStaff { to_email: &to[0] },
+        Performer::User { id: user_id },
+        Some(body),
+    )
+    .await;
+    Ok(OpenedTicket { ticket, email_sent })
 }
 
 /// **Sends email.** Reply to a ticket's requesters and CCs, less any address
 /// that can't be delivered to, then tell the staff who want to know.
 ///
 /// `attachment_keys` are keys from [`create_attachment_upload`]; one that isn't a
-/// pending upload of this ticket's instance is refused. They are stored with the
-/// message but not put in the email itself.
+/// pending upload of this ticket's instance is refused, as are more than
+/// [`MAX_EMAILED_BYTES`] of them. They go with the email and are stored with the
+/// message.
 ///
 /// **A send failure is this operation's failure, but the message stays.** What
 /// the agent typed is the record of what they tried to say, and shouldn't be lost
@@ -300,8 +448,6 @@ pub async fn reply(
     let (ticket, instance) = require_ticket_and_instance(app, *who, ticket_id).await?;
     let user_id = who.require_user()?.id;
     let body = require_text(body, "body")?;
-    check_attachment_keys(&ticket, attachment_keys)?;
-
     // Threading is computed from the ticket's *existing* messages,
     // before this reply is created — see `outbound::threading_for`'s
     // doc comment for why it chains from the last message that
@@ -314,26 +460,14 @@ pub async fn reply(
         .list_inbound_addresses_by_instance(&instance.id)
         .await?;
 
-    // Suppressed addresses (a past hard bounce or spam complaint —
-    // `crate::suppression`) are left off this reply, and off the stored
-    // row's `to`/`cc`. If that leaves nobody, refuse before persisting
-    // anything, naming them: the agent needs to fix the recipients, and
-    // a row for a reply nobody could receive would only mislead.
-    let recipients = suppression::filter_recipients(
+    let recipients = deliverable(
         app,
         &ticket.requester_emails,
         &ticket.cc_emails,
         "replyToTicket",
     )
-    .await;
-    if recipients.to.is_empty() && recipients.cc.is_empty() && !recipients.suppressed.is_empty() {
-        return Err(ApiError::conflict(format!(
-            "Every recipient of this ticket is undeliverable: {}. Add a working address \
-             before replying.",
-            suppression::describe_all(&recipients.suppressed)
-        ))
-        .into());
-    }
+    .await?;
+    let files = load_attachments(app, &ticket.instance_id, attachment_keys).await?;
 
     // Built (and can fail on a configuration problem — no inbound
     // address, no recipients left once our own are excluded) *before*
@@ -341,7 +475,7 @@ pub async fn reply(
     // never creates a dangling message row in the first place. That's
     // a different failure mode from the send failure this function's doc
     // comment is about: this one means the reply was never attempted.
-    let built = outbound::build_outbound(
+    let built = outbound::build_outbound_with_files(
         &instance,
         &addresses,
         &ticket,
@@ -349,23 +483,20 @@ pub async fn reply(
         &recipients.cc,
         body,
         &threading,
+        &files,
     )?;
 
-    let msg = app
-        .db()
-        .create_ticket_message(
-            &ticket.id,
-            db::TicketMessageKind::Reply,
-            Some(user_id),
-            None,
-            &built.to,
-            &built.cc,
-            Some(body),
-            None,
-            threading.in_reply_to.as_deref(),
-            threading.references.as_deref(),
-        )
-        .await?;
+    let msg = store_reply(
+        app,
+        &ticket,
+        user_id,
+        body,
+        &built,
+        &threading,
+        attachment_keys,
+        files,
+    )
+    .await?;
 
     app.db()
         .update_ticket(
@@ -376,44 +507,9 @@ pub async fn reply(
         )
         .await?;
 
-    let stored_attachments = move_attachments(app, &ticket, &msg.id, attachment_keys).await?;
-    if !stored_attachments.is_empty() {
-        app.db()
-            .update_ticket_message(
-                &msg.id,
-                db::TicketMessageUpdateShape::SetAttachments {
-                    attachments: &stored_attachments,
-                },
-            )
-            .await?;
-        // Denormalise onto the ticket so a list row can show a paperclip
-        // without reading every message of every ticket on the page.
-        app.db()
-            .update_ticket(&ticket.id, db::TicketUpdateShape::MarkHasAttachments)
-            .await?;
-    }
-
     // From here on, the row exists no matter what happens next — see
     // this function's doc comment.
-    let message_id = app
-        .mail()
-        .send_raw_tagged(
-            &built.raw,
-            &built.to,
-            &built.cc,
-            &crate::ticket_delivery::send_tags(&ticket.id),
-        )
-        .await
-        .with_context(|| format!("sending reply for ticket {}", ticket.id))?;
-
-    app.db()
-        .update_ticket_message(
-            &msg.id,
-            db::TicketMessageUpdateShape::SetRfcMessageId {
-                rfc_message_id: &message_id,
-            },
-        )
-        .await?;
+    let message_id = send_reply(app, &ticket, &msg, &built).await?;
 
     // Best-effort staff notice — only after the customer-facing send
     // above actually succeeded (this line is unreached otherwise, since
@@ -430,7 +526,6 @@ pub async fn reply(
 
     Ok(db::TicketMessage {
         rfc_message_id: Some(message_id),
-        attachments: stored_attachments,
         ..msg
     })
 }
@@ -800,43 +895,165 @@ fn not_a_member() -> ApiError {
     ApiError::forbidden("Not a member of this ticket's instance")
 }
 
-/// A key outside the pending uploads of the ticket's instance is `FORBIDDEN`.
-fn check_attachment_keys(ticket: &db::Ticket, keys: &[String]) -> Result<()> {
-    for key in keys {
-        if !attachments::is_pending_key_for_instance(key, &ticket.instance_id) {
+/// Who a staff member's email can go to, leaving off any suppressed address (a
+/// past hard bounce or spam complaint, `crate::suppression`). Refused, naming
+/// them, if that leaves nobody: the sender has to fix the recipients, and a
+/// message nobody could receive would only mislead.
+async fn deliverable(
+    app: &(impl HasDb + Sync),
+    to: &[String],
+    cc: &[String],
+    context: &str,
+) -> Result<suppression::Filtered> {
+    let recipients = suppression::filter_recipients(app, to, cc, context).await;
+    if recipients.to.is_empty() && recipients.cc.is_empty() && !recipients.suppressed.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "Every recipient of this ticket is undeliverable: {}. Add a working address \
+             before sending.",
+            suppression::describe_all(&recipients.suppressed)
+        ))
+        .into());
+    }
+    Ok(recipients)
+}
+
+/// The most the files of one email may add up to. Encoding makes them a third
+/// bigger, and many mail servers refuse a message over 20 MB or so.
+pub const MAX_EMAILED_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The pending uploads in `keys`, to go with an email. Nothing is moved yet. One
+/// outside this instance's is `FORBIDDEN`; one that was never uploaded, and
+/// more than [`MAX_EMAILED_BYTES`] of them, are refused.
+async fn load_attachments(
+    app: &(impl HasStorage + Sync),
+    instance_id: &str,
+    keys: &[String],
+) -> Result<Vec<OutgoingFile>> {
+    for (index, key) in keys.iter().enumerate() {
+        if keys[..index].contains(key) {
+            return Err(anyhow!("attachment key {key:?} is given twice"));
+        }
+        if !attachments::is_pending_key_for_instance(key, instance_id) {
             return Err(ApiError::forbidden(format!(
                 "attachment key {key:?} is not a pending upload for this ticket's instance"
             ))
             .into());
         }
     }
-    Ok(())
-}
-
-/// Move every pending upload in `keys`, already checked
-/// ([`check_attachment_keys`]), to where `message_id`'s attachments are kept,
-/// returning what to record on the message.
-async fn move_attachments(
-    app: &(impl HasStorage + Sync),
-    ticket: &db::Ticket,
-    message_id: &str,
-    keys: &[String],
-) -> Result<Vec<db::Attachment>> {
-    let mut stored = Vec::with_capacity(keys.len());
-    for (index, key) in keys.iter().enumerate() {
-        let filename = key.rsplit('/').next().unwrap_or("attachment").to_string();
-        let content_type = attachments::guess_content_type(&filename).to_string();
-        let final_key = attachments::attachment_key(&ticket.id, message_id, index, &filename);
-        app.storage().move_object(key, &final_key).await?;
-        let size = app.storage().object_size(&final_key).await.unwrap_or(0);
-        stored.push(db::Attachment {
-            s3_key: final_key,
+    let mut total = 0;
+    for key in keys {
+        total += app
+            .storage()
+            .object_size(key)
+            .await
+            .with_context(|| format!("attachment {:?} isn't uploaded", filename_of(key)))?;
+    }
+    if total > MAX_EMAILED_BYTES {
+        return Err(ApiError::conflict(format!(
+            "The attachments add up to more than {} MB, which is too much to email.",
+            MAX_EMAILED_BYTES / 1024 / 1024
+        ))
+        .into());
+    }
+    let mut files = Vec::with_capacity(keys.len());
+    for key in keys {
+        let filename = filename_of(key).to_string();
+        files.push(OutgoingFile {
+            content_type: attachments::guess_content_type(&filename).to_string(),
+            bytes: app.storage().get_bytes(key).await?,
             filename,
-            content_type,
-            size,
         });
     }
-    Ok(stored)
+    Ok(files)
+}
+
+fn filename_of(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or("attachment")
+}
+
+/// Record the email in `built` as a message by `user_id` that hasn't been sent
+/// yet, moving `files`, whose keys are `keys`, to where its attachments are kept.
+#[allow(clippy::too_many_arguments)]
+async fn store_reply(
+    app: &(impl HasDb + HasStorage + Sync),
+    ticket: &db::Ticket,
+    user_id: &str,
+    body: &str,
+    built: &outbound::BuiltMessage,
+    threading: &outbound::Threading,
+    keys: &[String],
+    files: Vec<OutgoingFile>,
+) -> Result<db::TicketMessage> {
+    let mut msg = app
+        .db()
+        .create_ticket_message(
+            &ticket.id,
+            db::TicketMessageKind::Reply,
+            Some(user_id),
+            None,
+            &built.to,
+            &built.cc,
+            Some(body),
+            None,
+            threading.in_reply_to.as_deref(),
+            threading.references.as_deref(),
+        )
+        .await?;
+    if files.is_empty() {
+        return Ok(msg);
+    }
+    for (index, (key, file)) in keys.iter().zip(files).enumerate() {
+        let s3_key = attachments::attachment_key(&ticket.id, &msg.id, index, &file.filename);
+        app.storage().move_object(key, &s3_key).await?;
+        msg.attachments.push(db::Attachment {
+            s3_key,
+            filename: file.filename,
+            content_type: file.content_type,
+            size: file.bytes.len() as u64,
+        });
+    }
+    app.db()
+        .update_ticket_message(
+            &msg.id,
+            db::TicketMessageUpdateShape::SetAttachments {
+                attachments: &msg.attachments,
+            },
+        )
+        .await?;
+    // Denormalise onto the ticket so a list row can show a paperclip
+    // without reading every message of every ticket on the page.
+    app.db()
+        .update_ticket(&ticket.id, db::TicketUpdateShape::MarkHasAttachments)
+        .await?;
+    Ok(msg)
+}
+
+/// Send what [`store_reply`] recorded as `msg`, and record that it went.
+async fn send_reply(
+    app: &(impl HasDb + HasMail + Sync),
+    ticket: &db::Ticket,
+    msg: &db::TicketMessage,
+    built: &outbound::BuiltMessage,
+) -> Result<String> {
+    let message_id = app
+        .mail()
+        .send_raw_tagged(
+            &built.raw,
+            &built.to,
+            &built.cc,
+            &crate::ticket_delivery::send_tags(&ticket.id),
+        )
+        .await
+        .with_context(|| format!("sending reply for ticket {}", ticket.id))?;
+    app.db()
+        .update_ticket_message(
+            &msg.id,
+            db::TicketMessageUpdateShape::SetRfcMessageId {
+                rfc_message_id: &message_id,
+            },
+        )
+        .await?;
+    Ok(message_id)
 }
 
 /// Every ticket with this status, or every one that isn't deleted.

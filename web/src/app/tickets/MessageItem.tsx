@@ -11,6 +11,7 @@ import { formatTimestamp } from "../../lib/dates";
 const messageItemFragment = graphql`
   fragment MessageItem_message on TicketMessage {
     kind
+    rfcMessageId
     fromEmail
     author {
       name
@@ -174,6 +175,12 @@ export function MessageItem({ message }: { message: MessageItem_message$key }) {
         clickedAt={data.clickedAt}
         className="mt-1"
       />
+
+      {data.kind === "REPLY" && data.rfcMessageId == null && (
+        <p className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">
+          This email couldn&rsquo;t be sent. Send it again as a reply.
+        </p>
+      )}
 
       <div className="mt-2 text-sm whitespace-pre-wrap text-ink">
         {data.bodyText ?? (

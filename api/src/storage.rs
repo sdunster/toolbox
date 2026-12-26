@@ -17,8 +17,9 @@
 //! - `attachments/{ticket_id}/{message_id}/{n}/{filename}` — a stored
 //!   attachment, whether it arrived inbound or was uploaded by an agent.
 //! - `pending/{instance_id}/{nanoid}/{filename}` — an agent's upload
-//!   (`createAttachmentUpload`) not yet attached to a message; moved into
-//!   its final `attachments/…` key by `replyToTicket`.
+//!   (`createAttachmentUpload`, `createNewTicketAttachmentUpload`) not yet
+//!   attached to a message; moved into its final `attachments/…` key by
+//!   `replyToTicket` or `openTicket`.
 //! - `invoices/{instance_id}/{invoice_id}/Invoice-{displayNumber}.pdf` — a
 //!   finalized invoice's rendered PDF (`finance::service::documents::download_invoice_pdf`),
 //!   written once and cached forever (`db::Invoice.pdf_s3_key`) — see

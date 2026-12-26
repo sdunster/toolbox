@@ -124,6 +124,7 @@ function listOfRecord(rest: readonly string[]): string[] | null {
   switch (toSection(section)) {
     case "tickets":
       return page !== undefined &&
+        page.toLowerCase() !== "new" &&
         !TICKET_LISTS.some((list) => list === page.toLowerCase())
         ? ["tickets", "open"]
         : null;

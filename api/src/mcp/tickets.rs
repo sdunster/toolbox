@@ -11,6 +11,7 @@
 //! sends (see CLAUDE.md's "Outbound mail" house rule) — the tool descriptions
 //! say so, because an AI client should know before it acts:
 //!   - `reply_to_ticket` emails the requesters and CCs, always;
+//!   - `open_ticket` emails whoever it is told to, always;
 //!   - `set_ticket_status` emails them a brief notice on a close or a reopen
 //!     (not on a delete, nor when `quiet` is set);
 //!   - notes, assignment and recipient edits send no customer mail.
@@ -36,7 +37,7 @@ use crate::access::{Actor, Writer};
 use crate::account::service::{instances, members};
 use crate::db;
 use crate::page::PageRequest;
-use crate::support::service::tickets::{self, ListTicketsInput};
+use crate::support::service::tickets::{self, ListTicketsInput, OpenTicketInput};
 
 use super::args::{Choice, Flat, OrDefault, Paging, choice_args, choices, tool_args};
 use super::typed::{Tool, ToolApp, listing, listing_schema, split_page, wrap};
@@ -92,6 +93,30 @@ pub fn tools<A: ToolApp>() -> Vec<Tool<A>> {
             reply_to_ticket,
         )
         .returns(|| wrap("message", message_schema()))
+        .destructive(false)
+        .open_world(true),
+        Tool::write(
+            "open_ticket",
+            "Open ticket by emailing someone",
+            "Email someone who hasn't written in, and open a ticket their replies \
+             go into, assigned to you. **This sends a customer-facing email** from the \
+             instance's support address with your message as written, and cannot be unsent: \
+             use it only when the user has asked for this email, and have them approve the \
+             recipients and wording. Everyone in `to` and `cc` (at most 20) sees each other and \
+             shares the one ticket. Plain text; the instance's signature is added. To answer \
+             an existing ticket use `reply_to_ticket`. Each call opens another ticket, so \
+             don't repeat one: if `emailSent` is false the ticket is open but the email didn't \
+             go, so send it again with `reply_to_ticket`.",
+            open_ticket,
+        )
+        .returns(|| {
+            json!({
+                "type": "object",
+                "properties": { "ticket": ticket_schema(), "emailSent": { "type": "boolean" } },
+                "required": ["ticket", "emailSent"],
+            })
+        })
+        .short_title("Open ticket")
         .destructive(false)
         .open_world(true),
         Tool::write(
@@ -249,6 +274,14 @@ tool_args! {
         body: String = "The reply, plain text.",
     }
 
+    struct Open {
+        instance_id: String,
+        to: Vec<String> = "Email addresses: the ticket's requesters.",
+        cc: Option<Vec<String>>,
+        subject: String,
+        body: String = "The email, plain text.",
+    }
+
     struct Note {
         ticket_id: String,
         body: String,
@@ -326,6 +359,21 @@ async fn get_ticket(app: &impl ToolApp, who: Actor<'_>, args: GetTicket) -> Resu
 async fn reply_to_ticket(app: &impl ToolApp, who: Writer<'_>, args: Reply) -> Result<Value> {
     let message = tickets::reply(app, who, &args.ticket_id, &args.body, &[]).await?;
     Ok(json!({ "message": MessageView::from(&message) }))
+}
+
+async fn open_ticket(app: &impl ToolApp, who: Writer<'_>, args: Open) -> Result<Value> {
+    let input = OpenTicketInput {
+        to: args.to,
+        cc: args.cc.unwrap_or_default(),
+        subject: args.subject,
+        body: args.body,
+        attachment_keys: Vec::new(),
+    };
+    let opened = tickets::open(app, who, &args.instance_id, input).await?;
+    Ok(json!({
+        "ticket": TicketView::from(&opened.ticket),
+        "emailSent": opened.email_sent,
+    }))
 }
 
 async fn add_internal_note(app: &impl ToolApp, who: Writer<'_>, args: Note) -> Result<Value> {

@@ -268,6 +268,7 @@ describe("opening a page whose code hasn't been downloaded", () => {
     ["one of another kind of instance", "/app/acme/invoices"],
     ["an owner's, for an agent", "/app/books/finance-settings"],
     ["an owner's, for an agent", "/app/helping/broadcast"],
+    ["a new ticket, which isn't one yet", "/app/acme/tickets/new"],
     ["one that doesn't exist", "/app/home/household/nonsense"],
     ["an instance that isn't theirs", "/app/someone-elses/tickets/open"],
     [
