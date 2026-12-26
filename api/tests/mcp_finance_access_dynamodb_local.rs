@@ -24,14 +24,12 @@
 
 mod common;
 
+use common::access::{self, Family};
 use common::mcp::*;
 use serde_json::{Value, json};
-use toolbox::access::READ_ONLY_REFUSAL;
 use toolbox::db;
 use toolbox::db::prelude::*;
-use toolbox::mcp::{finance, typed};
-
-const NO_SUCH_ID: &str = "no-such-id";
+use toolbox::mcp::finance;
 
 /// A finance instance with one of everything, and its owner.
 struct World {
@@ -208,13 +206,7 @@ fn arguments(w: &World, tool: &str) -> Value {
 
 /// Every finance tool, and whether it is annotated as only reading.
 fn every_tool() -> Vec<(String, bool)> {
-    let tools: Vec<_> = typed::catalogue(&finance::tools::<TestApp>())
-        .iter()
-        .map(|t| {
-            let reads = t["annotations"]["readOnlyHint"] == json!(true);
-            (t["name"].as_str().unwrap().to_string(), reads)
-        })
-        .collect();
+    let tools = access::names(finance::tools());
     assert!(tools.len() > 30, "{}", tools.len());
     tools
 }
@@ -285,47 +277,23 @@ async fn stored(w: &World) -> Vec<String> {
 async fn a_read_only_connection_can_use_exactly_the_tools_that_read() {
     let Some(w) = world().await else { return };
     let token = limited_access_token_for(&w.f, &w.owner, None, true).await;
-    let listed = rpc(&w.f, &token, "tools/list", json!({})).await["result"]["tools"].take();
-    let listed: Vec<&str> = listed
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-
-    let (reads, writes): (Vec<_>, Vec<_>) = every_tool().into_iter().partition(|(_, reads)| *reads);
+    let family = Family {
+        f: &w.f,
+        tools: every_tool(),
+        arguments: &|tool| arguments(&w, tool),
+    };
     let before = stored(&w).await;
-    for (tool, _) in &writes {
-        let refusal = call_tool(&w.f, &token, tool, arguments(&w, tool)).await;
-        assert_eq!(refusal, Err(READ_ONLY_REFUSAL.to_string()), "{tool}");
-        assert!(!listed.contains(&tool.as_str()), "{tool} is listed");
-    }
+    family.writes_are_refused_as_read_only(&token).await;
     assert_eq!(stored(&w).await, before);
-
-    for (tool, _) in &reads {
-        let result = call_tool(&w.f, &token, tool, arguments(&w, tool)).await;
-        assert!(result.is_ok(), "{tool}: {result:?}");
-        assert!(listed.contains(&tool.as_str()), "{tool} isn't listed");
-    }
+    family.reads_work_read_only(&token).await;
     // The ones that render a document are among them.
     for link in [
         "get_invoice_pdf_url",
         "get_credit_note_pdf_url",
         "get_tax_workbook_url",
     ] {
-        assert!(reads.iter().any(|(tool, _)| tool == link), "{link}");
+        assert!(family.tools.contains(&(link.to_string(), true)), "{link}");
     }
-}
-
-/// `args` with every record it names swapped for one that doesn't exist.
-fn naming_nothing(args: &Value) -> Value {
-    let mut args = args.clone();
-    for (key, value) in args.as_object_mut().unwrap() {
-        if key == "id" || key.ends_with("Id") {
-            *value = json!(NO_SUCH_ID);
-        }
-    }
-    args
 }
 
 #[tokio::test]
@@ -344,24 +312,14 @@ async fn every_tool_refuses_a_caller_without_a_membership() {
             limited_access_token_for(&w.f, &w.owner, Some(vec![elsewhere]), false).await,
         ),
     ];
-
+    let family = Family {
+        f: &w.f,
+        tools: every_tool(),
+        arguments: &|tool| arguments(&w, tool),
+    };
     let before = stored(&w).await;
     for (who, token) in &callers {
-        for (tool, _) in every_tool() {
-            let args = arguments(&w, &tool);
-            let missing = naming_nothing(&args);
-            let refusal = call_tool(&w.f, token, &tool, args.clone()).await;
-            let mut refusal = refusal.expect_err(&format!("{who} got through {tool}"));
-            // Nothing says the record exists: the answer is the one for an
-            // id that is nobody's.
-            for (key, id) in args.as_object().unwrap() {
-                if key == "id" || key.ends_with("Id") {
-                    refusal = refusal.replace(id.as_str().unwrap(), NO_SUCH_ID);
-                }
-            }
-            let nothing = call_tool(&w.f, token, &tool, missing).await.unwrap_err();
-            assert_eq!(refusal, nothing, "{who}, {tool}");
-        }
+        family.is_refused_like_a_missing_record(who, token).await;
     }
     assert_eq!(stored(&w).await, before);
 }

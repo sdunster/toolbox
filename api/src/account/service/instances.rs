@@ -44,14 +44,24 @@ pub async fn by_slug(
     who: Actor<'_>,
     slug: &str,
 ) -> Result<Option<db::Instance>> {
-    let user = signed_in(who)?;
+    signed_in(who)?;
     let Some(instance_id) = app.db().get_instance_id_by_slug(slug).await? else {
         return Ok(None);
     };
-    if !user.is_member(&instance_id) {
+    by_id(app, who, &instance_id).await
+}
+
+/// [`by_slug`] for its id: `None` unless the caller is a member, a superuser
+/// included.
+pub async fn by_id(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    id: &str,
+) -> Result<Option<db::Instance>> {
+    if !signed_in(who)?.is_member(id) {
         return Ok(None);
     }
-    Ok(one(app.db().get_instances(&[&instance_id]).await?).filter(|i| !i.deleted))
+    Ok(one(app.db().get_instances(&[id]).await?).filter(|i| !i.deleted))
 }
 
 /// Every instance by name, deleted ones included, since this is where one is

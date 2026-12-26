@@ -71,6 +71,7 @@ where
 pub struct Tool<A> {
     name: &'static str,
     title: &'static str,
+    annotated_title: &'static str,
     description: Cow<'static, str>,
     input_schema: fn() -> Value,
     output_schema: fn() -> Value,
@@ -140,6 +141,7 @@ impl<A: ToolApp> Tool<A> {
         Self {
             name,
             title,
+            annotated_title: title,
             description,
             input_schema: object_schema::<Args>,
             output_schema: || json!({ "type": "object" }),
@@ -164,6 +166,12 @@ impl<A: ToolApp> Tool<A> {
         self
     }
 
+    /// The title in its `annotations`, where that isn't the same as its own.
+    pub fn short_title(mut self, title: &'static str) -> Self {
+        self.annotated_title = title;
+        self
+    }
+
     pub fn destructive(mut self, destructive: bool) -> Self {
         self.destructive = Some(destructive);
         self
@@ -178,7 +186,7 @@ impl<A: ToolApp> Tool<A> {
     /// Its `tools/list` entry.
     fn entry(&self) -> Value {
         let mut annotations = Map::new();
-        annotations.insert("title".into(), json!(self.title));
+        annotations.insert("title".into(), json!(self.annotated_title));
         annotations.insert("idempotentHint".into(), json!(self.idempotent));
         if self.read_only {
             annotations.insert("readOnlyHint".into(), json!(true));

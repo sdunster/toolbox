@@ -338,6 +338,7 @@ async fn own_account(w: &World, who: Writer<'_>, user_id: &str) -> Attempts {
     let app = &w.app;
     let mut attempts = attempts![
         "instances::by_slug" => instances::by_slug(app, *who, &w.instance.slug),
+        "instances::by_id" => instances::by_id(app, *who, &w.instance.id),
         "members::of_user" => members::of_user(app, *who, user_id),
         "passkeys::list" => passkeys::list(app, *who, user_id),
         "oauth_grants::list" => oauth_grants::list(app, *who, user_id),
@@ -537,6 +538,8 @@ async fn an_instance_is_shown_only_to_those_in_it() {
         let who = read_write(auth);
         let found = instances::by_slug(app, who, slug).await.unwrap();
         assert_eq!(found.is_some(), by_slug, "{name}");
+        let found = instances::by_id(app, who, id).await.unwrap();
+        assert_eq!(found.is_some(), by_slug, "{name}");
         let listed = members::list(app, who, id).await;
         assert_eq!(listed.is_ok(), team, "{name}");
     }
@@ -576,12 +579,16 @@ async fn an_instance_is_shown_only_to_those_in_it() {
     assert_eq!(seen(&limited).await, vec![other.id.clone()]);
     let found = instances::by_slug(app, read_write(&limited), slug).await;
     assert!(found.unwrap().is_none());
+    let found = instances::by_id(app, read_write(&limited), id).await;
+    assert!(found.unwrap().is_none());
 
     // Deleted, it is gone for its members too.
     instances::set_deleted(app, writer(&w.superuser.auth), id, true)
         .await
         .unwrap();
     let found = instances::by_slug(app, read_write(&both.auth), slug).await;
+    assert!(found.unwrap().is_none());
+    let found = instances::by_id(app, read_write(&both.auth), id).await;
     assert!(found.unwrap().is_none());
     assert_eq!(seen(&both.auth).await, vec![other.id]);
 }

@@ -23,6 +23,16 @@ pub struct TwoWayPageRequest {
     pub before: Option<String>,
 }
 
+impl From<PageRequest> for TwoWayPageRequest {
+    fn from(page: PageRequest) -> Self {
+        Self {
+            first: page.first,
+            after: page.after,
+            ..Self::default()
+        }
+    }
+}
+
 /// One page of rows, in order, each with the cursor that resumes after it.
 #[derive(Clone, Debug)]
 pub struct Page<T> {

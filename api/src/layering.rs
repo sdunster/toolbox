@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Source directories that must not name `crate::graphql` or `async_graphql`.
+/// Source directories and files that must not name `crate::graphql` or `async_graphql`.
 /// Add a product's here once its logic has moved out of the resolvers, and its
 /// MCP tools' once they call it directly.
 const GRAPHQL_FREE: &[&str] = &[
@@ -15,6 +15,8 @@ const GRAPHQL_FREE: &[&str] = &[
     "src/finance",
     "src/household",
     "src/mcp/finance",
+    "src/mcp/tickets.rs",
+    "src/mcp/whoami.rs",
     "src/support",
 ];
 
@@ -47,10 +49,14 @@ fn graphql_lines(source: &str) -> Vec<usize> {
 fn domain_code_does_not_depend_on_graphql() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut offences = Vec::new();
-    for dir in GRAPHQL_FREE {
+    for path in GRAPHQL_FREE {
         let mut files = Vec::new();
-        rust_files(&root.join(dir), &mut files);
-        assert!(!files.is_empty(), "no source files in {dir}");
+        if path.ends_with(".rs") {
+            files.push(root.join(path));
+        } else {
+            rust_files(&root.join(path), &mut files);
+        }
+        assert!(!files.is_empty(), "no source files in {path}");
         for file in files {
             let source = std::fs::read_to_string(&file).unwrap();
             for line in graphql_lines(&source) {

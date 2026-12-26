@@ -19,12 +19,13 @@
 //! each family of tools is its own module, registered in [`tool_catalogue`] and
 //! [`dispatch_tool`]. There are two kinds:
 //!
-//!   - [`finance`] calls its product's service directly: a `tools()` list of
-//!     [`typed::Tool`]s, each with its arguments declared as a struct
-//!     ([`args`]), and nothing of GraphQL;
-//!   - the others run a fixed GraphQL document as their caller ([`tool`]), and
-//!     expose `catalogue()` (their `tools/list` entries) and `dispatch()`
-//!     (`None` for a name that isn't their own).
+//!   - [`whoami`], [`tickets`] and [`finance`] call their product's service
+//!     directly ([`service_tools`]): a `tools()` list of [`typed::Tool`]s, each
+//!     with its arguments declared as a struct ([`args`]), and nothing of
+//!     GraphQL;
+//!   - the household ones run a fixed GraphQL document as their caller
+//!     ([`tool`]), and expose `catalogue()` (their `tools/list` entries) and
+//!     `dispatch()` (`None` for a name that isn't their own).
 //!
 //! **Auth.** Only an OAuth `mtoa_` access token audience-bound to `<api
 //! base>/mcp` is accepted here — see [`oauth::verify_access_token`]. Missing or
@@ -48,6 +49,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use crate::access::Limits;
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::auth::{self, AuthError, AuthInfo};
 use crate::base_url::api_base_url;
@@ -57,7 +59,7 @@ use crate::oauth_http::HttpReply;
 use crate::telemetry::RequestTelemetry;
 
 use self::tool::{ToolContext, ToolOutcome};
-use self::typed::ToolApp;
+use self::typed::{Tool, ToolApp};
 
 /// MCP protocol versions we can speak, newest first. [`negotiate_protocol_version`]
 /// echoes the client's choice when it's in this list, else falls back to
@@ -163,13 +165,19 @@ const INSTRUCTIONS: &str = "Toolbox is a multi-tenant support-ticket and finance
 
 // ── Tool registry ───────────────────────────────────────────────────────────
 
+/// The tools that call a service themselves, in `tools/list` order.
+fn service_tools<A: ToolApp>() -> Vec<Tool<A>> {
+    let mut tools = whoami::tools();
+    tools.extend(tickets::tools());
+    tools.extend(finance::tools());
+    tools
+}
+
 /// Every tool's `tools/list` entry. Built fresh per request (cheap `json!`
 /// values) rather than cached — `tools/list` is not a hot path, and this keeps
 /// each schema next to the tool it describes.
 fn tool_catalogue<A: ToolApp>() -> Vec<Value> {
-    let mut tools = whoami::catalogue();
-    tools.extend(tickets::catalogue());
-    tools.extend(typed::catalogue(&finance::tools::<A>()));
+    let mut tools = typed::catalogue(&service_tools::<A>());
     tools.extend(household::catalogue());
     tools.extend(household_receipts::catalogue());
     tools.extend(household_provisional::catalogue());
@@ -195,15 +203,8 @@ async fn dispatch_tool<A>(ctx: &ToolContext<'_, A>, name: &str, arguments: &Valu
 where
     A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
 {
-    if let Some(outcome) = whoami::dispatch(ctx, name, arguments).await {
-        return outcome;
-    }
-    if let Some(outcome) = tickets::dispatch(ctx, name, arguments).await {
-        return outcome;
-    }
-    let finance = finance::tools();
-    if let Some(outcome) = typed::dispatch(finance, &**ctx.app, ctx.actor(), name, arguments).await
-    {
+    let (app, who) = (&**ctx.app, ctx.actor());
+    if let Some(outcome) = typed::dispatch(service_tools(), app, who, name, arguments).await {
         return outcome;
     }
     if let Some(outcome) = household::dispatch(ctx, name, arguments).await {
@@ -375,8 +376,10 @@ where
                 schema,
                 auth_info: &auth_info,
                 client_ip: &client_ip,
-                read_only,
-                instance_limited,
+                limits: Limits {
+                    read_only,
+                    some_instances: instance_limited,
+                },
             };
             let outcome = dispatch_tool(&ctx, &tool_name, &arguments).await;
             // Only known tool names reach telemetry: the name is client-supplied.

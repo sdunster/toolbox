@@ -29,7 +29,7 @@ local setup, and `SCHEMA.md` for the data model.
 - **Business logic lives in a product's `service` module, not in resolvers
   (`api/src/{account,finance,household,support}/service/`).** Free async functions, one module per
   topic: `(app, caller, ids, plain input struct) -> anyhow::Result<db row>`, with no GraphQL types
-  (`src/layering.rs` fails if a listed directory names `graphql`). A resolver gets the caller, converts its input, calls the
+  (`src/layering.rs` fails if a listed directory or file names `graphql`). A resolver gets the caller, converts its input, calls the
   service and wraps the row. **Each function authorises its caller itself** and never relies on a
   field guard having run. One that changes something takes an `access::Writer`, which a read-only
   connection can't get; one that reads takes an `Actor`, and so do the PDF and tax-workbook
@@ -1361,19 +1361,20 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
       `oauth::verify_access`). Only the memberships in `instance_ids` go into the `AuthInfo`, and
       every guard and resolver authorises from `AuthInfo.memberships`, so no resolver knows about
       the limit — don't add a per-tool or per-resolver instance check. The one read that goes back
-      to the table, `User.memberships`, is narrowed to the caller's own when `grant_id` is set, so
-      `whoami` doesn't name the instances left out. **A limited connection also loses the
+      to the table, `account::service::members::of_user` (`User.memberships`, `whoami`), is narrowed
+      to the caller's own when `grant_id` is set, so neither names the instances left out. **A limited connection also loses the
       superuser flag**: admin functions belong to no instance. Each id must be one of the caller's
       memberships at approval; an instance since left just isn't there to keep.
     - **Read-only: enforced where a tool gets to write, never by what `tools/list` shows.** There
       are two ways, one per kind of tool (see the MCP entry below), and neither needs a flag:
-      - **A tool that calls a service** (finance) gets the connection's real read-only flag in its
-        `Actor` (`ToolContext::actor`). Declared with `Tool::write`, it is handed a `Writer`, and a
+      - **A tool that calls a service** (tickets, `whoami`, finance) gets the connection's real
+        limits in its `Actor` (`access::Limits`, from `ToolContext::actor`). Declared with `Tool::write`, it is handed a `Writer`, and a
         read-only connection is refused getting one before the tool runs; declared with
         `Tool::read`, it has only an `Actor`, which no service that writes accepts — and that is
         what annotates it `readOnlyHint`, so the two can't disagree. The PDF and workbook links
-        are `Tool::read`. `tests/mcp_finance_access_dynamodb_local.rs` goes through every tool.
-      - **A tool that runs a GraphQL document** (everything else) is judged by the document
+        are `Tool::read`. `tests/mcp_finance_access_dynamodb_local.rs` and
+        `tests/mcp_tickets_access_dynamodb_local.rs` go through every tool.
+      - **A tool that runs a GraphQL document** (household) is judged by the document
         (`mcp::tool::allowed_read_only`, checked in `ToolContext::run`). A query runs; a mutation
         runs only if every root field is in `READ_ONLY_MUTATIONS` — the `download*` mutation that
         hands back a link to a rendering. A new mutation that only reads needs adding there. Its
@@ -1382,7 +1383,8 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
       `tools/list` hides the tools not annotated `readOnlyHint` from a read-only connection, as a
       courtesy only.
 
-    - `whoami` reports both (`access.readOnly`, `access.instances` = `ALL`/`LIMITED`), and
+    - `whoami` reports both (`access.readOnly`, `access.instances` = `ALL`/`LIMITED`) from
+      `Actor::limits` — whose `some_instances` is only for saying so, never a check — and
       Settings → "Connected AI apps" shows each grant's limits (`OAuthGrant.instanceIds`/
       `readOnly`).
   - **"Connected AI apps" is self-only, like passkeys.** `User.oauthGrants` and `revokeOauthGrant`
@@ -1403,21 +1405,23 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   what its caller may do on the site — including the superuser boundary: a superuser without a
   membership sees no instance, ticket or invoice through MCP either. There are two kinds of tool,
   both registered in `mcp::tool_catalogue`/`dispatch_tool`:
-  - **Finance (`mcp/finance/`, a module per topic) calls `finance::service` directly** and names
-    nothing of GraphQL (`src/layering.rs` fails otherwise). A tool is a `typed::Tool` in its
+  - **Tickets (`mcp/tickets.rs`), `whoami` and finance (`mcp/finance/`, a module per topic) call
+    their product's service directly** (`mcp::service_tools`) and name nothing of GraphQL
+    (`src/layering.rs` fails otherwise). A tool is a `typed::Tool` in its
     topic's `tools()`, `Tool::read` or `Tool::write` (see "Read-only" above); an async function
     `(app, Actor or Writer, args) -> Result<Value>`; and a struct of arguments declared with
     `tool_args!` (`mcp/args.rs`), from which both its `inputSchema` and the reading of a call come,
     so they can't disagree. What a value may be is still the service's to check. Enum values come
     from the `db` enums (`choices!`). Rows others point at are read together (`linked.rs`, the
-    services' `by_ids`): no read per row. **A new finance tool goes there**, with a line in
-    `tests/mcp_finance_access_dynamodb_local.rs` saying how to call it (that test fails until it
-    has one). The service must exist first: a tool holds no rules.
-  - **Tickets, `whoami` and household run a fixed GraphQL document** through
+    services' `by_ids`): no read per row. **A new ticket or finance tool goes there**, with a line
+    in `tests/mcp_tickets_access_dynamodb_local.rs` or `tests/mcp_finance_access_dynamodb_local.rs`
+    saying how to call it (that test fails until it has one). The service must exist first: a tool
+    holds no rules.
+  - **Household runs a fixed GraphQL document** through
     `mcp::tool::ToolContext::run`, so every guard applies unchanged. Such a family is one module
-    exposing `catalogue()` and `dispatch()`. They are to move to the first kind.
+    exposing `catalogue()` and `dispatch()`. It is to move to the first kind.
 
-  The ticket tools (`mcp/tickets.rs`) send customer mail exactly as the same GraphQL mutation does —
+  The ticket tools (`mcp/tickets.rs`) send customer mail exactly as the same action on the site does —
   see the "Outbound mail" rule above — and say so in their descriptions (`reply_to_ticket` always,
   `set_ticket_status` on a close or reopen). Attachments are deliberately not exposed.
   The finance tools are refused for a support instance by the services' own kind check; only

@@ -1,6 +1,7 @@
 //! Shared plumbing for MCP tools: how one runs a GraphQL document as its
-//! caller, and how a result is rendered for the protocol. The finance tools
-//! call their service instead ([`super::typed`]) and share only the latter.
+//! caller, and how a result is rendered for the protocol. Only the household
+//! tools use GraphQL; the others call their service instead ([`super::typed`])
+//! and share only the latter.
 //!
 //! **Same permissions, by construction.** No tool touches the database
 //! directly. One that uses GraphQL runs a fixed GraphQL document against the in-process
@@ -8,7 +9,7 @@
 //! endpoint builds its own request (`server.rs::index` /
 //! `bin/lambda/handler.rs`) — `AuthInfo`, the app, `ClientIp`, the dataloader —
 //! so every existing authorization guard (membership checks, the superuser
-//! boundary, `NOT_FOUND` for a ticket you can't see, …) applies unchanged. A tool
+//! boundary, `NOT_FOUND` for a record you can't see, …) applies unchanged. A tool
 //! never widens what its caller could already do over GraphQL; it can only
 //! narrow it.
 
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use async_graphql::Variables;
 use serde_json::{Value, json};
 
-use crate::access::{Actor, READ_ONLY_REFUSAL};
+use crate::access::{Actor, Limits, READ_ONLY_REFUSAL};
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::auth::AuthInfo;
 use crate::graphql::{self, ClientIp, ToolboxSchema};
@@ -29,12 +30,9 @@ pub struct ToolContext<'a, A: App + HasDb + HasMail + HasStorage + HasQueue + Se
     pub schema: &'a ToolboxSchema<A>,
     pub auth_info: &'a AuthInfo,
     pub client_ip: &'a ClientIp,
-    /// The connection was approved read-only: [`Self::run`] refuses every
-    /// mutation but [`READ_ONLY_MUTATIONS`].
-    pub read_only: bool,
-    /// The connection reaches only some of its user's instances (already
-    /// applied to `auth_info`; kept so `whoami` can say so).
-    pub instance_limited: bool,
+    /// How the user limited the connection. On a read-only one [`Self::run`]
+    /// refuses every mutation but [`READ_ONLY_MUTATIONS`].
+    pub limits: Limits,
 }
 
 /// Mutations a read-only connection may still run: each only hands back a
@@ -73,7 +71,7 @@ where
     /// The caller, for a tool that calls a service itself ([`super::typed`]):
     /// this connection's user, able to write only if the connection is.
     pub fn actor(&self) -> Actor<'_> {
-        Actor::new(Some(self.auth_info), self.read_only)
+        Actor::limited(Some(self.auth_info), self.limits)
     }
 
     /// Run a fixed GraphQL document as the caller (see the module doc). Returns
@@ -81,7 +79,7 @@ where
     /// failure (a guard rejection, a not-found, a validation failure — whatever
     /// GraphQL raised).
     pub async fn run(&self, document: &str, variables: Value) -> Result<Value, Vec<String>> {
-        if self.read_only && !allowed_read_only(document) {
+        if self.limits.read_only && !allowed_read_only(document) {
             return Err(vec![READ_ONLY_REFUSAL.to_string()]);
         }
         let auth_info: AuthInfo = (*self.auth_info).clone();

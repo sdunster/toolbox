@@ -1,11 +1,14 @@
-//! MCP tools for support tickets. Every tool runs one fixed GraphQL document as
-//! the caller (see [`super::tool`]), so ticket authorization is exactly the
-//! site's: a ticket in an instance you don't belong to is `null`/not found —
-//! identically to a nonexistent id — and a superuser without a membership sees
-//! no tickets at all. Nothing here reimplements a check.
+//! MCP tools for support tickets, and for the people they are assigned to.
 //!
-//! **Which of these send email?** Exactly what the same mutation sends over
-//! GraphQL (see CLAUDE.md's "Outbound mail" house rule) — the tool descriptions
+//! Each tool calls `support::service` (or `account::service`) directly (see
+//! [`super::typed`]), as the connection's own user, so ticket authorization is
+//! exactly the site's: a ticket in an instance you don't belong to is not
+//! found, identically to a nonexistent id, and a superuser without a
+//! membership sees no tickets at all. Nothing here reimplements a check, and
+//! nothing here knows GraphQL (`crate::layering` checks).
+//!
+//! **Which of these send email?** Exactly what the same action on the site
+//! sends (see CLAUDE.md's "Outbound mail" house rule) — the tool descriptions
 //! say so, because an AI client should know before it acts:
 //!   - `reply_to_ticket` emails the requesters and CCs, always;
 //!   - `set_ticket_status` emails them a brief notice on a close or a reopen
@@ -16,24 +19,500 @@
 //! action taken in the web app, with the MCP caller as the actor.
 //!
 //! **Not exposed:** attachments (an MCP client has no way to upload one, and
-//! `downloadUrl` is a presigned link — filenames and sizes are listed so a client
+//! a download is a presigned link — filenames and sizes are listed so a client
 //! can tell an attachment exists, but the content stays in the web app), the raw
 //! HTML body (plain text only), and hard-to-undo admin functions.
+//!
+//! **A new tool** is an entry in [`tools`], a struct of arguments and a
+//! function; `tests/mcp_tickets_access_dynamodb_local.rs` needs a line saying
+//! how to call it.
 
+use anyhow::{Result, bail};
+use futures_util::future::try_join;
+use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
+use crate::access::{Actor, Writer};
+use crate::account::service::{instances, members};
+use crate::db;
+use crate::page::PageRequest;
+use crate::support::service::tickets::{self, ListTicketsInput};
 
-use super::tool::{ToolContext, ToolOutcome, missing_argument};
+use super::args::{Choice, Flat, OrDefault, Paging, choice_args, choices, tool_args};
+use super::typed::{Tool, ToolApp, listing, listing_schema, split_page, wrap};
 
-const TICKET_FIELDS: &str = "id instanceId number subject status requesterEmails ccEmails \
-     assigneeUserId createdAt updatedAt lastActivityAt hasAttachments";
+/// Every ticket tool, in the order `tools/list` gives them.
+pub fn tools<A: ToolApp>() -> Vec<Tool<A>> {
+    vec![
+        Tool::read(
+            "list_tickets",
+            "List tickets",
+            "List tickets in a support instance you are a member of, newest \
+             activity first. Defaults to OPEN. Use `assignedToMe` for your own queue, or \
+             `assignedTo` with another member's user id. Results are paged: pass the \
+             returned `endCursor` as `after` for the next page. DELETED is owner-only. \
+             Get `instanceId` from `whoami` (only instances of kind SUPPORT have tickets).",
+            list_tickets,
+        )
+        .returns(|| listing_schema("tickets", ticket_schema())),
+        Tool::read(
+            "search_tickets",
+            "Search tickets",
+            "Find tickets in a support instance by ticket number (42, #42 or \
+             [#acme-42]), subject, or requester/CC email address. Every word must match, in \
+             any order, ignoring case; part of a word or address is enough. The text of \
+             messages is NOT searched, so no match doesn't mean nobody wrote about it. \
+             Searches open and closed tickets unless `status` says otherwise; DELETED is \
+             owner-only. Returns at most 100 tickets, newest activity first; `matchCount` \
+             counts them all. If `complete` is false the instance has more tickets than one \
+             search reads and only the `searchedCount` most recently active were searched: \
+             tell the user.",
+            search_tickets,
+        )
+        .returns(search_schema),
+        Tool::read(
+            "get_ticket",
+            "Get ticket",
+            "Fetch one ticket with its whole conversation, oldest message first \
+             (customer emails, agent replies, internal notes and system notices — each \
+             labelled by `kind`). Returns an error if the ticket doesn't exist or you \
+             aren't a member of its instance (the two are indistinguishable).",
+            get_ticket,
+        )
+        .returns(thread_schema),
+        Tool::write(
+            "reply_to_ticket",
+            "Reply to ticket",
+            "Send a reply on a ticket. **This emails the ticket's requesters and \
+             CCs** with your message as written, so it is customer-facing and cannot be \
+             unsent — use `add_internal_note` for anything internal. Plain text. Fails, \
+             without recording anything as delivered, if the email can't be sent. \
+             Addresses in `get_ticket`'s `undeliverableEmails` are skipped; if that \
+             leaves nobody, it fails without sending.",
+            reply_to_ticket,
+        )
+        .returns(|| wrap("message", message_schema()))
+        .destructive(false)
+        .open_world(true),
+        Tool::write(
+            "add_internal_note",
+            "Add internal note",
+            "Add an internal note to a ticket. Notes are visible to members of the \
+             instance only — never emailed to, or shown to, the customer.",
+            add_internal_note,
+        )
+        .returns(|| wrap("message", message_schema())),
+        Tool::write(
+            "set_ticket_status",
+            "Set ticket status",
+            "Close, reopen or delete a ticket. **Closing or reopening emails the \
+             requesters and CCs a brief notice**; deleting (a soft delete, spam cleanup) \
+             sends nothing, and restoring a deleted ticket to OPEN counts as a reopen. \
+             Pass `quiet: true` to close (or reopen) without emailing the customer. \
+             Setting the status a ticket already has changes nothing.",
+            set_ticket_status,
+        )
+        .returns(|| wrap("ticket", ticket_schema()))
+        .idempotent(true)
+        .open_world(true),
+        Tool::write(
+            "assign_ticket",
+            "Assign ticket",
+            "Assign a ticket to a member of its instance, or unassign it by \
+             omitting `userId`. Sends no customer email; the new (and any previous) \
+             assignee may get a staff notification per their settings. To assign to \
+             yourself, use your own id from `whoami`; `list_instance_members` finds \
+             your colleagues.",
+            assign_ticket,
+        )
+        .returns(|| wrap("ticket", ticket_schema()))
+        .idempotent(true),
+        Tool::write(
+            "update_ticket_recipients",
+            "Add or remove a ticket requester or CC",
+            "Add or remove one email address on a ticket's requester list or CC \
+             list. Requesters and CCs receive every future reply, so double-check the \
+             address. A ticket must keep at least one requester. Sends no email itself.",
+            update_recipients,
+        )
+        .returns(|| wrap("ticket", ticket_schema()))
+        .short_title("Update ticket recipients")
+        .idempotent(true),
+        Tool::read(
+            "list_instance_members",
+            "List instance members",
+            "List the members of an instance you belong to (id, email, name, \
+             role) — for finding a user id to assign a ticket to. Any member, owner or \
+             agent, can list their own instance's members.",
+            list_instance_members,
+        )
+        .returns(members_schema),
+    ]
+}
 
-const MESSAGE_FIELDS: &str = "id kind authorUserId fromEmail toEmails ccEmails bodyText \
-     createdAt attachments { filename contentType size }";
+// ── Arguments ───────────────────────────────────────────────────────────────
 
-const DEFAULT_PAGE_SIZE: i64 = 20;
-const MAX_PAGE_SIZE: i64 = 50;
+/// Which tickets to look at.
+#[derive(Clone, Copy, Debug, Default)]
+enum StatusFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
+    Deleted,
+}
+
+impl StatusFilter {
+    /// What a search looks at unless told otherwise.
+    const SEARCHED: Self = Self::All;
+
+    /// The status to find; `None` for every ticket that isn't deleted.
+    fn status(self) -> Option<db::TicketStatus> {
+        match self {
+            Self::Open => Some(db::TicketStatus::Open),
+            Self::Closed => Some(db::TicketStatus::Closed),
+            Self::All => None,
+            Self::Deleted => Some(db::TicketStatus::Deleted),
+        }
+    }
+}
+
+choices! {
+    StatusFilter { Open => "OPEN", Closed => "CLOSED", All => "ALL", Deleted => "DELETED" }
+    db::TicketStatus { Open => "OPEN", Closed => "CLOSED", Deleted => "DELETED" }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecipientList {
+    Requester,
+    Cc,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecipientAction {
+    Add,
+    Remove,
+}
+
+/// Said of either being wrong, as it takes both to say what to do.
+const RECIPIENT_REFUSAL: &str = "`list` must be REQUESTER or CC and `action` ADD or REMOVE";
+
+impl Choice for RecipientList {
+    const ALL: &'static [Self] = &[Self::Requester, Self::Cc];
+    fn name(self) -> String {
+        match self {
+            Self::Requester => "REQUESTER".to_string(),
+            Self::Cc => "CC".to_string(),
+        }
+    }
+    fn refusal(_: &str, _: &str) -> String {
+        RECIPIENT_REFUSAL.to_string()
+    }
+}
+
+impl Choice for RecipientAction {
+    const ALL: &'static [Self] = &[Self::Add, Self::Remove];
+    fn name(self) -> String {
+        match self {
+            Self::Add => "ADD".to_string(),
+            Self::Remove => "REMOVE".to_string(),
+        }
+    }
+    fn refusal(_: &str, _: &str) -> String {
+        RECIPIENT_REFUSAL.to_string()
+    }
+}
+
+choice_args!(RecipientList, RecipientAction);
+
+tool_args! {
+    struct ListTickets {
+        instance_id: String,
+        status: OrDefault<StatusFilter>,
+        assigned_to_me: Option<bool> = "Only tickets assigned to you.",
+        assigned_to: Option<String> = "Only tickets assigned to this user id. Ignored if assignedToMe is true.",
+        paging: Flat<Paging>,
+    }
+
+    struct SearchTickets {
+        instance_id: String,
+        query: String = "At most 10 words.",
+        status: Option<StatusFilter> => { "default": StatusFilter::SEARCHED.name() },
+    }
+
+    struct GetTicket {
+        ticket_id: String = "The ticket's id (not its number).",
+    }
+
+    struct Reply {
+        ticket_id: String,
+        body: String = "The reply, plain text.",
+    }
+
+    struct Note {
+        ticket_id: String,
+        body: String,
+    }
+
+    struct SetStatus {
+        ticket_id: String,
+        status: db::TicketStatus,
+        quiet: Option<bool> = "Don't email the requesters/CCs about this change. Default false.",
+    }
+
+    struct Assign {
+        ticket_id: String,
+        user_id: Option<String> = "Omit to unassign.",
+    }
+
+    struct UpdateRecipients {
+        ticket_id: String,
+        list: RecipientList,
+        action: RecipientAction,
+        email: String,
+    }
+
+    struct ListMembers {
+        instance_id: String,
+    }
+}
+
+// ── What each does ──────────────────────────────────────────────────────────
+
+async fn list_tickets(app: &impl ToolApp, who: Actor<'_>, args: ListTickets) -> Result<Value> {
+    let assigned_to = if args.assigned_to_me == Some(true) {
+        Some(who.require_user()?.id.to_string())
+    } else {
+        args.assigned_to
+    };
+    let input = ListTicketsInput {
+        status: args.status.0.status(),
+        assigned_to,
+        page: PageRequest::from(args.paging.0).into(),
+    };
+    let (rows, end) = split_page(tickets::list(app, who, &args.instance_id, input).await?);
+    Ok(listing("tickets", views(&rows), end))
+}
+
+async fn search_tickets(app: &impl ToolApp, who: Actor<'_>, args: SearchTickets) -> Result<Value> {
+    let status = args.status.unwrap_or(StatusFilter::SEARCHED).status();
+    let found = tickets::search(app, who, &args.instance_id, &args.query, status).await?;
+    Ok(json!({
+        "tickets": views(&found.tickets),
+        "matchCount": found.match_count,
+        "searchedCount": found.searched_count,
+        "complete": found.complete,
+    }))
+}
+
+async fn get_ticket(app: &impl ToolApp, who: Actor<'_>, args: GetTicket) -> Result<Value> {
+    // Missing and not the caller's to see, alike.
+    let Some(ticket) = tickets::get(app, who, &args.ticket_id).await? else {
+        bail!("Ticket not found (or you are not a member of its instance)");
+    };
+    let (undeliverable, messages) = try_join(
+        tickets::undeliverable_emails(app, who, &ticket),
+        tickets::messages(app, who, &ticket),
+    )
+    .await?;
+    let ticket = TicketDetail {
+        ticket: TicketView::from(&ticket),
+        undeliverable_emails: undeliverable.iter().map(Undeliverable::from).collect(),
+        messages: (),
+    };
+    let messages: Vec<_> = messages.iter().map(MessageView::from).collect();
+    Ok(json!({ "ticket": ticket, "messages": messages }))
+}
+
+async fn reply_to_ticket(app: &impl ToolApp, who: Writer<'_>, args: Reply) -> Result<Value> {
+    let message = tickets::reply(app, who, &args.ticket_id, &args.body, &[]).await?;
+    Ok(json!({ "message": MessageView::from(&message) }))
+}
+
+async fn add_internal_note(app: &impl ToolApp, who: Writer<'_>, args: Note) -> Result<Value> {
+    let message = tickets::add_note(app, who, &args.ticket_id, &args.body).await?;
+    Ok(json!({ "message": MessageView::from(&message) }))
+}
+
+async fn set_ticket_status(app: &impl ToolApp, who: Writer<'_>, args: SetStatus) -> Result<Value> {
+    let quiet = args.quiet.unwrap_or(false);
+    let ticket = tickets::set_status(app, who, &args.ticket_id, args.status, quiet).await?;
+    Ok(json!({ "ticket": TicketView::from(&ticket) }))
+}
+
+async fn assign_ticket(app: &impl ToolApp, who: Writer<'_>, args: Assign) -> Result<Value> {
+    let ticket = tickets::assign(app, who, &args.ticket_id, args.user_id.as_deref()).await?;
+    Ok(json!({ "ticket": TicketView::from(&ticket) }))
+}
+
+async fn update_recipients(
+    app: &impl ToolApp,
+    who: Writer<'_>,
+    args: UpdateRecipients,
+) -> Result<Value> {
+    use {RecipientAction::*, RecipientList::*};
+    let (id, email) = (args.ticket_id.as_str(), args.email.as_str());
+    let ticket = match (args.list, args.action) {
+        (Requester, Add) => tickets::add_requester(app, who, id, email).await?,
+        (Requester, Remove) => tickets::remove_requester(app, who, id, email).await?,
+        (Cc, Add) => tickets::add_cc(app, who, id, email).await?,
+        (Cc, Remove) => tickets::remove_cc(app, who, id, email).await?,
+    };
+    Ok(json!({ "ticket": TicketView::from(&ticket) }))
+}
+
+/// Only for an instance the caller belongs to: `members::list` alone would let
+/// a superuser see any instance's.
+async fn list_instance_members(
+    app: &impl ToolApp,
+    who: Actor<'_>,
+    args: ListMembers,
+) -> Result<Value> {
+    let Some(instance) = instances::by_id(app, who, &args.instance_id).await? else {
+        bail!("Instance not found (or you are not a member of it)");
+    };
+    let members = members::list(app, who, &instance.id).await?;
+    let members: Vec<_> = members.iter().map(MemberView::from).collect();
+    Ok(json!({ "members": members }))
+}
+
+// ── What they return ────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TicketView<'a> {
+    id: &'a str,
+    instance_id: &'a str,
+    number: u64,
+    subject: &'a str,
+    status: String,
+    requester_emails: &'a [String],
+    cc_emails: &'a [String],
+    assignee_user_id: Option<&'a str>,
+    created_at: u64,
+    updated_at: u64,
+    last_activity_at: u64,
+    has_attachments: bool,
+}
+
+impl<'a> From<&'a db::Ticket> for TicketView<'a> {
+    fn from(t: &'a db::Ticket) -> Self {
+        Self {
+            id: &t.id,
+            instance_id: &t.instance_id,
+            number: t.number,
+            subject: &t.subject,
+            status: t.status.name(),
+            requester_emails: &t.requester_emails,
+            cc_emails: &t.cc_emails,
+            assignee_user_id: t.assignee_user_id.as_deref(),
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+            last_activity_at: t.last_activity_at,
+            has_attachments: t.has_attachments,
+        }
+    }
+}
+
+fn views(rows: &[db::Ticket]) -> Vec<TicketView<'_>> {
+    rows.iter().map(TicketView::from).collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TicketDetail<'a> {
+    #[serde(flatten)]
+    ticket: TicketView<'a>,
+    undeliverable_emails: Vec<Undeliverable<'a>>,
+    /// Always `null`: the conversation is beside the ticket, not in it. Kept
+    /// because clients have always been sent it.
+    messages: (),
+}
+
+#[derive(Serialize)]
+struct Undeliverable<'a> {
+    email: &'a str,
+    reason: String,
+}
+
+impl<'a> From<&'a db::EmailSuppression> for Undeliverable<'a> {
+    fn from(s: &'a db::EmailSuppression) -> Self {
+        Self {
+            email: &s.email,
+            reason: s.reason.as_str().to_ascii_uppercase(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageView<'a> {
+    id: &'a str,
+    kind: String,
+    author_user_id: Option<&'a str>,
+    from_email: Option<&'a str>,
+    to_emails: &'a [String],
+    cc_emails: &'a [String],
+    body_text: Option<&'a str>,
+    created_at: u64,
+    attachments: Vec<AttachmentView<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentView<'a> {
+    filename: &'a str,
+    content_type: &'a str,
+    size: u64,
+}
+
+impl<'a> From<&'a db::TicketMessage> for MessageView<'a> {
+    fn from(m: &'a db::TicketMessage) -> Self {
+        let attachments = m.attachments.iter().map(|a| AttachmentView {
+            filename: &a.filename,
+            content_type: &a.content_type,
+            size: a.size,
+        });
+        Self {
+            id: &m.id,
+            kind: m.kind.as_str().to_ascii_uppercase(),
+            author_user_id: m.author_user_id.as_deref(),
+            from_email: m.from_email.as_deref(),
+            to_emails: &m.to_emails,
+            cc_emails: &m.cc_emails,
+            body_text: m.body_text.as_deref(),
+            created_at: m.created_at,
+            attachments: attachments.collect(),
+        }
+    }
+}
+
+/// A colleague: who they are, and never what else they belong to.
+#[derive(Serialize)]
+struct MemberView<'a> {
+    role: String,
+    user: MemberUser<'a>,
+}
+
+#[derive(Serialize)]
+struct MemberUser<'a> {
+    id: &'a str,
+    email: &'a str,
+    name: &'a str,
+}
+
+impl<'a> From<&'a members::Member> for MemberView<'a> {
+    fn from(m: &'a members::Member) -> Self {
+        Self {
+            role: m.role.as_str().to_ascii_uppercase(),
+            user: MemberUser {
+                id: &m.user.id,
+                email: &m.user.email,
+                name: &m.user.name,
+            },
+        }
+    }
+}
 
 fn ticket_schema() -> Value {
     json!({
@@ -43,7 +522,7 @@ fn ticket_schema() -> Value {
             "instanceId": { "type": "string" },
             "number": { "type": "integer", "description": "The per-instance ticket number shown to people, e.g. 42 in [#acme-42]." },
             "subject": { "type": "string" },
-            "status": { "type": "string", "enum": ["OPEN", "CLOSED", "DELETED"] },
+            "status": db::TicketStatus::choice_schema(),
             "requesterEmails": { "type": "array", "items": { "type": "string" } },
             "ccEmails": { "type": "array", "items": { "type": "string" } },
             "assigneeUserId": { "type": ["string", "null"] },
@@ -106,521 +585,45 @@ fn message_schema() -> Value {
     })
 }
 
-fn ticket_output_schema() -> Value {
+fn search_schema() -> Value {
     json!({
         "type": "object",
-        "properties": { "ticket": ticket_schema() },
-        "required": ["ticket"],
+        "properties": {
+            "tickets": { "type": "array", "items": ticket_schema() },
+            "matchCount": { "type": "integer" },
+            "searchedCount": { "type": "integer" },
+            "complete": { "type": "boolean" },
+        },
+        "required": ["tickets", "matchCount", "searchedCount", "complete"],
     })
 }
 
-fn ticket_id_input() -> Value {
+fn thread_schema() -> Value {
     json!({
         "type": "object",
-        "properties": { "ticketId": { "type": "string", "description": "The ticket's id (not its number)." } },
-        "required": ["ticketId"],
+        "properties": {
+            "ticket": ticket_detail_schema(),
+            "messages": { "type": "array", "items": message_schema() },
+        },
+        "required": ["ticket", "messages"],
     })
 }
 
-pub fn catalogue() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "list_tickets",
-            "title": "List tickets",
-            "description": "List tickets in a support instance you are a member of, newest \
-                activity first. Defaults to OPEN. Use `assignedToMe` for your own queue, or \
-                `assignedTo` with another member's user id. Results are paged: pass the \
-                returned `endCursor` as `after` for the next page. DELETED is owner-only. \
-                Get `instanceId` from `whoami` (only instances of kind SUPPORT have tickets).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "instanceId": { "type": "string" },
-                    "status": { "type": "string", "enum": ["OPEN", "CLOSED", "ALL", "DELETED"], "default": "OPEN" },
-                    "assignedToMe": { "type": "boolean", "description": "Only tickets assigned to you." },
-                    "assignedTo": { "type": "string", "description": "Only tickets assigned to this user id. Ignored if assignedToMe is true." },
-                    "first": { "type": "integer", "minimum": 1, "maximum": MAX_PAGE_SIZE, "default": DEFAULT_PAGE_SIZE },
-                    "after": { "type": "string", "description": "`endCursor` from the previous page." },
-                },
-                "required": ["instanceId"],
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "tickets": { "type": "array", "items": ticket_schema() },
-                    "hasNextPage": { "type": "boolean" },
-                    "endCursor": { "type": ["string", "null"] },
-                },
-                "required": ["tickets", "hasNextPage"],
-            },
-            "annotations": { "title": "List tickets", "readOnlyHint": true, "idempotentHint": true },
-        }),
-        json!({
-            "name": "search_tickets",
-            "title": "Search tickets",
-            "description": "Find tickets in a support instance by ticket number (42, #42 or \
-                [#acme-42]), subject, or requester/CC email address. Every word must match, in \
-                any order, ignoring case; part of a word or address is enough. The text of \
-                messages is NOT searched, so no match doesn't mean nobody wrote about it. \
-                Searches open and closed tickets unless `status` says otherwise; DELETED is \
-                owner-only. Returns at most 100 tickets, newest activity first; `matchCount` \
-                counts them all. If `complete` is false the instance has more tickets than one \
-                search reads and only the `searchedCount` most recently active were searched: \
-                tell the user.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "instanceId": { "type": "string" },
-                    "query": { "type": "string", "description": "At most 10 words." },
-                    "status": { "type": "string", "enum": ["OPEN", "CLOSED", "ALL", "DELETED"], "default": "ALL" },
-                },
-                "required": ["instanceId", "query"],
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "tickets": { "type": "array", "items": ticket_schema() },
-                    "matchCount": { "type": "integer" },
-                    "searchedCount": { "type": "integer" },
-                    "complete": { "type": "boolean" },
-                },
-                "required": ["tickets", "matchCount", "searchedCount", "complete"],
-            },
-            "annotations": { "title": "Search tickets", "readOnlyHint": true, "idempotentHint": true },
-        }),
-        json!({
-            "name": "get_ticket",
-            "title": "Get ticket",
-            "description": "Fetch one ticket with its whole conversation, oldest message first \
-                (customer emails, agent replies, internal notes and system notices — each \
-                labelled by `kind`). Returns an error if the ticket doesn't exist or you \
-                aren't a member of its instance (the two are indistinguishable).",
-            "inputSchema": ticket_id_input(),
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "ticket": ticket_detail_schema(),
-                    "messages": { "type": "array", "items": message_schema() },
-                },
-                "required": ["ticket", "messages"],
-            },
-            "annotations": { "title": "Get ticket", "readOnlyHint": true, "idempotentHint": true },
-        }),
-        json!({
-            "name": "reply_to_ticket",
-            "title": "Reply to ticket",
-            "description": "Send a reply on a ticket. **This emails the ticket's requesters and \
-                CCs** with your message as written, so it is customer-facing and cannot be \
-                unsent — use `add_internal_note` for anything internal. Plain text. Fails, \
-                without recording anything as delivered, if the email can't be sent. \
-                Addresses in `get_ticket`'s `undeliverableEmails` are skipped; if that \
-                leaves nobody, it fails without sending.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "ticketId": { "type": "string" },
-                    "body": { "type": "string", "description": "The reply, plain text." },
-                },
-                "required": ["ticketId", "body"],
-            },
-            "outputSchema": { "type": "object", "properties": { "message": message_schema() }, "required": ["message"] },
-            "annotations": { "title": "Reply to ticket", "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
-        }),
-        json!({
-            "name": "add_internal_note",
-            "title": "Add internal note",
-            "description": "Add an internal note to a ticket. Notes are visible to members of the \
-                instance only — never emailed to, or shown to, the customer.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "ticketId": { "type": "string" },
-                    "body": { "type": "string" },
-                },
-                "required": ["ticketId", "body"],
-            },
-            "outputSchema": { "type": "object", "properties": { "message": message_schema() }, "required": ["message"] },
-            "annotations": { "title": "Add internal note", "idempotentHint": false },
-        }),
-        json!({
-            "name": "set_ticket_status",
-            "title": "Set ticket status",
-            "description": "Close, reopen or delete a ticket. **Closing or reopening emails the \
-                requesters and CCs a brief notice**; deleting (a soft delete, spam cleanup) \
-                sends nothing, and restoring a deleted ticket to OPEN counts as a reopen. \
-                Pass `quiet: true` to close (or reopen) without emailing the customer. \
-                Setting the status a ticket already has changes nothing.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "ticketId": { "type": "string" },
-                    "status": { "type": "string", "enum": ["OPEN", "CLOSED", "DELETED"] },
-                    "quiet": {
-                        "type": "boolean",
-                        "description": "Don't email the requesters/CCs about this change. Default false.",
-                    },
-                },
-                "required": ["ticketId", "status"],
-            },
-            "outputSchema": ticket_output_schema(),
-            "annotations": { "title": "Set ticket status", "idempotentHint": true, "openWorldHint": true },
-        }),
-        json!({
-            "name": "assign_ticket",
-            "title": "Assign ticket",
-            "description": "Assign a ticket to a member of its instance, or unassign it by \
-                omitting `userId`. Sends no customer email; the new (and any previous) \
-                assignee may get a staff notification per their settings. To assign to \
-                yourself, use your own id from `whoami`; `list_instance_members` finds \
-                your colleagues.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "ticketId": { "type": "string" },
-                    "userId": { "type": "string", "description": "Omit to unassign." },
-                },
-                "required": ["ticketId"],
-            },
-            "outputSchema": ticket_output_schema(),
-            "annotations": { "title": "Assign ticket", "idempotentHint": true },
-        }),
-        json!({
-            "name": "update_ticket_recipients",
-            "title": "Add or remove a ticket requester or CC",
-            "description": "Add or remove one email address on a ticket's requester list or CC \
-                list. Requesters and CCs receive every future reply, so double-check the \
-                address. A ticket must keep at least one requester. Sends no email itself.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "ticketId": { "type": "string" },
-                    "list": { "type": "string", "enum": ["REQUESTER", "CC"] },
-                    "action": { "type": "string", "enum": ["ADD", "REMOVE"] },
-                    "email": { "type": "string" },
-                },
-                "required": ["ticketId", "list", "action", "email"],
-            },
-            "outputSchema": ticket_output_schema(),
-            "annotations": { "title": "Update ticket recipients", "idempotentHint": true },
-        }),
-        json!({
-            "name": "list_instance_members",
-            "title": "List instance members",
-            "description": "List the members of an instance you belong to (id, email, name, \
-                role) — for finding a user id to assign a ticket to. Any member, owner or \
-                agent, can list their own instance's members.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "instanceId": { "type": "string" } },
-                "required": ["instanceId"],
-            },
-            "outputSchema": {
-                "type": "object",
-                "properties": {
-                    "members": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "role": { "type": "string", "enum": ["OWNER", "AGENT"] },
-                                "user": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": { "type": "string" },
-                                        "email": { "type": "string" },
-                                        "name": { "type": "string" },
-                                    },
-                                },
-                            },
-                        },
-                    },
-                },
-                "required": ["members"],
-            },
-            "annotations": { "title": "List instance members", "readOnlyHint": true, "idempotentHint": true },
-        }),
-    ]
-}
-
-fn string_arg<'a>(arguments: &'a Value, name: &str) -> Option<&'a str> {
-    arguments.get(name).and_then(Value::as_str)
-}
-
-/// `None` when `name` isn't one of this module's tools.
-pub async fn dispatch<A>(
-    ctx: &ToolContext<'_, A>,
-    name: &str,
-    arguments: &Value,
-) -> Option<ToolOutcome>
-where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
-{
-    Some(match name {
-        "list_tickets" => list_tickets(ctx, arguments).await,
-        "search_tickets" => {
-            let (Some(id), Some(query)) = (
-                string_arg(arguments, "instanceId"),
-                string_arg(arguments, "query"),
-            ) else {
-                return Some(missing_argument("instanceId/query"));
-            };
-            let doc = format!(
-                "query McpSearch($instanceId: ID!, $query: String!, \
-                 $status: TicketStatusFilterType!) {{ searchTickets(instanceId: $instanceId, \
-                 query: $query, status: $status) {{ tickets {{ {TICKET_FIELDS} }} \
-                 matchCount searchedCount complete }} }}"
-            );
-            ctx.run(
-                &doc,
-                json!({
-                    "instanceId": id, "query": query,
-                    "status": string_arg(arguments, "status").unwrap_or("ALL"),
-                }),
-            )
-            .await
-            .map(|mut data| data["searchTickets"].take())
-            .into()
-        }
-        "get_ticket" => get_ticket(ctx, arguments).await,
-        "reply_to_ticket" => {
-            let (Some(id), Some(body)) = (
-                string_arg(arguments, "ticketId"),
-                string_arg(arguments, "body"),
-            ) else {
-                return Some(missing_argument("ticketId/body"));
-            };
-            let doc = format!(
-                "mutation McpReply($ticketId: ID!, $body: String!) {{ \
-                 replyToTicket(ticketId: $ticketId, body: $body) {{ {MESSAGE_FIELDS} }} }}"
-            );
-            rename(
-                ctx.run(&doc, json!({"ticketId": id, "body": body})).await,
-                "replyToTicket",
-                "message",
-            )
-        }
-        "add_internal_note" => {
-            let (Some(id), Some(body)) = (
-                string_arg(arguments, "ticketId"),
-                string_arg(arguments, "body"),
-            ) else {
-                return Some(missing_argument("ticketId/body"));
-            };
-            let doc = format!(
-                "mutation McpNote($ticketId: ID!, $body: String!) {{ \
-                 addInternalNote(ticketId: $ticketId, body: $body) {{ {MESSAGE_FIELDS} }} }}"
-            );
-            rename(
-                ctx.run(&doc, json!({"ticketId": id, "body": body})).await,
-                "addInternalNote",
-                "message",
-            )
-        }
-        "set_ticket_status" => {
-            let (Some(id), Some(status)) = (
-                string_arg(arguments, "ticketId"),
-                string_arg(arguments, "status"),
-            ) else {
-                return Some(missing_argument("ticketId/status"));
-            };
-            let quiet = arguments
-                .get("quiet")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let doc = format!(
-                "mutation McpStatus($ticketId: ID!, $status: TicketStatusType!, $quiet: Boolean!) {{ \
-                 setTicketStatus(ticketId: $ticketId, status: $status, quiet: $quiet) {{ {TICKET_FIELDS} }} }}"
-            );
-            rename(
-                ctx.run(
-                    &doc,
-                    json!({"ticketId": id, "status": status, "quiet": quiet}),
-                )
-                .await,
-                "setTicketStatus",
-                "ticket",
-            )
-        }
-        "assign_ticket" => {
-            let Some(id) = string_arg(arguments, "ticketId") else {
-                return Some(missing_argument("ticketId"));
-            };
-            let doc = format!(
-                "mutation McpAssign($ticketId: ID!, $userId: ID) {{ \
-                 assignTicket(ticketId: $ticketId, userId: $userId) {{ {TICKET_FIELDS} }} }}"
-            );
-            let user_id = string_arg(arguments, "userId");
-            rename(
-                ctx.run(&doc, json!({"ticketId": id, "userId": user_id}))
-                    .await,
-                "assignTicket",
-                "ticket",
-            )
-        }
-        "update_ticket_recipients" => update_recipients(ctx, arguments).await,
-        "list_instance_members" => list_instance_members(ctx, arguments).await,
-        _ => return None,
-    })
-}
-
-/// Move a mutation's root field to the tool's documented output key, so every
-/// tool's `structuredContent` matches its `outputSchema`.
-fn rename(result: Result<Value, Vec<String>>, from: &str, to: &str) -> ToolOutcome {
-    result
-        .map(|mut data| json!({ to: data[from].take() }))
-        .into()
-}
-
-async fn list_tickets<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
-where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
-{
-    let Some(instance_id) = string_arg(arguments, "instanceId") else {
-        return missing_argument("instanceId");
-    };
-    let status = string_arg(arguments, "status").unwrap_or("OPEN");
-    let first = arguments
-        .get("first")
-        .and_then(Value::as_i64)
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
-
-    let assigned_to: Option<String> =
-        if arguments.get("assignedToMe").and_then(Value::as_bool) == Some(true) {
-            match ctx.run("query McpMe { me { id } }", json!({})).await {
-                Ok(data) => data["me"]["id"].as_str().map(str::to_string),
-                Err(e) => return ToolOutcome::Error(e),
-            }
-        } else {
-            string_arg(arguments, "assignedTo").map(str::to_string)
-        };
-
-    let doc = format!(
-        "query McpTickets($instanceId: ID!, $status: TicketStatusFilterType!, $assignedTo: ID, \
-         $first: Int!, $after: String) {{ tickets(instanceId: $instanceId, status: $status, \
-         assignedTo: $assignedTo, first: $first, after: $after) {{ \
-         edges {{ node {{ {TICKET_FIELDS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"
-    );
-    let result = ctx
-        .run(
-            &doc,
-            json!({
-                "instanceId": instance_id, "status": status, "assignedTo": assigned_to,
-                "first": first, "after": string_arg(arguments, "after"),
-            }),
-        )
-        .await;
-    result
-        .map(|data| {
-            let conn = &data["tickets"];
-            let tickets: Vec<Value> = conn["edges"]
-                .as_array()
-                .map(|edges| edges.iter().map(|e| e["node"].clone()).collect())
-                .unwrap_or_default();
-            json!({
-                "tickets": tickets,
-                "hasNextPage": conn["pageInfo"]["hasNextPage"],
-                "endCursor": conn["pageInfo"]["endCursor"],
-            })
-        })
-        .into()
-}
-
-async fn get_ticket<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
-where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
-{
-    let Some(id) = string_arg(arguments, "ticketId") else {
-        return missing_argument("ticketId");
-    };
-    let doc = format!(
-        "query McpTicket($id: ID!) {{ ticket(id: $id) {{ {TICKET_FIELDS} \
-         undeliverableEmails {{ email reason }} messages {{ {MESSAGE_FIELDS} }} }} }}"
-    );
-    match ctx.run(&doc, json!({"id": id})).await {
-        Err(e) => ToolOutcome::Error(e),
-        // `ticket` is `null` for a missing id and a non-member alike.
-        Ok(data) if data["ticket"].is_null() => {
-            ToolOutcome::error("Ticket not found (or you are not a member of its instance)")
-        }
-        Ok(mut data) => {
-            let mut ticket = data["ticket"].take();
-            let messages = ticket["messages"].take();
-            ToolOutcome::Ok(json!({ "ticket": ticket, "messages": messages }))
-        }
-    }
-}
-
-async fn update_recipients<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
-where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
-{
-    let (Some(id), Some(list), Some(action), Some(email)) = (
-        string_arg(arguments, "ticketId"),
-        string_arg(arguments, "list"),
-        string_arg(arguments, "action"),
-        string_arg(arguments, "email"),
-    ) else {
-        return missing_argument("ticketId/list/action/email");
-    };
-    let field = match (list, action) {
-        ("REQUESTER", "ADD") => "addTicketRequester",
-        ("REQUESTER", "REMOVE") => "removeTicketRequester",
-        ("CC", "ADD") => "addTicketCc",
-        ("CC", "REMOVE") => "removeTicketCc",
-        _ => {
-            return ToolOutcome::error("`list` must be REQUESTER or CC and `action` ADD or REMOVE");
-        }
-    };
-    let doc = format!(
-        "mutation McpRecipients($ticketId: ID!, $email: String!) {{ \
-         {field}(ticketId: $ticketId, email: $email) {{ {TICKET_FIELDS} }} }}"
-    );
-    rename(
-        ctx.run(&doc, json!({"ticketId": id, "email": email})).await,
-        field,
-        "ticket",
-    )
-}
-
-async fn list_instance_members<A>(ctx: &ToolContext<'_, A>, arguments: &Value) -> ToolOutcome
-where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
-{
-    let Some(instance_id) = string_arg(arguments, "instanceId") else {
-        return missing_argument("instanceId");
-    };
-    // `instance(slug:)` is the member-facing lookup, so resolve the slug from the
-    // caller's own memberships first — an id for an instance they don't belong to
-    // finds nothing, the same as it would over GraphQL.
-    let memberships = match ctx
-        .run(
-            "query McpSlug { me { memberships { instance { id slug } } } }",
-            json!({}),
-        )
-        .await
-    {
-        Ok(data) => data,
-        Err(e) => return ToolOutcome::Error(e),
-    };
-    let slug = memberships["me"]["memberships"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|m| m["instance"]["id"].as_str() == Some(instance_id))
-        .and_then(|m| m["instance"]["slug"].as_str());
-    let Some(slug) = slug else {
-        return ToolOutcome::error("Instance not found (or you are not a member of it)");
-    };
-    let result = ctx
-        .run(
-            "query McpMembers($slug: String!) { instance(slug: $slug) { \
-             members { role user { id email name } } } }",
-            json!({"slug": slug}),
-        )
-        .await;
-    match result {
-        Err(e) => ToolOutcome::Error(e),
-        Ok(mut data) => ToolOutcome::Ok(json!({ "members": data["instance"]["members"].take() })),
-    }
+fn members_schema() -> Value {
+    let user = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "email": { "type": "string" },
+            "name": { "type": "string" },
+        },
+    });
+    let member = json!({
+        "type": "object",
+        "properties": {
+            "role": { "type": "string", "enum": ["OWNER", "AGENT"] },
+            "user": user,
+        },
+    });
+    wrap("members", json!({ "type": "array", "items": member }))
 }

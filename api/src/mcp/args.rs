@@ -181,11 +181,11 @@ pub fn missing(name: &str) -> String {
 pub fn object_schema<T: Fields>() -> Value {
     let mut object = ObjectSchema::default();
     T::describe_fields(&mut object);
-    json!({
-        "type": "object",
-        "properties": object.properties,
-        "required": object.required,
-    })
+    let mut schema = json!({ "type": "object", "properties": object.properties });
+    if !object.required.is_empty() {
+        schema["required"] = json!(object.required);
+    }
+    schema
 }
 
 /// Read a `T` from `value`, called `path` in messages (empty for a tool's own
@@ -244,6 +244,7 @@ macro_rules! tool_args {
             const STRICT: bool = false $(|| $strict)?;
             const MISSING: &'static [&'static str] = &[$($($group),+)?];
 
+            #[allow(unused_variables)] // for a struct with no fields
             fn describe_fields(object: &mut $crate::mcp::args::ObjectSchema) {
                 $(<$ty as $crate::mcp::args::Arg>::describe(
                     &$crate::mcp::args::camel_case(stringify!($field)),
@@ -255,6 +256,7 @@ macro_rules! tool_args {
                 );)*
             }
 
+            #[allow(unused_variables)]
             fn read_fields(from: &mut $crate::mcp::args::Reader<'_>) -> Option<Self> {
                 // Each is read before any is given up on, so that every
                 // missing one is known.
@@ -672,6 +674,19 @@ mod tests {
         let mut args = json!({ "id": "a", "onDate": "d", "tags": ["t"] });
         args[key] = value;
         read(args)
+    }
+
+    tool_args! {
+        struct Nothing {}
+    }
+
+    #[test]
+    fn a_tool_can_take_no_arguments() {
+        let schema = object_schema::<Nothing>();
+        assert_eq!(schema, json!({ "type": "object", "properties": {} }));
+        for given in [json!({}), json!({ "a": 1 }), json!(null)] {
+            assert!(read_object::<Nothing>("", &given).is_ok());
+        }
     }
 
     #[test]

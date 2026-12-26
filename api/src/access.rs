@@ -40,13 +40,25 @@ pub fn is_owner(memberships: &[Membership], instance_id: &str) -> bool {
         .any(|m| m.instance_id == instance_id && m.is_owner)
 }
 
+/// How the user limited the connection the caller came in on, when they
+/// approved it. The default is not at all, as for a session on the site.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// It may change nothing: [`Actor::writer`] refuses it.
+    pub read_only: bool,
+    /// It reaches only some of the user's instances. **For telling the user
+    /// so, never to check**: the credential's `memberships` are already only
+    /// those (`oauth::limit_auth_info`).
+    pub some_instances: bool,
+}
+
 /// The caller of an operation: their credential, if they presented one, and
-/// whether the connection they came in on may change anything. Two words, so
-/// pass it by value.
+/// the limits of the connection they came in on. Two words, so pass it by
+/// value.
 #[derive(Clone, Copy)]
 pub struct Actor<'a> {
     auth: Option<&'a AuthInfo>,
-    read_only: bool,
+    limits: Limits,
 }
 
 /// A signed-in user, from [`Actor::require_user`].
@@ -82,14 +94,30 @@ pub struct ApiToken<'a> {
 }
 
 impl<'a> Actor<'a> {
+    /// A caller who reaches everything their credential does, and may change
+    /// it unless `read_only`.
     pub fn new(auth: Option<&'a AuthInfo>, read_only: bool) -> Self {
-        Self { auth, read_only }
+        let limits = Limits {
+            read_only,
+            ..Limits::default()
+        };
+        Self::limited(auth, limits)
+    }
+
+    /// A caller on a connection with these limits.
+    pub fn limited(auth: Option<&'a AuthInfo>, limits: Limits) -> Self {
+        Self { auth, limits }
+    }
+
+    /// The limits of the connection they came in on.
+    pub fn limits(self) -> Limits {
+        self.limits
     }
 
     /// The same caller as someone who may change things: `FORBIDDEN` on a
     /// read-only connection. The only way to get a [`Writer`].
     pub fn writer(self) -> Result<Writer<'a>, ApiError> {
-        if self.read_only {
+        if self.limits.read_only {
             return Err(ApiError::forbidden(READ_ONLY_REFUSAL));
         }
         Ok(Writer(self))

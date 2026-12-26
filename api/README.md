@@ -37,8 +37,8 @@ and `APP_BASE_URL` (where the consent page lives). `local/local.env` sets all th
 `POST /mcp` (`api/src/mcp/`) is a Model Context Protocol server (Streamable HTTP, stateless, plain
 JSON) so an AI client can work in Toolbox as a signed-in member. It is authenticated only by the
 OAuth `mtoa_` access tokens above, and every tool acts as that member, through the
-same checks as the site (the finance tools call the finance services directly, the rest run a fixed
-GraphQL document), so it has exactly their permissions and no more. `GET`/`DELETE /mcp` answer `405`;
+same checks as the site (the household tools run a fixed GraphQL document, the rest call the
+services directly), so it has exactly their permissions and no more. `GET`/`DELETE /mcp` answer `405`;
 `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728) points clients at the authorization server.
 
 Tools:
@@ -47,13 +47,14 @@ Tools:
 |---|---|---|
 | `whoami` | The caller's identity and every instance they belong to, with role and kind | — |
 | `list_tickets` | Tickets in a support instance (status, `assignedToMe`/`assignedTo`, cursor paging) | — |
+| `search_tickets` | Tickets matching words in the number, subject or requester/CC addresses (not message text) | — |
 | `get_ticket` | One ticket with its whole conversation (customer mail, replies, internal notes) | — |
 | `reply_to_ticket` | Reply to the requesters and CCs | **yes** |
 | `add_internal_note` | Note visible to members only | no |
 | `set_ticket_status` | Close / reopen / delete | **on close and reopen** |
 | `assign_ticket` | Assign to a member, or unassign | no |
 | `update_ticket_recipients` | Add/remove one requester or CC | no |
-| `list_instance_members` | Members of an instance the caller owns (to find an id to assign to) | — |
+| `list_instance_members` | Members of an instance the caller belongs to (to find an id to assign to) | — |
 
 Finance tools (FINANCE instances only; only `send_invoice`/`send_credit_note` send email):
 
