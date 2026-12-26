@@ -19,13 +19,13 @@
 //! each family of tools is its own module, registered in [`tool_catalogue`] and
 //! [`dispatch_tool`]. There are two kinds:
 //!
-//!   - [`whoami`], [`tickets`] and [`finance`] call their product's service
-//!     directly ([`service_tools`]): a `tools()` list of [`typed::Tool`]s, each
-//!     with its arguments declared as a struct ([`args`]), and nothing of
-//!     GraphQL;
-//!   - the household ones run a fixed GraphQL document as their caller
-//!     ([`tool`]), and expose `catalogue()` (their `tools/list` entries) and
-//!     `dispatch()` (`None` for a name that isn't their own).
+//!   - [`whoami`], [`tickets`], [`finance`] and most of [`household`]'s modules
+//!     call their product's service directly: a `tools()` list of
+//!     [`typed::Tool`]s, each with its arguments declared as a struct
+//!     ([`args`]), and nothing of GraphQL;
+//!   - [`household::core`] runs a fixed GraphQL document as its caller
+//!     ([`tool`]), and exposes `catalogue()` (its `tools/list` entries) and
+//!     `dispatch()` (`None` for a name that isn't its own).
 //!
 //! **Auth.** Only an OAuth `mtoa_` access token audience-bound to `<api
 //! base>/mcp` is accepted here — see [`oauth::verify_access_token`]. Missing or
@@ -35,10 +35,6 @@
 pub mod args;
 pub mod finance;
 pub mod household;
-pub mod household_portfolio;
-pub mod household_provisional;
-pub mod household_purchase;
-pub mod household_receipts;
 pub mod tickets;
 pub mod tool;
 pub mod typed;
@@ -165,7 +161,8 @@ const INSTRUCTIONS: &str = "Toolbox is a multi-tenant support-ticket and finance
 
 // ── Tool registry ───────────────────────────────────────────────────────────
 
-/// The tools that call a service themselves, in `tools/list` order.
+/// The tools that call a service themselves, but for [`household::tools`]: in
+/// `tools/list` those come after the ones that don't yet.
 fn service_tools<A: ToolApp>() -> Vec<Tool<A>> {
     let mut tools = whoami::tools();
     tools.extend(tickets::tools());
@@ -178,11 +175,8 @@ fn service_tools<A: ToolApp>() -> Vec<Tool<A>> {
 /// each schema next to the tool it describes.
 fn tool_catalogue<A: ToolApp>() -> Vec<Value> {
     let mut tools = typed::catalogue(&service_tools::<A>());
-    tools.extend(household::catalogue());
-    tools.extend(household_receipts::catalogue());
-    tools.extend(household_provisional::catalogue());
-    tools.extend(household_purchase::catalogue());
-    tools.extend(household_portfolio::catalogue());
+    tools.extend(household::core::catalogue());
+    tools.extend(typed::catalogue(&household::tools::<A>()));
     tools
 }
 
@@ -207,19 +201,10 @@ where
     if let Some(outcome) = typed::dispatch(service_tools(), app, who, name, arguments).await {
         return outcome;
     }
-    if let Some(outcome) = household::dispatch(ctx, name, arguments).await {
+    if let Some(outcome) = typed::dispatch(household::tools(), app, who, name, arguments).await {
         return outcome;
     }
-    if let Some(outcome) = household_provisional::dispatch(ctx, name, arguments).await {
-        return outcome;
-    }
-    if let Some(outcome) = household_purchase::dispatch(ctx, name, arguments).await {
-        return outcome;
-    }
-    if let Some(outcome) = household_portfolio::dispatch(ctx, name, arguments).await {
-        return outcome;
-    }
-    if let Some(outcome) = household_receipts::dispatch(ctx, name, arguments).await {
+    if let Some(outcome) = household::core::dispatch(ctx, name, arguments).await {
         return outcome;
     }
     ToolOutcome::error(format!("Unknown tool \"{name}\""))

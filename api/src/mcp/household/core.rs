@@ -6,7 +6,7 @@
 //! and rules.
 //!
 //! Every tool runs one fixed GraphQL document as the caller (see
-//! [`super::tool`]), so authorization is the site's: only a real member of a
+//! [`crate::mcp::tool`]), so authorization is the site's: only a real member of a
 //! **household** instance can use them, a superuser without a membership sees
 //! nothing, and another kind of instance is refused by the resolver's own kind
 //! check. **No household tool sends email.**
@@ -18,9 +18,14 @@
 use serde_json::{Value, json};
 
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
+use crate::db;
+use crate::household::enrich;
 
-use super::tool::{ToolContext, ToolOutcome, missing_argument, rename, string_arg};
-use super::typed::wrap;
+use super::inputs::{enrichment_props, verbose_prop};
+use super::views::{enrichment_result_schema, txn_schema};
+use crate::mcp::args::Choice;
+use crate::mcp::tool::{ToolContext, ToolOutcome, missing_argument, rename, string_arg};
+use crate::mcp::typed::wrap;
 
 const PERSON_FIELDS: &str = "id name kind archived createdAt updatedAt";
 
@@ -211,8 +216,7 @@ const TXN_FIELDS: &str = "id accountId postedDate amountCents currency descripti
     followUp { note flaggedAt }";
 
 /// What a list of candidate transactions shows of each unless `verbose`.
-pub(super) const TXN_BRIEF_FIELDS: &str =
-    "id accountId postedDate amountCents currency description";
+const TXN_BRIEF_FIELDS: &str = "id accountId postedDate amountCents currency description";
 
 /// At most this many pairs in one `link_household_transfers` call.
 const MAX_LINK_PAIRS: usize = 50;
@@ -228,18 +232,12 @@ fn is_verbose(arguments: &Value) -> bool {
 /// unless the caller asked for `verbose`. A backfill writes thousands of
 /// rows, and echoing each one back (about 1 KB) is most of what it costs an
 /// AI client.
-pub(super) fn written_txn_fields(arguments: &Value) -> &'static str {
+fn written_txn_fields(arguments: &Value) -> &'static str {
     if is_verbose(arguments) {
         TXN_FIELDS
     } else {
         "id"
     }
-}
-
-pub(super) fn verbose_prop() -> Value {
-    json!({ "type": "boolean", "default": false, "description": "Return each transaction \
-        in full. By default only its `id` comes back (with applied/skipped/changed), which is \
-        what you want when working through many." })
 }
 
 const MERCHANT_FIELDS: &str = "id name createdAt updatedAt";
@@ -334,37 +332,8 @@ fn rule_input(arguments: &Value) -> Option<Value> {
     Some(input)
 }
 
-const TXN_KINDS: [&str; 9] = [
-    "SPEND",
-    "INCOME",
-    "TRANSFER",
-    "REFUND",
-    "FEE",
-    "INTEREST",
-    "INVESTMENT",
-    "TAX",
-    "NOTICE",
-];
-
 /// At most this many transactions in one `set_household_aud_amounts` call.
 const MAX_AUD_AMOUNTS: usize = 50;
-
-const ENRICHMENT_FIELDS: [&str; 14] = [
-    "KIND",
-    "CATEGORY",
-    "MERCHANT",
-    "TAGS",
-    "BENEFICIARY",
-    "ESSENTIAL",
-    "BUSINESS",
-    "EVENT",
-    "TRANSFER",
-    "REFUND",
-    "SPLITS",
-    "FINANCE",
-    "SPREAD",
-    "AUD_AMOUNT",
-];
 
 /// How get_household_spending_summary can group.
 const SPENDING_GROUPS: [&str; 7] = [
@@ -397,71 +366,6 @@ fn link_result_schema() -> Value {
         "changed": { "type": "boolean", "description": "false when they were already like \
             that and nothing was written." },
     } })
-}
-
-/// The enrichment values a proposal or a confirmation may set.
-pub(super) fn enrichment_props() -> serde_json::Map<String, Value> {
-    let props = json!({
-        "txnId": { "type": "string" },
-        "kind": { "type": "string", "enum": TXN_KINDS, "description": "What it is for \
-            reporting. SPEND: a purchase or bill. INCOME: salary, dividends, business income. \
-            TRANSFER: money moving between accounts (a loan repayment from the offset, a \
-            transfer to a partner's account) - never spending by itself. REFUND: money back \
-            for an earlier purchase. FEE: a bank fee. INTEREST: interest charged or earned. \
-            INVESTMENT: buying or selling shares/ETFs. TAX: a tax payment or refund. NOTICE: a \
-            zero-amount line the bank uses for a message." },
-        "category": { "type": "string", "description": "An id from \
-            list_household_categories, e.g. food.groceries." },
-        "merchantId": { "type": "string", "description": "An id from \
-            list_household_merchants (create_household_merchant adds one)." },
-        "tags": { "type": "array", "items": { "type": "string" },
-            "description": "Free-form, lowercased; at most 10. Replaces the whole list." },
-        "beneficiaryPersonId": { "type": "string", "description": "Who it was for, from \
-            list_household_people; leave out when it was for the household." },
-        "essential": { "type": "boolean", "description": "Essential (true) or discretionary \
-            (false) spending." },
-        "business": { "type": "boolean", "description": "For the sole-trader business \
-            rather than the household." },
-        "eventId": { "type": "string", "description": "The one-off it belongs to (a trip, \
-            a build), so it can be left out of baseline spending: an id from \
-            list_household_events (create_household_event adds one)." },
-        "spread": spread_prop(),
-    });
-    match props {
-        Value::Object(m) => m,
-        _ => unreachable!(),
-    }
-}
-
-/// The `spread` an enrichment may set.
-fn spread_prop() -> Value {
-    json!({ "type": "object", "description": "The days one payment covers, when that is more \
-        than the day it was paid: a year's insurance or registration, a two-year licence, a \
-        yearly subscription, a quarterly bill. Spending reports then count it over those \
-        days, pro rata by day, instead of as one spike. Give EITHER `months` - counted from \
-        the transaction's posted date, forward by default (12 months paid on 14 March cover \
-        14 March to 13 March), or back to it with `backward: true` for a bill paid in \
-        arrears (a quarter's electricity) - OR `from` and `to` (both inclusive) when you \
-        know the actual period, e.g. from the policy or the invoice. Stored as dates. At \
-        most three years. Only SPEND and REFUND are spread; not allowed on a linked \
-        transfer. On a rule, `months` only. Don't spread an ordinary monthly bill.",
-        "properties": {
-            "months": { "type": "integer", "minimum": 1, "maximum": 36 },
-            "backward": { "type": "boolean", "default": false,
-                "description": "With `months`: they end on the posted date." },
-            "from": { "type": "string", "description": "YYYY-MM-DD." },
-            "to": { "type": "string", "description": "YYYY-MM-DD." },
-        } })
-}
-
-pub(super) fn enrichment_result_schema() -> Value {
-    let fields =
-        json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } });
-    json!({ "type": "array", "items": { "type": "object", "properties": {
-        "transaction": txn_schema(),
-        "applied": fields.clone(),
-        "skipped": fields,
-    } } })
 }
 
 fn merchant_schema() -> Value {
@@ -518,104 +422,6 @@ fn batch_schema() -> Value {
     })
 }
 
-pub(super) fn txn_schema() -> Value {
-    let opt_str = json!({ "type": ["string", "null"] });
-    let manual = json!({
-            "provisional": { "type": "boolean", "description": "Entered from a receipt and \
-                still waiting for its bank transaction \
-                (create_household_provisional_transaction): counted as spending, but not yet \
-                something a bank has said." },
-            "manual": { "type": "boolean", "description": "Entered by hand, not imported - \
-                still true once matched or voided." },
-            "sourceRef": opt_str.clone(),
-            "matchedTxnId": { "type": ["string", "null"], "description": "On a matched \
-                manual transaction: the imported one that took its place." },
-            "voidedAt": { "type": ["integer", "null"] },
-            "voidReason": opt_str.clone(),
-            "provisionalMatch": { "type": ["object", "null"], "description": "On an imported \
-                transaction: the provisional one matched to it.", "properties": {
-                    "provisionalTxnId": { "type": "string" },
-                    "confidence": { "type": "integer" },
-                    "matchedAt": { "type": "integer" },
-                } },
-    });
-    let mut schema = json!({
-        "type": "object",
-        "properties": {
-            "id": { "type": "string" },
-            "accountId": { "type": "string" },
-            "postedDate": { "type": "string" },
-            "amountCents": { "type": "integer", "description": "Signed: negative is money out \
-                of the account." },
-            "currency": { "type": "string" },
-            "description": { "type": "string" },
-            "balanceAfterCents": { "type": ["integer", "null"] },
-            "bankTxnType": opt_str,
-            "bankCategory": opt_str,
-            "bankMerchant": opt_str,
-            "batchId": { "type": ["string", "null"], "description": "The import it came \
-                from; null for one entered by hand." },
-            "lineNo": { "type": ["integer", "null"] },
-            "kind": { "type": ["string", "null"], "description": "Enrichment (null until \
-                set): SPEND, INCOME, TRANSFER, REFUND, FEE, INTEREST, INVESTMENT, TAX or NOTICE." },
-            "category": opt_str,
-            "merchantId": opt_str,
-            "tags": { "type": "array", "items": { "type": "string" } },
-            "beneficiaryPersonId": opt_str,
-            "essential": { "type": ["boolean", "null"] },
-            "business": { "type": ["boolean", "null"] },
-            "eventId": { "type": ["string", "null"], "description": "An id from \
-                list_household_events." },
-            "transferTxnId": { "type": ["string", "null"], "description": "The other side of \
-                a linked transfer between two household accounts." },
-            "refundOfTxnId": { "type": ["string", "null"], "description": "On a refund: the \
-                purchase it is linked to." },
-            "refundedByTxnIds": { "type": "array", "items": { "type": "string" },
-                "description": "On a purchase: the refunds linked to it." },
-            "splits": { "type": "array", "description": "The parts it is split into (empty \
-                when it isn't); they add up to amountCents. A null value in a part means the \
-                transaction's own.", "items": { "type": "object" } },
-            "provenance": { "type": "array", "description": "Where each set enrichment field \
-                came from.", "items": { "type": "object", "properties": {
-                    "field": { "type": "string", "enum": ENRICHMENT_FIELDS },
-                    "source": { "type": "string", "enum": ["RULE", "LLM", "HUMAN"] },
-                    "confidence": { "type": "integer" },
-                    "confirmed": { "type": "boolean" },
-                    "ruleId": { "type": ["string", "null"], "description": "The rule \
-                        that set it, when source is RULE." },
-                } } },
-            "followUp": { "type": ["object", "null"], "description": "Set while the user has \
-                flagged it for follow-up: they want to be asked about it \
-                (list_household_follow_ups).", "properties": {
-                    "note": { "type": ["string", "null"], "description": "What to ask, if \
-                        they said." },
-                    "flaggedAt": { "type": "integer" },
-                } },
-        },
-    });
-    schema["properties"]["financeLink"] = json!({ "type": ["object", "null"], "description":
-        "The invoice or expense in a FINANCE instance this transaction is the bank's side of. \
-        Ids only: read the record with the finance tools.", "properties": {
-            "instanceId": { "type": "string" },
-            "kind": { "type": "string", "enum": ["INVOICE_PAYMENT", "EXPENSE"] },
-            "recordId": { "type": "string" },
-        } });
-    schema["properties"]["spread"] = json!({ "type": ["object", "null"], "description":
-        "The days it covers, both inclusive, when it has a spread: its spending is counted \
-        over them.", "properties": {
-            "from": { "type": "string" },
-            "to": { "type": "string" },
-        } });
-    schema["properties"]["audCents"] = json!({ "type": ["integer", "null"], "description":
-        "On a transaction in another currency: what it came to in AUD, exactly, off a receipt \
-        or purchase confirmation (set_household_aud_amounts). Always positive - the sign is \
-        amountCents's. Reports use it in place of a figure converted at the day's rate." });
-    if let (Some(props), Value::Object(manual)) = (schema["properties"].as_object_mut(), manual) {
-        props.extend(manual);
-    }
-    schema
-}
-
 pub fn catalogue() -> Vec<Value> {
     let mut create_props = account_props();
     create_props.insert("instanceId".into(), json!({ "type": "string" }));
@@ -635,7 +441,7 @@ pub fn catalogue() -> Vec<Value> {
     let mut confirmation_props = enrichment_props();
     confirmation_props.insert(
         "clear".into(),
-        json!({ "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS },
+        json!({ "type": "array", "items": { "type": "string", "enum": enrich::Field::names() },
             "description": "Fields to remove the value of. SPLITS removes a split, \
                 FINANCE a link to a finance record and AUD_AMOUNT an exact AUD amount; TRANSFER \
                 and REFUND are refused (use unlink_household_transaction)." }),
@@ -1338,7 +1144,7 @@ pub fn catalogue() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["PROPOSE", "CONFIRM", "FOLLOW_UP"] },
                     "source": { "type": "string", "enum": ["RULE", "LLM", "HUMAN"] },
                     "confidence": { "type": ["integer", "null"] },
-                    "fields": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+                    "fields": { "type": "array", "items": { "type": "string", "enum": enrich::Field::names() } },
                     "after": { "type": "object" },
                     "linksAfter": { "type": "object" },
                 } } })),
@@ -1534,8 +1340,8 @@ pub fn catalogue() -> Vec<Value> {
             },
             "outputSchema": wrap("result", json!({ "type": "object", "properties": {
                 "transaction": txn_schema(),
-                "applied": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
-                "skipped": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+                "applied": { "type": "array", "items": { "type": "string", "enum": enrich::Field::names() } },
+                "skipped": { "type": "array", "items": { "type": "string", "enum": enrich::Field::names() } },
             } })),
             "annotations": { "title": "Split a transaction", "idempotentHint": true },
         }),
@@ -1568,8 +1374,8 @@ pub fn catalogue() -> Vec<Value> {
             },
             "outputSchema": wrap("result", json!({ "type": "object", "properties": {
                 "transaction": txn_schema(),
-                "applied": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
-                "skipped": { "type": "array", "items": { "type": "string", "enum": ENRICHMENT_FIELDS } },
+                "applied": { "type": "array", "items": { "type": "string", "enum": enrich::Field::names() } },
+                "skipped": { "type": "array", "items": { "type": "string", "enum": enrich::Field::names() } },
             } })),
             "annotations": { "title": "Link a transaction to a finance record", "idempotentHint": true },
         }),
@@ -1846,7 +1652,7 @@ pub fn catalogue() -> Vec<Value> {
                     "count": { "type": "integer" },
                 } } },
                 "kinds": { "type": "array", "items": { "type": "object", "properties": {
-                    "kind": { "type": "string", "enum": TXN_KINDS },
+                    "kind": { "type": "string", "enum": db::TxnKind::names() },
                     "moneyInCents": { "type": "integer" },
                     "moneyOutCents": { "type": "integer" },
                     "count": { "type": "integer" },

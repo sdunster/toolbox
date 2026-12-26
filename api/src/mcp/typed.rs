@@ -42,7 +42,7 @@ use super::tool::ToolOutcome;
 pub trait ToolApp: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static {}
 impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> ToolApp for A {}
 
-type Reply<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+type Reply<'a> = Pin<Box<dyn Future<Output = Result<ToolOutcome>> + Send + 'a>>;
 
 /// Reads the arguments and starts the tool, or says why not.
 type Start<A> = Box<
@@ -51,32 +51,37 @@ type Start<A> = Box<
         + Sync,
 >;
 
-/// An async function a [`Tool`] can run, for a caller of type `Who`.
+/// An async function a [`Tool`] can run, for a caller of type `Who`. It returns
+/// its data, or a [`ToolOutcome`] when a file goes with that
+/// ([`ToolOutcome::OkWithContent`]).
 pub trait Handler<'a, A, Who, Args>: Copy + Send + Sync + 'static {
     fn start(self, app: &'a A, who: Who, args: Args) -> Reply<'a>;
 }
 
-impl<'a, A, Who, Args, F, Fut> Handler<'a, A, Who, Args> for F
+impl<'a, A, Who, Args, F, Fut, Out> Handler<'a, A, Who, Args> for F
 where
     A: 'a,
     F: Fn(&'a A, Who, Args) -> Fut + Copy + Send + Sync + 'static,
-    Fut: Future<Output = Result<Value>> + Send + 'a,
+    Fut: Future<Output = Result<Out>> + Send + 'a,
+    Out: Into<ToolOutcome>,
 {
     fn start(self, app: &'a A, who: Who, args: Args) -> Reply<'a> {
-        Box::pin(self(app, who, args))
+        let running = self(app, who, args);
+        Box::pin(async move { running.await.map(Into::into) })
     }
 }
 
 /// One tool: its `tools/list` entry, and how to run it.
 pub struct Tool<A> {
     name: &'static str,
+    old_name: Option<&'static str>,
     title: &'static str,
     annotated_title: &'static str,
     description: Cow<'static, str>,
     input_schema: fn() -> Value,
     output_schema: fn() -> Value,
     read_only: bool,
-    idempotent: bool,
+    idempotent: Option<bool>,
     destructive: Option<bool>,
     open_world: Option<bool>,
     start: Start<A>,
@@ -140,13 +145,14 @@ impl<A: ToolApp> Tool<A> {
     ) -> Self {
         Self {
             name,
+            old_name: None,
             title,
             annotated_title: title,
             description,
             input_schema: object_schema::<Args>,
             output_schema: || json!({ "type": "object" }),
             read_only,
-            idempotent: read_only,
+            idempotent: Some(read_only),
             destructive: None,
             open_world: None,
             start,
@@ -162,7 +168,19 @@ impl<A: ToolApp> Tool<A> {
     /// Whether calling it again with the same arguments changes nothing more.
     /// A tool that only reads is; one that writes isn't unless it says so.
     pub fn idempotent(mut self, idempotent: bool) -> Self {
-        self.idempotent = idempotent;
+        self.idempotent = Some(idempotent);
+        self
+    }
+
+    /// Say nothing about that in its `annotations`.
+    pub fn idempotence_unstated(mut self) -> Self {
+        self.idempotent = None;
+        self
+    }
+
+    /// A name it had before, still answered but not listed.
+    pub fn formerly(mut self, old_name: &'static str) -> Self {
+        self.old_name = Some(old_name);
         self
     }
 
@@ -187,7 +205,9 @@ impl<A: ToolApp> Tool<A> {
     fn entry(&self) -> Value {
         let mut annotations = Map::new();
         annotations.insert("title".into(), json!(self.annotated_title));
-        annotations.insert("idempotentHint".into(), json!(self.idempotent));
+        if let Some(idempotent) = self.idempotent {
+            annotations.insert("idempotentHint".into(), json!(idempotent));
+        }
         if self.read_only {
             annotations.insert("readOnlyHint".into(), json!(true));
         }
@@ -213,7 +233,7 @@ pub fn catalogue<A: ToolApp>(tools: &[Tool<A>]) -> Vec<Value> {
     tools.iter().map(Tool::entry).collect()
 }
 
-/// Run the one of `tools` called `name`; `None` if none is.
+/// Run the one of `tools` called `name`, now or formerly; `None` if none is.
 pub async fn dispatch<A: ToolApp>(
     tools: Vec<Tool<A>>,
     app: &A,
@@ -221,13 +241,15 @@ pub async fn dispatch<A: ToolApp>(
     name: &str,
     arguments: &Value,
 ) -> Option<ToolOutcome> {
-    let tool = tools.into_iter().find(|t| t.name == name)?;
+    let tool = tools
+        .into_iter()
+        .find(|t| t.name == name || t.old_name == Some(name))?;
     let reply = match (tool.start)(app, who, arguments) {
         Ok(reply) => reply,
         Err(refusal) => return Some(ToolOutcome::error(refusal)),
     };
     Some(match reply.await {
-        Ok(data) => ToolOutcome::Ok(data),
+        Ok(outcome) => outcome,
         Err(error) => {
             log_failure(tool.name, who, &error);
             ToolOutcome::error(error.to_string())

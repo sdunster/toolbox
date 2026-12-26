@@ -727,7 +727,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
   machinery like finance does, with the same kind isolation: household operations go through
   `db::require_instance_kind` (a plain validation error for another kind), every support-only
   path already filters on `kind == Support`, and every finance-only path on `Finance`.
-  - **MCP first.** The household feature is driven by AI clients through `mcp/household.rs`;
+  - **MCP first.** The household feature is driven by AI clients through `mcp/household/`;
     the web app is mostly for seeing what's in the database, and writes in exactly **three
     places**. One is `/app/:slug/household/review`, where a person confirms
     what was proposed (`confirmHouseholdEnrichment` with no values — "what's there is right",
@@ -1102,7 +1102,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     the totals don't yet rest on, and the MCP tool tells the client to pass that on. Nothing is
     stored: it is derived on every read, so it moves as enrichment does.
   - **Receipts (`household/receipt.rs`, `household/service/receipts.rs`,
-    `mcp/household_receipts.rs`, `{prefix}_household_receipt`): the evidence for a
+    `mcp/household/receipts.rs`, `{prefix}_household_receipt`): the evidence for a
     transaction.** A receipt is a file, what it says, or both, attached to any live
     transaction — imported or provisional — at most `db::MAX_HOUSEHOLD_RECEIPTS` each. A
     file is a PDF, an image, or an emailed receipt as text, HTML or the message itself
@@ -1174,7 +1174,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
       moves — and a line of a removed receipt, or one numbered past its receipt's
       `item_count` (a replace is not one transaction), is left out.
   - **Provisional transactions (`household/provisional.rs`, `household/service/provisional.rs`,
-    `mcp/household_provisional.rs`): a purchase entered from its receipt before the bank's
+    `mcp/household/provisional.rs`): a purchase entered from its receipt before the bank's
     export has it.** `createHouseholdProvisionalTransaction` writes a row of `household_txn`
     like any other, so enrichment, a split, a spread, receipts, the review queue and every
     report treat it the same and **it counts as spending straight away** — but it is not a
@@ -1280,7 +1280,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     rule: no scheduled tick).
 
   - **Investments (`household/portfolio.rs`, `household/service/portfolio.rs`,
-    `mcp/household_portfolio.rs`, `{prefix}_household_holding`): shares and funds, per person or
+    `mcp/household/portfolio.rs`, `{prefix}_household_holding`): shares and funds, per person or
     joint.** A holding is one security with one set of owners (one person, or several in equal
     shares); the same security owned differently is another holding. **What is stored is what
     happened** — a list of entries (buy, sell, split, became/ceased resident, return of capital,
@@ -1367,18 +1367,16 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
       memberships at approval; an instance since left just isn't there to keep.
     - **Read-only: enforced where a tool gets to write, never by what `tools/list` shows.** There
       are two ways, one per kind of tool (see the MCP entry below), and neither needs a flag:
-      - **A tool that calls a service** (tickets, `whoami`, finance) gets the connection's real
-        limits in its `Actor` (`access::Limits`, from `ToolContext::actor`). Declared with `Tool::write`, it is handed a `Writer`, and a
+      - **A tool that calls a service** (tickets, `whoami`, finance, some of household) gets the
+        connection's real limits in its `Actor` (`access::Limits`, from `ToolContext::actor`). Declared with `Tool::write`, it is handed a `Writer`, and a
         read-only connection is refused getting one before the tool runs; declared with
         `Tool::read`, it has only an `Actor`, which no service that writes accepts — and that is
         what annotates it `readOnlyHint`, so the two can't disagree. The PDF and workbook links
-        are `Tool::read`. `tests/mcp_finance_access_dynamodb_local.rs` and
-        `tests/mcp_tickets_access_dynamodb_local.rs` go through every tool.
-      - **A tool that runs a GraphQL document** (household) is judged by the document
-        (`mcp::tool::allowed_read_only`, checked in `ToolContext::run`). A query runs; a mutation
-        runs only if every root field is in `READ_ONLY_MUTATIONS` — the `download*` mutation that
-        hands back a link to a rendering. A new mutation that only reads needs adding there. Its
-        `readOnlyHint` is typed by hand: keep it honest.
+        are `Tool::read`. `tests/mcp_{finance,tickets,household}_access_dynamodb_local.rs` go
+        through every tool.
+      - **A tool that runs a GraphQL document** (`mcp/household/core.rs`) is judged by the document
+        (`mcp::tool::allowed_read_only`, checked in `ToolContext::run`): a query runs, a mutation
+        never does. Its `readOnlyHint` is typed by hand: keep it honest.
 
       `tools/list` hides the tools not annotated `readOnlyHint` from a read-only connection, as a
       courtesy only.
@@ -1405,21 +1403,26 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   what its caller may do on the site — including the superuser boundary: a superuser without a
   membership sees no instance, ticket or invoice through MCP either. There are two kinds of tool,
   both registered in `mcp::tool_catalogue`/`dispatch_tool`:
-  - **Tickets (`mcp/tickets.rs`), `whoami` and finance (`mcp/finance/`, a module per topic) call
-    their product's service directly** (`mcp::service_tools`) and name nothing of GraphQL
+  - **Tickets (`mcp/tickets.rs`), `whoami`, finance (`mcp/finance/`, a module per topic) and
+    household's receipts, provisional transactions, purchases and investments
+    (`mcp/household/`) call their product's service directly** and name nothing of GraphQL
     (`src/layering.rs` fails otherwise). A tool is a `typed::Tool` in its
     topic's `tools()`, `Tool::read` or `Tool::write` (see "Read-only" above); an async function
-    `(app, Actor or Writer, args) -> Result<Value>`; and a struct of arguments declared with
+    `(app, Actor or Writer, args) -> Result<Value>` (or a `ToolOutcome`, to
+    send a file beside the JSON); and a struct of arguments declared with
     `tool_args!` (`mcp/args.rs`), from which both its `inputSchema` and the reading of a call come,
-    so they can't disagree. What a value may be is still the service's to check. Enum values come
+    so they can't disagree. A wrong-typed optional argument is ignored unless its struct says
+    `reading: Typed`, `Exact` or `Strict` (`args::Reading`). What a value may be is
+    still the service's to check. Enum values come
     from the `db` enums (`choices!`). Rows others point at are read together (`linked.rs`, the
-    services' `by_ids`): no read per row. **A new ticket or finance tool goes there**, with a line
-    in `tests/mcp_tickets_access_dynamodb_local.rs` or `tests/mcp_finance_access_dynamodb_local.rs`
-    saying how to call it (that test fails until it has one). The service must exist first: a tool
+    services' `by_ids`): no read per row. What household tools' arguments
+    and results share is in `mcp/household/{inputs,views}.rs`. **A new tool goes there**, with a
+    line in its product's `tests/mcp_{tickets,finance,household}_access_dynamodb_local.rs` saying
+    how to call it (that test fails until it has one). The service must exist first: a tool
     holds no rules.
-  - **Household runs a fixed GraphQL document** through
-    `mcp::tool::ToolContext::run`, so every guard applies unchanged. Such a family is one module
-    exposing `catalogue()` and `dispatch()`. It is to move to the first kind.
+  - **The rest of household (`mcp/household/core.rs`) runs a fixed GraphQL document** through
+    `mcp::tool::ToolContext::run`, so every guard applies unchanged. It exposes `catalogue()` and
+    `dispatch()`, and is to move to the first kind.
 
   The ticket tools (`mcp/tickets.rs`) send customer mail exactly as the same action on the site does —
   see the "Outbound mail" rule above — and say so in their descriptions (`reply_to_ticket` always,
@@ -1436,7 +1439,7 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   `setNumberFormat` are deliberately not tools — `finalize_invoice`'s and `issue_credit_note`'s
   optional owner-only `number` (plus a past date) is what importing an existing document under its
   original number and date needs, in the one irreversible call.
-  The household tools (`mcp/household.rs`) never send email. `unlink_household_transaction`
+  The household tools (`mcp/household/`) never send email. `unlink_household_transaction`
   (and `unmatch_household_provisional_transaction`, `void_household_provisional_transaction`),
   like `confirm_household_enrichment`, records the user's decision and says to call it only on
   the user's word; the link and split tools are proposals with a confidence.
@@ -1444,14 +1447,15 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   `applied`/`skipped`/`changed`) unless called with `verbose: true`, and
   `suggest_household_transfers` shows a few fields of each side: a backfill touches thousands of
   rows, and echoing each (about 1 KB) is most of what it costs an AI client. Keep new write tools
-  to that (`written_txn_fields`). `link_household_transfers` links up to 50 pairs by running the
+  to that (`views::Show::written`; `written_txn_fields` in `core.rs`).
+  `link_household_transfers` links up to 50 pairs by running the
   single-pair mutation once per pair — each pair its own write, a refused pair reported in its
   `error` without stopping the rest — so it adds no GraphQL of its own.
-  **`record_household_purchase` (`mcp/household_purchase.rs`) is the way to enter a purchase from
-  its receipt: three documents in one call** — the provisional transaction, the receipt on it,
+  **`record_household_purchase` (`mcp/household/purchase.rs`) is the way to enter a purchase from
+  its receipt: three steps in one call** — the provisional transaction, the receipt on it,
   the receipt's lines — so a client repeats the instance and plumbs ids between none of them.
-  Like `link_household_transfers` it adds no GraphQL of its own, and it keeps three promises:
-  everything checkable (the receipt's shape, the lines adding up to its total) is checked
+  It calls the three steps' own services and adds no rule of its own, and it keeps three promises:
+  everything checkable (the receipt's shape and types, the lines adding up to its total) is checked
   **before anything is written**; a later step that fails after an earlier one succeeded says
   which transaction/receipt now exists and which single tool finishes the job; and it is safe to
   repeat — the transaction is idempotent by `sourceRef`, a transaction that already has a

@@ -31,37 +31,24 @@ pub struct ToolContext<'a, A: App + HasDb + HasMail + HasStorage + HasQueue + Se
     pub auth_info: &'a AuthInfo,
     pub client_ip: &'a ClientIp,
     /// How the user limited the connection. On a read-only one [`Self::run`]
-    /// refuses every mutation but [`READ_ONLY_MUTATIONS`].
+    /// refuses every mutation.
     pub limits: Limits,
 }
 
-/// Mutations a read-only connection may still run: each only hands back a
-/// download link to something that already exists (rendering and caching the
-/// file on the way), and changes nothing a user could see.
-pub const READ_ONLY_MUTATIONS: &[&str] = &["downloadHouseholdInvestmentWorkbook"];
-
-/// Whether a read-only connection may run `document`: a query always, a
-/// mutation only when every root field is in [`READ_ONLY_MUTATIONS`], anything
-/// that doesn't parse or isn't plainly one of those never. Decided from the
-/// document itself, so a new tool needs no flag to be covered. (A tool that
-/// runs no document can't write without a `Writer`: see [`super::typed`].)
+/// Whether a read-only connection may run `document`: only when every operation
+/// in it is a query. Decided from the document itself, so a new tool needs no
+/// flag to be covered. (A tool that runs no document can't write without a
+/// `Writer`: see [`super::typed`].)
 pub fn allowed_read_only(document: &str) -> bool {
-    use async_graphql::parser::types::{DocumentOperations, OperationType, Selection};
+    use async_graphql::parser::types::{DocumentOperations, OperationType};
     let Ok(doc) = async_graphql::parser::parse_query(document) else {
         return false;
     };
-    let operations: Vec<_> = match &doc.operations {
-        DocumentOperations::Single(op) => vec![op],
-        DocumentOperations::Multiple(ops) => ops.values().collect(),
-    };
-    operations.iter().all(|op| match op.node.ty {
-        OperationType::Query => true,
-        OperationType::Subscription => false,
-        OperationType::Mutation => op.node.selection_set.node.items.iter().all(|item| {
-            matches!(&item.node, Selection::Field(f)
-                if READ_ONLY_MUTATIONS.contains(&f.node.name.node.as_str()))
-        }),
-    })
+    let is_query = |ty: OperationType| ty == OperationType::Query;
+    match &doc.operations {
+        DocumentOperations::Single(op) => is_query(op.node.ty),
+        DocumentOperations::Multiple(ops) => ops.values().all(|op| is_query(op.node.ty)),
+    }
 }
 
 impl<A> ToolContext<'_, A>
@@ -145,6 +132,12 @@ impl ToolOutcome {
     }
 }
 
+impl From<Value> for ToolOutcome {
+    fn from(data: Value) -> Self {
+        ToolOutcome::Ok(data)
+    }
+}
+
 impl From<Result<Value, Vec<String>>> for ToolOutcome {
     fn from(result: Result<Value, Vec<String>>) -> Self {
         match result {
@@ -175,26 +168,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_read_only_connection_runs_queries_and_download_links_only() {
+    fn a_read_only_connection_runs_queries_only() {
         assert!(allowed_read_only("query McpWhoami { me { id } }"));
         assert!(allowed_read_only("{ me { id } }"));
-        assert!(allowed_read_only(
-            "mutation McpBook($id: ID!) { downloadHouseholdInvestmentWorkbook(instanceId: $id) }"
-        ));
         assert!(!allowed_read_only(
             "mutation McpNote($t: ID!, $b: String!) { addInternalNote(ticketId: $t, body: $b) { id } }"
         ));
-        // One allowed field doesn't carry another.
+        // One that only hands back a link is still a mutation.
         assert!(!allowed_read_only(
-            "mutation M($id: ID!) { downloadHouseholdInvestmentWorkbook(instanceId: $id) deleteInvoice(id: $id) }"
+            "mutation M($id: ID!) { downloadHouseholdInvestmentWorkbook(instanceId: $id) }"
         ));
-        // Nor does a second operation, or an alias that reads like a download.
+        // Nor does a query carry a second operation.
         assert!(!allowed_read_only(
             "query A { me { id } } mutation B($id: ID!) { deleteInvoice(id: $id) }"
         ));
-        assert!(!allowed_read_only(
-            "mutation M($id: ID!) { downloadHouseholdInvestmentWorkbook: deleteInvoice(id: $id) }"
-        ));
+        assert!(!allowed_read_only("subscription S { me { id } }"));
         assert!(!allowed_read_only("mutation M { ...F }"));
         assert!(!allowed_read_only("not graphql"));
     }

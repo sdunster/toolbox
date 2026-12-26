@@ -23,8 +23,9 @@
 //!
 //! **Reading is lenient**, as an AI client's calls need: an argument of the
 //! wrong type counts as left out, and one the tool doesn't have is ignored. A
-//! required one that is missing is refused by name. `strict: true` turns that
-//! off for a struct, for when guessing what was meant would do harm.
+//! required one that is missing is refused by name. A struct can ask for more
+//! care with `reading: …` (see [`Reading`]), for when guessing what was meant
+//! would do harm. So can a list, by its type ([`Every`], [`OrOne`]).
 //!
 //! Only the shape is checked here. What a value may be (a real date, a price
 //! in range, an id the caller can see) is the service's to say.
@@ -78,10 +79,24 @@ pub trait Arg: Sized {
     }
 }
 
+/// What a struct makes of arguments it doesn't understand. In all but
+/// [`Strict`](Self::Strict) a `null` is an argument left out, and a required
+/// one of the wrong type is a missing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// One of the wrong type is left out, and an unknown one ignored.
+    Lenient,
+    /// One of the wrong type is refused, and an unknown one ignored.
+    Typed,
+    /// Both are refused.
+    Exact,
+    /// Both are refused, and so is a `null`.
+    Strict,
+}
+
 /// A struct declared with [`tool_args!`].
 pub trait Fields: Sized {
-    /// Refuse unknown arguments and ones of the wrong type.
-    const STRICT: bool;
+    const READING: Reading;
     /// How the required arguments are named when one is missing: the first of
     /// these with a missing one in it. Empty means all of them together.
     const MISSING: &'static [&'static str];
@@ -109,7 +124,7 @@ pub struct Reader<'a> {
     source: Option<&'a Map<String, Value>>,
     /// What the object is called in messages; empty at the top.
     path: &'a str,
-    strict: bool,
+    reading: Reading,
     known: Vec<String>,
     required: Vec<String>,
     missing: Vec<String>,
@@ -136,8 +151,14 @@ impl Reader<'_> {
             let path = self.path_of(name);
             let problem = match T::parse(&path, value) {
                 Ok(Some(parsed)) => return Some(parsed),
-                Ok(None) if self.strict => Some(format!("\"{path}\" is the wrong type")),
-                Ok(None) => None,
+                Ok(None) => {
+                    let refused = match self.reading {
+                        Reading::Lenient => false,
+                        Reading::Typed | Reading::Exact => absent.is_some() && !value.is_null(),
+                        Reading::Strict => true,
+                    };
+                    refused.then(|| wrong_type(&path))
+                }
                 Err(problem) => Some(problem),
             };
             if let Some(problem) = problem {
@@ -162,7 +183,8 @@ impl Reader<'_> {
                 .unwrap_or(&all);
             return Some(missing(&self.path_of(group)));
         }
-        if self.invalid.is_some() || !self.strict {
+        let ignores_unknown = matches!(self.reading, Reading::Lenient | Reading::Typed);
+        if self.invalid.is_some() || ignores_unknown {
             return self.invalid;
         }
         self.source?
@@ -175,6 +197,10 @@ impl Reader<'_> {
 /// What a caller is told about a required argument they left out.
 pub fn missing(name: &str) -> String {
     format!("Missing or invalid \"{name}\" argument")
+}
+
+fn wrong_type(path: &str) -> String {
+    format!("\"{path}\" is the wrong type")
 }
 
 /// The `inputSchema` of a tool taking `T`.
@@ -194,7 +220,7 @@ pub fn read_object<T: Fields>(path: &str, value: &Value) -> Result<T, String> {
     let mut reader = Reader {
         source: value.as_object(),
         path,
-        strict: T::STRICT,
+        reading: T::READING,
         known: vec![],
         required: vec![],
         missing: vec![],
@@ -226,7 +252,7 @@ macro_rules! tool_args {
         $(#[$meta:meta])*
         $vis:vis struct $name:ident
         $(, missing: [$($group:literal),+ $(,)?])?
-        $(, strict: $strict:literal)?
+        $(, reading: $reading:ident)?
         {
             $(
                 $(#[$field_meta:meta])*
@@ -241,7 +267,11 @@ macro_rules! tool_args {
         }
 
         impl $crate::mcp::args::Fields for $name {
-            const STRICT: bool = false $(|| $strict)?;
+            const READING: $crate::mcp::args::Reading = {
+                use $crate::mcp::args::Reading;
+                let given: &[Reading] = &[$(Reading::$reading)?];
+                if given.is_empty() { Reading::Lenient } else { given[0] }
+            };
             const MISSING: &'static [&'static str] = &[$($($group),+)?];
 
             #[allow(unused_variables)] // for a struct with no fields
@@ -276,7 +306,9 @@ macro_rules! tool_args {
                 path: &str,
                 value: &serde_json::Value,
             ) -> Result<Option<Self>, String> {
-                $crate::mcp::args::read_object(path, value).map(Some)
+                let read = $crate::mcp::args::read_object(path, value)?;
+                // Without a required field, anything reads as an empty one.
+                Ok(value.is_object().then_some(read))
             }
         }
     )*};
@@ -377,7 +409,52 @@ impl<T: Arg> Arg for NonEmpty<T> {
     }
 }
 
-/// The fields of `T` as fields of the struct this is in.
+/// A list that is refused for having an element of the wrong type in it. It
+/// can be empty, but not left out.
+#[derive(Clone, Debug)]
+pub struct Every<T>(pub Vec<T>);
+
+impl<T: Arg> Arg for Every<T> {
+    fn schema() -> Value {
+        Vec::<T>::schema()
+    }
+    fn parse(path: &str, value: &Value) -> Result<Option<Self>, String> {
+        let Some(elements) = value.as_array() else {
+            return Ok(None);
+        };
+        elements
+            .iter()
+            .enumerate()
+            .map(|(i, element)| {
+                let path = format!("{path}[{i}]");
+                T::parse(&path, element)?.ok_or_else(|| wrong_type(&path))
+            })
+            .collect::<Result<_, _>>()
+            .map(|parsed| Some(Self(parsed)))
+    }
+}
+
+/// An [`Every`] that takes a lone value as a list of one.
+#[derive(Clone, Debug)]
+pub struct OrOne<T>(pub Vec<T>);
+
+impl<T: Arg> Arg for OrOne<T> {
+    fn schema() -> Value {
+        Vec::<T>::schema()
+    }
+    fn parse(path: &str, value: &Value) -> Result<Option<Self>, String> {
+        if value.is_array() {
+            return Ok(Every::parse(path, value)?.map(|e| Self(e.0)));
+        }
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(T::parse(path, value)?.map(|one| Self(vec![one])))
+    }
+}
+
+/// The fields of `T` as fields of the struct this is in, each read as `T` reads
+/// its own.
 #[derive(Clone, Debug)]
 pub struct Flat<T>(pub T);
 
@@ -392,7 +469,10 @@ impl<T: Fields> Arg for Flat<T> {
         T::describe_fields(object);
     }
     fn read(_: &str, from: &mut Reader<'_>) -> Option<Self> {
-        T::read_fields(from).map(Self)
+        let outer = std::mem::replace(&mut from.reading, T::READING);
+        let read = T::read_fields(from);
+        from.reading = outer;
+        read.map(Self)
     }
 }
 
@@ -409,6 +489,24 @@ impl Arg for Decimal {
         Ok(match value {
             Value::String(s) => Some(Self(s.clone())),
             Value::Number(n) => Some(Self(n.to_string())),
+            _ => None,
+        })
+    }
+}
+
+/// An id. A whole number is taken too, as it is written, so that the service
+/// can say there is no such record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Id(pub String);
+
+impl Arg for Id {
+    fn schema() -> Value {
+        String::schema()
+    }
+    fn parse(_: &str, value: &Value) -> Result<Option<Self>, String> {
+        Ok(match value {
+            Value::String(s) => Some(Self(s.clone())),
+            Value::Number(n) if !n.is_f64() => Some(Self(n.to_string())),
             _ => None,
         })
     }
@@ -644,7 +742,7 @@ mod tests {
             on_date: String,
         }
 
-        struct Part, strict: true {
+        struct Part, reading: Strict {
             amount_cents: i64,
             colour: Option<Colour>,
         }
@@ -829,6 +927,96 @@ mod tests {
         assert_eq!(
             part(json!(null)),
             Err("Missing or invalid \"parts[1].amountCents\" argument".to_string())
+        );
+    }
+
+    tool_args! {
+        struct Details, reading: Typed {
+            text: Option<String>,
+            total: Option<i64>,
+        }
+
+        struct Line, reading: Exact {
+            name: String,
+            tags: Option<OrOne<String>>,
+            only: Option<Details>,
+        }
+
+        struct Careful {
+            id: Option<String>,
+            details: Flat<Details>,
+            lines: Every<Line>,
+            nested: Option<Details>,
+        }
+    }
+
+    #[test]
+    fn a_struct_says_how_carefully_it_is_read() {
+        let read = |v| read_object::<Careful>("", &v);
+        let line = |v| read(json!({ "lines": [v] })).map(|a| a.lines.0[0].clone());
+
+        // A flat struct's fields are read its way, the others the outer one's.
+        let args = read(json!({ "id": 5, "text": null, "lines": [], "more": 1 })).unwrap();
+        assert!(args.id.is_none() && args.details.0.text.is_none());
+        assert_eq!(args.details.0.total, None);
+        assert_eq!(
+            read(json!({ "lines": [], "total": "5" })).unwrap_err(),
+            "\"total\" is the wrong type"
+        );
+        // Without a required field, a struct can still tell it wasn't given one.
+        let nested = |v| read(json!({ "lines": [], "nested": v })).unwrap().nested;
+        assert!(nested(json!("x")).is_none());
+        assert!(nested(json!({ "more": 1 })).is_some());
+
+        let bare = line(json!({ "name": "a", "tags": null })).unwrap();
+        assert_eq!(bare.name, "a");
+        assert!(bare.tags.is_none() && bare.only.is_none());
+        for (bad, refusal) in [
+            (
+                json!({ "name": 5 }),
+                "Missing or invalid \"lines[0].name\" argument",
+            ),
+            (json!(7), "Missing or invalid \"lines[0].name\" argument"),
+            (
+                json!({ "name": "a", "tags": 5 }),
+                "\"lines[0].tags\" is the wrong type",
+            ),
+            (
+                json!({ "name": "a", "only": 5 }),
+                "\"lines[0].only\" is the wrong type",
+            ),
+            (
+                json!({ "name": "a", "bogus": 5 }),
+                "\"lines[0].bogus\" is not an argument here",
+            ),
+        ] {
+            assert_eq!(line(bad).unwrap_err(), refusal);
+        }
+    }
+
+    #[test]
+    fn a_careful_list_drops_nothing() {
+        assert_eq!(
+            Every::<Id>::parse("a", &json!(["x"])).unwrap().unwrap().0,
+            [Id("x".into())]
+        );
+        assert!(Every::<Id>::parse("a", &json!("x")).unwrap().is_none());
+        assert!(Every::<Id>::absent().is_none());
+        let ids = |v| OrOne::<Id>::parse("a", &v).map(|l| l.map(|l| l.0));
+        assert_eq!(ids(json!("x")), Ok(Some(vec![Id("x".into())])));
+        assert_eq!(
+            ids(json!([7, "x"])),
+            Ok(Some(vec![Id("7".into()), Id("x".into())]))
+        );
+        assert_eq!(ids(json!([])), Ok(Some(vec![])));
+        assert_eq!(ids(json!(null)), Ok(None));
+        assert_eq!(
+            ids(json!(["x", null])),
+            Err("\"a[1]\" is the wrong type".to_string())
+        );
+        assert_eq!(
+            ids(json!([1.5])),
+            Err("\"a[0]\" is the wrong type".to_string())
         );
     }
 

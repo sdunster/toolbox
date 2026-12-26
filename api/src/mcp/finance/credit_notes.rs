@@ -81,7 +81,7 @@ tool_args! {
 
     /// Strict, because it can't be taken back: a misspelt `gstFree` that was
     /// ignored would credit the wrong amount for good.
-    struct CreditLine, strict: true {
+    struct CreditLine, reading: Strict {
         description: String,
         amount_cents: i64,
         gst_free: Option<bool>,

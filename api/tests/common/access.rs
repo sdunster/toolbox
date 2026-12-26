@@ -31,19 +31,43 @@ pub fn names(tools: Vec<Tool<TestApp>>) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn names_a_record(key: &str) -> bool {
-    key == "id" || key.ends_with("Id")
+/// Every record `args` names, however deep: `txnId`, each of `txnIds`, the
+/// `holdingId` of each of `events`.
+fn records<'a>(args: &'a mut Value, named: bool, found: &mut Vec<&'a mut String>) {
+    match args {
+        Value::String(id) if named => found.push(id),
+        Value::Array(list) => list.iter_mut().for_each(|v| records(v, named, found)),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let named = key == "id" || key.ends_with("Id") || key.ends_with("Ids");
+                records(value, named, found);
+            }
+        }
+        _ => {}
+    }
 }
 
-/// `args` with every record it names swapped for one that doesn't exist.
-fn naming_nothing(args: &Value) -> Value {
+/// `args` with every record it names swapped for one that doesn't exist, and
+/// the ids that were there.
+fn naming_nothing(args: &Value) -> (Value, Vec<String>) {
     let mut args = args.clone();
-    for (key, value) in args.as_object_mut().unwrap() {
-        if names_a_record(key) {
-            *value = json!(NO_SUCH_ID);
-        }
+    let mut found = vec![];
+    records(&mut args, false, &mut found);
+    let ids = found
+        .into_iter()
+        .map(|id| std::mem::replace(id, NO_SUCH_ID.to_string()))
+        .collect();
+    (args, ids)
+}
+
+/// What a tool said instead of answering; one that reads a single record may
+/// say it is `null`.
+fn refusal(answer: Result<Value, String>) -> Result<String, Value> {
+    match answer {
+        Err(refusal) => Ok(refusal),
+        Ok(v) if v.as_object().unwrap().values().all(Value::is_null) => Ok(v.to_string()),
+        Ok(v) => Err(v),
     }
-    args
 }
 
 impl Family<'_> {
@@ -81,15 +105,14 @@ impl Family<'_> {
     pub async fn is_refused_like_a_missing_record(&self, who: &str, token: &str) {
         for (tool, _) in &self.tools {
             let args = (self.arguments)(tool);
-            let refusal = call_tool(self.f, token, tool, args.clone()).await;
-            let mut refusal = refusal.expect_err(&format!("{who} got through {tool}"));
-            for (key, id) in args.as_object().unwrap() {
-                if names_a_record(key) {
-                    refusal = refusal.replace(id.as_str().unwrap(), NO_SUCH_ID);
-                }
+            let (nothing, ids) = naming_nothing(&args);
+            let refused = refusal(call_tool(self.f, token, tool, args).await);
+            let mut refused = refused.unwrap_or_else(|v| panic!("{who} got through {tool}: {v}"));
+            for id in ids {
+                refused = refused.replace(&id, NO_SUCH_ID);
             }
-            let nothing = call_tool(self.f, token, tool, naming_nothing(&args)).await;
-            assert_eq!(refusal, nothing.unwrap_err(), "{who}, {tool}");
+            let nothing = refusal(call_tool(self.f, token, tool, nothing).await);
+            assert_eq!(Ok(refused), nothing, "{who}, {tool}");
         }
     }
 }
