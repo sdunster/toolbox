@@ -3,7 +3,13 @@
 // "Invalid Chai property: toBeInTheDocument" rather than anything pointing at
 // the missing import.
 import "@testing-library/jest-dom/vitest";
+import { configure } from "@testing-library/react";
 import { vi } from "vitest";
+
+// How long `findBy…` and `waitFor` wait. They return as soon as they can, so
+// this only costs time when something is broken. The default second is too
+// short on CI for a test that loads a product's whole chunk.
+configure({ asyncUtilTimeout: 10_000 });
 
 // jsdom doesn't reliably provide a working `localStorage` under recent Node
 // versions (Node's own experimental global `localStorage` shadows it and

@@ -25,6 +25,7 @@ import { getGraphQLEndpoint } from "../lib/api";
 import AppRoute from "./AppRoute";
 import { product, PRODUCTS, type Product } from "./products";
 import type { InstanceKind } from "./selectedInstance";
+import { LOAD_PAGES_TIMEOUT_MS, loadPages } from "./testLoadPages";
 
 const server = setupServer();
 
@@ -45,6 +46,7 @@ function membership(
   return { role, instance: { id: `inst-${slug}`, name: slug, slug, kind } };
 }
 
+beforeAll(loadPages, LOAD_PAGES_TIMEOUT_MS);
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 beforeEach(() => {
   // Every test starts with no product downloaded.

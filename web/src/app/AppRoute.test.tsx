@@ -22,6 +22,7 @@ import {
 import { getGraphQLEndpoint } from "../lib/api";
 import { setSessionToken } from "../lib/sessionToken";
 import AppRoute from "./AppRoute";
+import { LOAD_PAGES_TIMEOUT_MS, loadPages } from "./testLoadPages";
 
 // The login ceremony has its own tests; here only what follows it matters.
 vi.mock("../auth/LoginPage", () => ({
@@ -39,6 +40,7 @@ vi.mock("../auth/LoginPage", () => ({
 const relayEndpoint = mswGraphql.link(getGraphQLEndpoint());
 const server = setupServer();
 
+beforeAll(loadPages, LOAD_PAGES_TIMEOUT_MS);
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();

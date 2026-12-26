@@ -29,6 +29,8 @@ export default defineConfig({
     globals: true,
     environment: "jsdom",
     setupFiles: ["./setupTests.ts"],
+    // Longer than one wait (`asyncUtilTimeout`), so that is what reports.
+    testTimeout: 20_000,
   },
   server: {
     forwardConsole: true,
