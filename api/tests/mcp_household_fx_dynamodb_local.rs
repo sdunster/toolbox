@@ -1,6 +1,5 @@
 //! Integration tests for the household FX-rate MCP tools against **DynamoDB
-//! Local**, through the real schema (`series-date-index`, `BatchWriteItem`)
-//! and `mcp::handle_post` with real `mtoa_` tokens:
+//! Local**, through `mcp::handle_post` with real `mtoa_` tokens:
 //!
 //!   - an owner imports a (synthetic) RBA F11.1 CSV; re-importing is an
 //!     idempotent upsert;

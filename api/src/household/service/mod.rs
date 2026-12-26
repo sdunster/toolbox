@@ -1,9 +1,8 @@
 //! The operations of a household instance: who may do what, and what it does.
 //!
 //! One module per topic, each a set of free functions taking the app, the
-//! caller and plain inputs, and returning `db` rows. Whatever interface called
-//! them (GraphQL today) converts its own types at the edge; nothing here
-//! knows about it (`crate::layering` checks). The rules themselves (what a
+//! caller and plain inputs, and returning `db` rows. GraphQL and the MCP tools
+//! each convert their own types at the edge; nothing here knows about either (`crate::layering` checks). The rules themselves (what a
 //! proposal may overwrite, what counts as spending…) are the pure functions of
 //! [`crate::household`]'s other modules; these load the rows, call them and
 //! write the result.
@@ -54,16 +53,25 @@ pub mod rules;
 pub mod spending;
 pub mod transactions;
 
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow};
 
 use crate::app::HasDb;
 use crate::db;
+use crate::db::HasID;
 use crate::db::prelude::*;
 use crate::error::ApiError;
 
 /// The row a store's `get_*(&[id])` found for a single id.
 fn one<T>(rows: Vec<Option<T>>) -> Option<T> {
     rows.into_iter().next().flatten()
+}
+
+/// The rows a store's `get_*(ids)` found, by id.
+fn by_id<T: HasID>(rows: Vec<Option<T>>) -> HashMap<String, T> {
+    let rows = rows.into_iter().flatten();
+    rows.map(|row| (row.id().to_string(), row)).collect()
 }
 
 /// Fetch a household instance: `NOT_FOUND` when it's missing or deleted, a

@@ -283,7 +283,6 @@ async fn oauth_protected_resource_metadata(headers: &HeaderMap) -> impl IntoResp
 #[handler]
 async fn mcp_post<H, M, S, Q>(
     app: Data<&Arc<MyApp<H, M, S, Q>>>,
-    schema: Data<&Schema<H, M, S, Q>>,
     headers: &HeaderMap,
     body: Vec<u8>,
 ) -> impl IntoResponse
@@ -294,15 +293,8 @@ where
     Q: queue::Handler + Send + Sync + 'static,
 {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let reply = crate::mcp::handle_post(
-        *app,
-        *schema,
-        host_header(headers),
-        header("Authorization"),
-        graphql::ClientIp::from_forwarded_for(header("x-forwarded-for")),
-        &body,
-    )
-    .await;
+    let reply =
+        crate::mcp::handle_post(*app, host_header(headers), header("Authorization"), &body).await;
     oauth_response(reply)
 }
 

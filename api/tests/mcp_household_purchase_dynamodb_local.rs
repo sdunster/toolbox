@@ -1,6 +1,6 @@
 //! Integration tests for the receipt-to-purchase tools against **DynamoDB
-//! Local**, through the real schema and `mcp::handle_post` with real `mtoa_`
-//! tokens. The statement, the receipts and the card endings are synthetic.
+//! Local**, through `mcp::handle_post` with real `mtoa_` tokens. The statement,
+//! the receipts and the card endings are synthetic.
 //!
 //!   - `record_household_purchase`: the purchase, its receipt and the
 //!     receipt's lines in one call; a repeat; the candidates stop; a bad

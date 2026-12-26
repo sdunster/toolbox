@@ -1,6 +1,6 @@
 //! Shared harness for the MCP integration tests (`tests/mcp_*_dynamodb_local.rs`),
-//! all of which run against **DynamoDB Local** — not the mocks — through the real
-//! schema and the real `mcp::handle_post`, authenticated with a real `mtoa_`
+//! all of which run against **DynamoDB Local** — not the mocks — through the
+//! real `mcp::handle_post`, authenticated with a real `mtoa_`
 //! access token minted the same way the token endpoint mints one.
 //!
 //! Included with `mod common;` + `use common::mcp::*;`. `#![allow(dead_code)]`
@@ -17,7 +17,6 @@ use toolbox::base_url::api_base_url;
 use toolbox::db;
 use toolbox::db::prelude::*;
 use toolbox::dynamodb;
-use toolbox::graphql::{self, ClientIp};
 use toolbox::mcp;
 use toolbox::mockmail;
 use toolbox::mockqueue;
@@ -26,7 +25,6 @@ use toolbox::oauth;
 
 pub type TestApp =
     app::MyApp<dynamodb::Handler, mockmail::Handler, mockstorage::Storage, mockqueue::Queue>;
-pub type TestSchema = graphql::ToolboxSchema<TestApp>;
 
 /// The `Host` the tests present. `api_base_url` derives `https://toolbox.test`
 /// from it unless `API_BASE_URL` is set, so tests compute the resource through
@@ -57,7 +55,6 @@ pub fn unique_email(label: &str) -> String {
 
 pub struct Fixture {
     pub app: Arc<TestApp>,
-    pub schema: TestSchema,
 }
 
 impl Fixture {
@@ -74,9 +71,7 @@ pub async fn fixture(prefix: &str) -> Fixture {
         mockqueue::Queue::new(),
         0,
     ));
-    let webauthn = Arc::new(app::build_webauthn().expect("WebAuthn build failed"));
-    let schema = graphql::build_schema(app.clone(), webauthn);
-    Fixture { app, schema }
+    Fixture { app }
 }
 
 /// Create an enabled user (optionally a superuser).
@@ -181,15 +176,7 @@ pub async fn post_raw(
     body: &str,
 ) -> toolbox::oauth_http::HttpReply {
     let header = token.map(|t| format!("Bearer {t}"));
-    mcp::handle_post(
-        &f.app,
-        &f.schema,
-        Some(HOST),
-        header.as_deref(),
-        ClientIp(Some("198.51.100.7".into())),
-        body.as_bytes(),
-    )
-    .await
+    mcp::handle_post(&f.app, Some(HOST), header.as_deref(), body.as_bytes()).await
 }
 
 /// A JSON-RPC call; returns the parsed response body.

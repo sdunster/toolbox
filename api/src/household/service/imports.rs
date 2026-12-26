@@ -4,13 +4,13 @@
 //! How a file is parsed, checked and written is `household::import`, which
 //! the CLI's backfill calls too.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow};
 
 use super::provisional::{self, Suggestion};
 use super::rules::sorted_rules;
-use super::{accounts, household_instance, instance_account, one};
+use super::{accounts, by_id, household_instance, instance_account, one};
 use crate::access::{Actor, Writer};
 use crate::app::{HasDb, HasStorage};
 use crate::db;
@@ -145,6 +145,29 @@ pub async fn list_conflicts(
         .into_iter()
         .filter(|c| include_resolved || c.resolution.is_none())
         .collect())
+}
+
+/// The stored transactions each of `conflicts` is about, those that still
+/// exist, read in one batch. `NOT_FOUND` for a conflict in an instance the
+/// caller isn't in.
+pub async fn conflicting_txns(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    conflicts: &[db::HouseholdConflict],
+) -> Result<Vec<Vec<db::HouseholdTxn>>> {
+    let user = who.require_user()?;
+    for c in conflicts {
+        user.member_record("HouseholdConflict", &c.id, Some(c), |c| &c.instance_id)?;
+    }
+    let ids = conflicts.iter().flat_map(|c| &c.existing_txn_ids);
+    let ids: Vec<_> = ids.collect::<BTreeSet<_>>().into_iter().collect();
+    let txns = by_id(app.db().get_household_txns(&ids).await?);
+    let existing = |c: &db::HouseholdConflict| {
+        let found = c.existing_txn_ids.iter().filter_map(|id| txns.get(id));
+        let here = found.filter(|t| t.instance_id == c.instance_id);
+        here.cloned().collect()
+    };
+    Ok(conflicts.iter().map(existing).collect())
 }
 
 /// Resolve a conflict: keep the stored transactions (`Ignore`), add the held

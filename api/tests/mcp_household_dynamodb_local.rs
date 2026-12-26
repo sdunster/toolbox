@@ -1,5 +1,5 @@
 //! Integration tests for the MCP household tools against **DynamoDB Local**,
-//! through the real schema and `mcp::handle_post` with real `mtoa_` tokens:
+//! through `mcp::handle_post` with real `mtoa_` tokens:
 //!
 //!   - people and accounts: create, list, merge-update (an empty string
 //!     clears), joint holders, an offset linked to its loan, closed accounts

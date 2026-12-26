@@ -36,9 +36,8 @@ and `APP_BASE_URL` (where the consent page lives). `local/local.env` sets all th
 
 `POST /mcp` (`api/src/mcp/`) is a Model Context Protocol server (Streamable HTTP, stateless, plain
 JSON) so an AI client can work in Toolbox as a signed-in member. It is authenticated only by the
-OAuth `mtoa_` access tokens above, and every tool acts as that member, through the
-same checks as the site (the household tools run a fixed GraphQL document, the rest call the
-services directly), so it has exactly their permissions and no more. `GET`/`DELETE /mcp` answer `405`;
+OAuth `mtoa_` access tokens above, and every tool acts as that member, calling the same services as
+the site, so it has exactly their permissions and no more. `GET`/`DELETE /mcp` answer `405`;
 `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728) points clients at the authorization server.
 
 Tools:

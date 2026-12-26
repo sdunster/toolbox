@@ -1,4 +1,4 @@
-//! Who may use the MCP ticket tools, for **every one of them**, against
+//! Who may use the MCP ticket tools (and `whoami`), for **every one of them**, against
 //! **DynamoDB Local** through `mcp::handle_post` with real `mtoa_` tokens. The
 //! tools call `support::service` themselves, so nothing else stands between a
 //! connection and the tickets, or the customers it could email:
@@ -31,7 +31,6 @@ use common::mcp::*;
 use serde_json::{Value, json};
 use toolbox::db;
 use toolbox::db::prelude::*;
-use toolbox::mcp::tickets;
 
 /// A support instance with one ticket, its owner, and a colleague who belongs
 /// to another instance too and hears of everything.
@@ -76,6 +75,7 @@ async fn world() -> Option<World> {
 fn arguments(w: &World, tool: &str) -> Value {
     let ticket = &w.ticket;
     match tool {
+        "whoami" => json!({}),
         "list_tickets" | "list_instance_members" => json!({ "instanceId": w.instance }),
         "search_tickets" => json!({ "instanceId": w.instance, "query": "printer" }),
         "get_ticket" => json!({ "ticketId": ticket }),
@@ -90,8 +90,8 @@ fn arguments(w: &World, tool: &str) -> Value {
 }
 
 fn family<'a>(w: &'a World, arguments: &'a dyn Fn(&str) -> Value) -> Family<'a> {
-    let tools = access::names(tickets::tools());
-    assert_eq!(tools.len(), 9);
+    let tools = access::ticket_tools();
+    assert_eq!(tools.len(), 10);
     Family {
         f: &w.f,
         tools,
@@ -156,6 +156,9 @@ async fn every_tool_refuses_a_caller_without_a_membership() {
     let before = stored(&w).await;
     for (who, token) in &callers {
         family.is_refused_like_a_missing_record(who, token).await;
+        // Who they are is all they learn: not that this instance exists.
+        let me = call_tool(&w.f, token, "whoami", json!({})).await.unwrap();
+        assert!(!me.to_string().contains(&w.instance), "{who}: {me}");
     }
     assert_eq!(stored(&w).await, before);
 }
@@ -184,8 +187,9 @@ async fn a_colleagues_other_instances_are_not_shown() {
     call_tool(&w.f, &token, "assign_ticket", assign)
         .await
         .unwrap();
-    for (tool, _) in access::names(tickets::tools()) {
-        if tool == "reply_to_ticket" || tool == "set_ticket_status" {
+    for (tool, _) in access::ticket_tools() {
+        // `whoami` is about the caller, who is in both.
+        if ["reply_to_ticket", "set_ticket_status", "whoami"].contains(&tool.as_str()) {
             continue;
         }
         let shown = call_tool(&w.f, &token, &tool, arguments(&w, &tool)).await;

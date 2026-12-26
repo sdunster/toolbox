@@ -1,6 +1,6 @@
-//! Integration tests for household receipts against **DynamoDB Local**,
-//! through the real schema and `mcp::handle_post` with real `mtoa_` tokens.
-//! The statement and the receipts are synthetic.
+//! Integration tests for household receipts against **DynamoDB Local**, through
+//! `mcp::handle_post` with real `mtoa_` tokens. The statement and the receipts
+//! are synthetic.
 //!
 //!   - a receipt attached inline and by presigned upload, read back with
 //!     its file, and what is refused;

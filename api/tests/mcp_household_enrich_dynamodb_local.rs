@@ -1,6 +1,6 @@
 //! Integration tests for household enrichment against **DynamoDB Local**,
-//! through the real schema and `mcp::handle_post` with real `mtoa_` tokens.
-//! The statement is synthetic, in NAB's export shape.
+//! through `mcp::handle_post` with real `mtoa_` tokens. The statement is
+//! synthetic, in NAB's export shape.
 //!
 //!   - the category list, and merchants (unique names, rename);
 //!   - the review queue shrinking as proposals land, by confidence;

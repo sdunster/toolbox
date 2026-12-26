@@ -1,7 +1,6 @@
 //! Who may use the MCP finance tools, for **every one of them**, against
 //! **DynamoDB Local** through `mcp::handle_post` with real `mtoa_` tokens. The
-//! tools call `finance::service` themselves, so nothing else (no GraphQL
-//! guard, no check of a document) stands between a connection and the data:
+//! tools call `finance::service` themselves, so nothing else stands between a connection and the data:
 //!
 //!   - a read-only connection can use exactly the tools annotated
 //!     `readOnlyHint`, and every other refuses it with nothing written;
@@ -29,7 +28,6 @@ use common::mcp::*;
 use serde_json::{Value, json};
 use toolbox::db;
 use toolbox::db::prelude::*;
-use toolbox::mcp::finance;
 
 /// A finance instance with one of everything, and its owner.
 struct World {
@@ -206,7 +204,7 @@ fn arguments(w: &World, tool: &str) -> Value {
 
 /// Every finance tool, and whether it is annotated as only reading.
 fn every_tool() -> Vec<(String, bool)> {
-    let tools = access::names(finance::tools());
+    let tools = access::finance_tools();
     assert!(tools.len() > 30, "{}", tools.len());
     tools
 }

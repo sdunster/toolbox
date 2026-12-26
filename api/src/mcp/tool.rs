@@ -1,94 +1,10 @@
-//! Shared plumbing for MCP tools: how one runs a GraphQL document as its
-//! caller, and how a result is rendered for the protocol. Only the household
-//! tools use GraphQL; the others call their service instead ([`super::typed`])
-//! and share only the latter.
-//!
-//! **Same permissions, by construction.** No tool touches the database
-//! directly. One that uses GraphQL runs a fixed GraphQL document against the in-process
-//! schema with the caller's [`AuthInfo`] attached exactly as the GraphQL
-//! endpoint builds its own request (`server.rs::index` /
-//! `bin/lambda/handler.rs`) — `AuthInfo`, the app, `ClientIp`, the dataloader —
-//! so every existing authorization guard (membership checks, the superuser
-//! boundary, `NOT_FOUND` for a record you can't see, …) applies unchanged. A tool
-//! never widens what its caller could already do over GraphQL; it can only
-//! narrow it.
+//! What a tool answers with, and how the protocol carries it.
 
-use std::sync::Arc;
-
-use async_graphql::Variables;
 use serde_json::{Value, json};
 
-use crate::access::{Actor, Limits, READ_ONLY_REFUSAL};
-use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
-use crate::auth::AuthInfo;
-use crate::graphql::{self, ClientIp, ToolboxSchema};
-
-/// The app and the authenticated caller a tool runs as.
-pub struct ToolContext<'a, A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static>
-{
-    pub app: &'a Arc<A>,
-    pub schema: &'a ToolboxSchema<A>,
-    pub auth_info: &'a AuthInfo,
-    pub client_ip: &'a ClientIp,
-    /// How the user limited the connection. On a read-only one [`Self::run`]
-    /// refuses every mutation.
-    pub limits: Limits,
-}
-
-/// Whether a read-only connection may run `document`: only when every operation
-/// in it is a query. Decided from the document itself, so a new tool needs no
-/// flag to be covered. (A tool that runs no document can't write without a
-/// `Writer`: see [`super::typed`].)
-pub fn allowed_read_only(document: &str) -> bool {
-    use async_graphql::parser::types::{DocumentOperations, OperationType};
-    let Ok(doc) = async_graphql::parser::parse_query(document) else {
-        return false;
-    };
-    let is_query = |ty: OperationType| ty == OperationType::Query;
-    match &doc.operations {
-        DocumentOperations::Single(op) => is_query(op.node.ty),
-        DocumentOperations::Multiple(ops) => ops.values().all(|op| is_query(op.node.ty)),
-    }
-}
-
-impl<A> ToolContext<'_, A>
-where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
-{
-    /// The caller, for a tool that calls a service itself ([`super::typed`]):
-    /// this connection's user, able to write only if the connection is.
-    pub fn actor(&self) -> Actor<'_> {
-        Actor::limited(Some(self.auth_info), self.limits)
-    }
-
-    /// Run a fixed GraphQL document as the caller (see the module doc). Returns
-    /// the response's `data` as plain JSON on success, or every error message on
-    /// failure (a guard rejection, a not-found, a validation failure — whatever
-    /// GraphQL raised).
-    pub async fn run(&self, document: &str, variables: Value) -> Result<Value, Vec<String>> {
-        if self.limits.read_only && !allowed_read_only(document) {
-            return Err(vec![READ_ONLY_REFUSAL.to_string()]);
-        }
-        let auth_info: AuthInfo = (*self.auth_info).clone();
-        let app: Arc<A> = Arc::clone(self.app);
-        let client_ip: ClientIp = (*self.client_ip).clone();
-        let request = async_graphql::Request::new(document.to_string())
-            .variables(Variables::from_json(variables))
-            .data(auth_info)
-            .data(graphql::get_dataloader(app.clone()))
-            .data(app)
-            .data(client_ip);
-        let response = self.schema.execute(request).await;
-        if !response.errors.is_empty() {
-            return Err(response.errors.iter().map(|e| e.message.clone()).collect());
-        }
-        Ok(response.data.into_json().unwrap_or(Value::Null))
-    }
-}
-
-/// The result of running a tool: either its data (rendered as both
-/// `structuredContent` and a pretty-printed text block) or a list of error
-/// messages (rendered as `isError: true` text) — see [`Self::into_json`].
+/// The result of running a tool: its data (as both `structuredContent` and a
+/// pretty-printed text block), or why it was refused (as `isError` text). See
+/// [`Self::into_json`].
 #[derive(Debug)]
 pub enum ToolOutcome {
     Ok(Value),
@@ -96,94 +12,34 @@ pub enum ToolOutcome {
     /// embedded file) — what a tool that returns a file itself uses. The
     /// blocks are in `content` only, never in `structuredContent`.
     OkWithContent(Value, Vec<Value>),
-    Error(Vec<String>),
+    Error(String),
 }
 
 impl ToolOutcome {
     pub fn into_json(self) -> Value {
-        match self {
-            ToolOutcome::Ok(data) => {
-                let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "structuredContent": data,
-                    "isError": false,
-                })
+        let (data, blocks) = match self {
+            ToolOutcome::Ok(data) => (data, vec![]),
+            ToolOutcome::OkWithContent(data, blocks) => (data, blocks),
+            ToolOutcome::Error(message) => {
+                return json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                });
             }
-            ToolOutcome::OkWithContent(data, blocks) => {
-                let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
-                let mut content = vec![json!({ "type": "text", "text": text })];
-                content.extend(blocks);
-                json!({
-                    "content": content,
-                    "structuredContent": data,
-                    "isError": false,
-                })
-            }
-            ToolOutcome::Error(messages) => json!({
-                "content": [{ "type": "text", "text": messages.join("\n") }],
-                "isError": true,
-            }),
-        }
-    }
-
-    pub fn error(message: impl Into<String>) -> Self {
-        ToolOutcome::Error(vec![message.into()])
+        };
+        let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        content.extend(blocks);
+        json!({
+            "content": content,
+            "structuredContent": data,
+            "isError": false,
+        })
     }
 }
 
 impl From<Value> for ToolOutcome {
     fn from(data: Value) -> Self {
         ToolOutcome::Ok(data)
-    }
-}
-
-impl From<Result<Value, Vec<String>>> for ToolOutcome {
-    fn from(result: Result<Value, Vec<String>>) -> Self {
-        match result {
-            Ok(v) => ToolOutcome::Ok(v),
-            Err(e) => ToolOutcome::Error(e),
-        }
-    }
-}
-
-pub fn missing_argument(name: &str) -> ToolOutcome {
-    ToolOutcome::error(super::args::missing(name))
-}
-
-/// A string among a GraphQL tool's arguments.
-pub fn string_arg<'a>(arguments: &'a Value, name: &str) -> Option<&'a str> {
-    arguments.get(name).and_then(Value::as_str)
-}
-
-/// Move a mutation's root field to the tool's documented output key.
-pub fn rename(result: Result<Value, Vec<String>>, from: &str, to: &str) -> ToolOutcome {
-    result
-        .map(|mut data| json!({ to: data[from].take() }))
-        .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_read_only_connection_runs_queries_only() {
-        assert!(allowed_read_only("query McpWhoami { me { id } }"));
-        assert!(allowed_read_only("{ me { id } }"));
-        assert!(!allowed_read_only(
-            "mutation McpNote($t: ID!, $b: String!) { addInternalNote(ticketId: $t, body: $b) { id } }"
-        ));
-        // One that only hands back a link is still a mutation.
-        assert!(!allowed_read_only(
-            "mutation M($id: ID!) { downloadHouseholdInvestmentWorkbook(instanceId: $id) }"
-        ));
-        // Nor does a query carry a second operation.
-        assert!(!allowed_read_only(
-            "query A { me { id } } mutation B($id: ID!) { deleteInvoice(id: $id) }"
-        ));
-        assert!(!allowed_read_only("subscription S { me { id } }"));
-        assert!(!allowed_read_only("mutation M { ...F }"));
-        assert!(!allowed_read_only("not graphql"));
     }
 }

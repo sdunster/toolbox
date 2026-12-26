@@ -15,17 +15,11 @@
 //! dispatcher shaped like the OAuth endpoints ([`crate::oauth_http`]'s
 //! `HttpReply`) is less code and runs identically under poem and `lambda_http`.
 //!
-//! **Layout.** This module is the protocol (auth, JSON-RPC, the tool registry);
-//! each family of tools is its own module, registered in [`tool_catalogue`] and
-//! [`dispatch_tool`]. There are two kinds:
-//!
-//!   - [`whoami`], [`tickets`], [`finance`] and most of [`household`]'s modules
-//!     call their product's service directly: a `tools()` list of
-//!     [`typed::Tool`]s, each with its arguments declared as a struct
-//!     ([`args`]), and nothing of GraphQL;
-//!   - [`household::core`] runs a fixed GraphQL document as its caller
-//!     ([`tool`]), and exposes `catalogue()` (its `tools/list` entries) and
-//!     `dispatch()` (`None` for a name that isn't its own).
+//! **Layout.** This module is the protocol (auth, JSON-RPC). Each family of
+//! tools ([`whoami`], [`tickets`], [`finance`], [`household`]) is a module with
+//! a `tools()` list, put together in [`tools`]. A tool is a [`typed::Tool`]: its
+//! arguments declared as a struct ([`args`]), and a function that calls its
+//! product's service as the connection's user. Nothing here knows of GraphQL.
 //!
 //! **Auth.** Only an OAuth `mtoa_` access token audience-bound to `<api
 //! base>/mcp` is accepted here — see [`oauth::verify_access_token`]. Missing or
@@ -45,16 +39,14 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::access::Limits;
-use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
+use crate::access::{Actor, Limits};
 use crate::auth::{self, AuthError, AuthInfo};
 use crate::base_url::api_base_url;
-use crate::graphql::{ClientIp, ToolboxSchema};
 use crate::oauth;
 use crate::oauth_http::HttpReply;
 use crate::telemetry::RequestTelemetry;
 
-use self::tool::{ToolContext, ToolOutcome};
+use self::tool::ToolOutcome;
 use self::typed::{Tool, ToolApp};
 
 /// MCP protocol versions we can speak, newest first. [`negotiate_protocol_version`]
@@ -161,53 +153,26 @@ const INSTRUCTIONS: &str = "Toolbox is a multi-tenant support-ticket and finance
 
 // ── Tool registry ───────────────────────────────────────────────────────────
 
-/// The tools that call a service themselves, but for [`household::tools`]: in
-/// `tools/list` those come after the ones that don't yet.
-fn service_tools<A: ToolApp>() -> Vec<Tool<A>> {
+/// Every tool, in `tools/list`'s order. Built afresh for each request, which is
+/// cheap: names, functions and no schema until one is asked for.
+pub fn tools<A: ToolApp>() -> Vec<Tool<A>> {
     let mut tools = whoami::tools();
     tools.extend(tickets::tools());
     tools.extend(finance::tools());
-    tools
-}
-
-/// Every tool's `tools/list` entry. Built fresh per request (cheap `json!`
-/// values) rather than cached — `tools/list` is not a hot path, and this keeps
-/// each schema next to the tool it describes.
-fn tool_catalogue<A: ToolApp>() -> Vec<Value> {
-    let mut tools = typed::catalogue(&service_tools::<A>());
-    tools.extend(household::core::catalogue());
-    tools.extend(typed::catalogue(&household::tools::<A>()));
+    tools.extend(household::tools());
     tools
 }
 
 /// What `tools/list` shows a connection. A read-only one is shown only the
 /// tools annotated `readOnlyHint` — a courtesy, so a client doesn't plan around
 /// tools that will refuse; the limit itself is enforced where a tool runs
-/// ([`typed::Tool::write`], [`tool::ToolContext::run`]), whatever is listed or
-/// called.
+/// ([`typed::Tool::write`]), whatever is listed or called.
 fn tools_for<A: ToolApp>(read_only: bool) -> Vec<Value> {
-    let mut tools = tool_catalogue::<A>();
+    let mut tools = typed::catalogue(&tools::<A>());
     if read_only {
         tools.retain(|t| t["annotations"]["readOnlyHint"] == json!(true));
     }
     tools
-}
-
-async fn dispatch_tool<A>(ctx: &ToolContext<'_, A>, name: &str, arguments: &Value) -> ToolOutcome
-where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
-{
-    let (app, who) = (&**ctx.app, ctx.actor());
-    if let Some(outcome) = typed::dispatch(service_tools(), app, who, name, arguments).await {
-        return outcome;
-    }
-    if let Some(outcome) = typed::dispatch(household::tools(), app, who, name, arguments).await {
-        return outcome;
-    }
-    if let Some(outcome) = household::core::dispatch(ctx, name, arguments).await {
-        return outcome;
-    }
-    ToolOutcome::error(format!("Unknown tool \"{name}\""))
 }
 
 // ── HTTP entry point ────────────────────────────────────────────────────────
@@ -221,14 +186,12 @@ where
 /// would be all downside.
 pub async fn handle_post<A>(
     app: &Arc<A>,
-    schema: &ToolboxSchema<A>,
     host: Option<&str>,
     authorization: Option<&str>,
-    client_ip: ClientIp,
     body: &[u8],
 ) -> HttpReply
 where
-    A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
+    A: ToolApp,
 {
     let request_start = Instant::now();
     let api_base = api_base_url(host);
@@ -356,22 +319,16 @@ where
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let ctx = ToolContext {
-                app,
-                schema,
-                auth_info: &auth_info,
-                client_ip: &client_ip,
-                limits: Limits {
-                    read_only,
-                    some_instances: instance_limited,
-                },
+            let limits = Limits {
+                read_only,
+                some_instances: instance_limited,
             };
-            let outcome = dispatch_tool(&ctx, &tool_name, &arguments).await;
+            let who = Actor::limited(Some(&auth_info), limits);
+            let ran = typed::dispatch(tools(), &**app, who, &tool_name, &arguments).await;
             // Only known tool names reach telemetry: the name is client-supplied.
-            let known = tool_catalogue::<A>()
-                .iter()
-                .any(|t| t["name"].as_str() == Some(tool_name.as_str()));
-            let label = if known { tool_name.as_str() } else { "unknown" };
+            let label = if ran.is_some() { &tool_name } else { "unknown" };
+            let outcome =
+                ran.unwrap_or_else(|| ToolOutcome::Error(format!("Unknown tool \"{tool_name}\"")));
             (
                 format!("mcp:tools/call:{label}"),
                 rpc_result(id, outcome.into_json()),

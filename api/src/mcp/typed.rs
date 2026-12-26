@@ -1,4 +1,4 @@
-//! A tool that calls a service directly: its [`tool_args!`](super::args) and
+//! An MCP tool: its [`tool_args!`](super::args) and
 //! an async function taking the app, the caller and those arguments.
 //!
 //! ```ignore
@@ -201,6 +201,10 @@ impl<A: ToolApp> Tool<A> {
         self
     }
 
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
     /// Its `tools/list` entry.
     fn entry(&self) -> Value {
         let mut annotations = Map::new();
@@ -246,20 +250,20 @@ pub async fn dispatch<A: ToolApp>(
         .find(|t| t.name == name || t.old_name == Some(name))?;
     let reply = match (tool.start)(app, who, arguments) {
         Ok(reply) => reply,
-        Err(refusal) => return Some(ToolOutcome::error(refusal)),
+        Err(refusal) => return Some(ToolOutcome::Error(refusal)),
     };
     Some(match reply.await {
         Ok(outcome) => outcome,
         Err(error) => {
             log_failure(tool.name, who, &error);
-            ToolOutcome::error(error.to_string())
+            ToolOutcome::Error(error.to_string())
         }
     })
 }
 
-/// The counterpart of the `graphql_error` line the GraphQL extension writes
-/// for the tools that still run a document.
-fn log_failure(tool: &str, who: Actor<'_>, error: &anyhow::Error) {
+/// The counterpart of the `graphql_error` line the GraphQL extension writes.
+/// Only a tool that carries on after a failure needs to call it.
+pub fn log_failure(tool: &str, who: Actor<'_>, error: &anyhow::Error) {
     let code = error
         .downcast_ref::<ApiError>()
         .map_or(ErrorCode::Internal, |e| e.code);

@@ -121,15 +121,7 @@ impl<
             (Method::POST, "/mcp") => {
                 let authorization = headers.get("Authorization").and_then(|v| v.to_str().ok());
                 let body = body_bytes(request);
-                let reply = toolbox::mcp::handle_post(
-                    &self.app,
-                    &self.schema,
-                    host,
-                    authorization,
-                    client_ip,
-                    &body,
-                )
-                .await;
+                let reply = toolbox::mcp::handle_post(&self.app, host, authorization, &body).await;
                 return oauth_reply_response(reply);
             }
             _ => {}

@@ -1,6 +1,6 @@
 //! Integration tests for household links against **DynamoDB Local**, through
-//! the real schema and `mcp::handle_post` with real `mtoa_` tokens. The
-//! statements are synthetic, in NAB's export shape.
+//! `mcp::handle_post` with real `mtoa_` tokens. The statements are synthetic,
+//! in NAB's export shape.
 //!
 //!   - transfer suggestions, and linking a pair: both sides written
 //!     together, the kind pinned until unlinked, idempotent;

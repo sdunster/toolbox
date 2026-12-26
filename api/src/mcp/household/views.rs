@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::db;
 use crate::finance::money;
 use crate::household::enrich;
+use crate::household::service::enrichment::Enriched;
 use crate::household::service::receipts::{ItemMatch, Receipt};
 use crate::mcp::args::{Choice, choices};
 
@@ -228,7 +229,7 @@ struct ProvisionalMatch<'a> {
 }
 
 #[derive(Serialize)]
-struct Spread<'a> {
+pub struct Spread<'a> {
     from: &'a str,
     to: &'a str,
 }
@@ -418,14 +419,23 @@ pub fn txn_schema() -> Value {
     schema
 }
 
-pub fn enrichment_result_schema() -> Value {
+/// What proposing or confirming something did to a transaction.
+pub fn enriched(e: &Enriched, show: Show) -> Value {
+    json!({
+        "transaction": transaction(&e.txn, show),
+        "applied": field_names(&e.applied),
+        "skipped": field_names(&e.skipped),
+    })
+}
+
+pub fn enriched_schema() -> Value {
     let fields =
         json!({ "type": "array", "items": { "type": "string", "enum": enrich::Field::names() } });
-    json!({ "type": "array", "items": { "type": "object", "properties": {
+    json!({ "type": "object", "properties": {
         "transaction": txn_schema(),
         "applied": fields.clone(),
         "skipped": fields,
-    } } })
+    } })
 }
 
 // ── A receipt ───────────────────────────────────────────────────────────────

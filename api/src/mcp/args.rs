@@ -199,7 +199,8 @@ pub fn missing(name: &str) -> String {
     format!("Missing or invalid \"{name}\" argument")
 }
 
-fn wrong_type(path: &str) -> String {
+/// What a caller is told of an argument of the wrong type.
+pub fn wrong_type(path: &str) -> String {
     format!("\"{path}\" is the wrong type")
 }
 

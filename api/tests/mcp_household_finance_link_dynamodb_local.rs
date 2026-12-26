@@ -1,7 +1,6 @@
-//! Integration tests for linking a household transaction to a finance
-//! record, against **DynamoDB Local**, through the real schema and
-//! `mcp::handle_post` with real `mtoa_` tokens. The statement is synthetic,
-//! in NAB's export shape.
+//! Integration tests for linking a household transaction to a finance record,
+//! against **DynamoDB Local**, through `mcp::handle_post` with real `mtoa_`
+//! tokens. The statement is synthetic, in NAB's export shape.
 //!
 //!   - an invoice payment and an expense are linked, shown, and nothing
 //!     changes in the finance instance;

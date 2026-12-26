@@ -1,28 +1,18 @@
 //! Tests of what the code may depend on: which domain code knows of GraphQL
 //! (none), and which product's GraphQL code names another product's (a listed few).
 //!
-//! A product's logic is called by GraphQL and by MCP tools directly, so it must know about
+//! A product's logic is called by GraphQL and by the MCP tools, so it must know about
 //! neither: it takes an [`Actor`](crate::access::Actor) or a
 //! [`Writer`](crate::access::Writer) and plain inputs, and returns rows.
 
 use std::path::{Path, PathBuf};
 
-/// Source directories and files that must not name `crate::graphql` or `async_graphql`.
-/// Add a product's here once its logic has moved out of the resolvers, and its
-/// MCP tools' once they call it directly.
+/// Source directories that must not name `crate::graphql` or `async_graphql`.
 const GRAPHQL_FREE: &[&str] = &[
     "src/account",
     "src/finance",
     "src/household",
-    "src/mcp/finance",
-    "src/mcp/household/inputs.rs",
-    "src/mcp/household/portfolio.rs",
-    "src/mcp/household/provisional.rs",
-    "src/mcp/household/purchase.rs",
-    "src/mcp/household/receipts.rs",
-    "src/mcp/household/views.rs",
-    "src/mcp/tickets.rs",
-    "src/mcp/whoami.rs",
+    "src/mcp",
     "src/support",
 ];
 
@@ -57,11 +47,7 @@ fn domain_code_does_not_depend_on_graphql() {
     let mut offences = Vec::new();
     for path in GRAPHQL_FREE {
         let mut files = Vec::new();
-        if path.ends_with(".rs") {
-            files.push(root.join(path));
-        } else {
-            rust_files(&root.join(path), &mut files);
-        }
+        rust_files(&root.join(path), &mut files);
         assert!(!files.is_empty(), "no source files in {path}");
         for file in files {
             let source = std::fs::read_to_string(&file).unwrap();

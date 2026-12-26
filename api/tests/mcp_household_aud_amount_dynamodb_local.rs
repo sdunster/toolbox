@@ -1,7 +1,7 @@
-//! Integration tests for a transaction's exact AUD amount against
-//! **DynamoDB Local**, through the real schema and `mcp::handle_post` with
-//! real `mtoa_` tokens. The statement is synthetic, in Apple Card's OFX
-//! shape: a USD card, with no exchange rates loaded.
+//! Integration tests for a transaction's exact AUD amount against **DynamoDB
+//! Local**, through `mcp::handle_post` with real `mtoa_` tokens. The statement
+//! is synthetic, in Apple Card's OFX shape: a USD card, with no exchange rates
+//! loaded.
 //!
 //!   - `set_household_aud_amounts` sets it as a proposal, one write per
 //!     transaction, a refused one reported without stopping the rest;

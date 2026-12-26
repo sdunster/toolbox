@@ -1,5 +1,5 @@
-//! Integration tests for the MCP ticket tools against **DynamoDB Local**, through
-//! the real schema and `mcp::handle_post` with real `mtoa_` tokens:
+//! Integration tests for the MCP ticket tools against **DynamoDB Local**,
+//! through `mcp::handle_post` with real `mtoa_` tokens:
 //!
 //!   - authorization is the site's own: a non-member (and a superuser without a
 //!     membership) can't list or read tickets, and a ticket in someone else's

@@ -1,6 +1,6 @@
 //! Integration tests for household statement imports against **DynamoDB
-//! Local**, through the real schema and `mcp::handle_post` with real `mtoa_`
-//! tokens. Every file is synthetic, built in NAB's exact export shape.
+//! Local**, through `mcp::handle_post` with real `mtoa_` tokens. Every file is
+//! synthetic, built in NAB's exact export shape.
 //!
 //!   - an import, its repeat (`alreadyImported`), and an overlapping file
 //!     (only the new days are added, identical same-day rows kept apart);

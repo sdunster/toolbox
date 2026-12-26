@@ -6,8 +6,8 @@
 # async-graphql `resolve_field` gets its own stack slots, so one poll frame holds
 # the futures of all of an object's resolvers at once. The roots are merged from
 # an object per topic (`graphql/roots.rs`), which keeps each of those frames
-# small, but the deepest calls (the household MCP tools) still overflow the
-# default 2 MB with "has overflowed its stack". Measured on an arm64 Mac: the
-# full suite aborts at 2.25 MiB and passes at 2.5; the rest is headroom for
-# other platforms. Release builds (the Lambdas) share the slots and don't need this. `_check-local.yml` runs those tests in CI.
+# small. Measured on an arm64 Mac, the full suite passes on the default 2 MiB now
+# that MCP tools don't run GraphQL; the rest is headroom for other platforms.
+# Release builds (the Lambdas) share the slots and don't need this.
+# `_check-local.yml` runs those tests in CI.
 RUST_MIN_STACK = "8388608"

@@ -1,5 +1,5 @@
 //! Integration tests for the MCP finance tools against **DynamoDB Local**,
-//! through the real schema and `mcp::handle_post` with real `mtoa_` tokens:
+//! through `mcp::handle_post` with real `mtoa_` tokens:
 //!
 //!   - the whole lifecycle: project -> billable items -> draft invoice -> finalize
 //!     (needs a business name; strictly final afterwards) -> paid -> PDF link,

@@ -1,11 +1,9 @@
 //! Arguments the household tools share: the enrichment a transaction, a part of
 //! one or a rule can be given, and `verbose`.
 
-use serde_json::{Map, Value, json};
-
 use crate::db;
 use crate::household::service::enrichment::{EnrichmentInput, SpreadInput};
-use crate::mcp::args::{Id, OrOne, object_schema, tool_args};
+use crate::mcp::args::{Id, OrOne, tool_args};
 
 /// What `verbose` does on a tool that changes transactions.
 pub const VERBOSE: &str = "Return each transaction in full. By default only its `id` comes back \
@@ -70,22 +68,5 @@ impl From<Enrichment> for EnrichmentInput {
                 backward: s.backward,
             }),
         }
-    }
-}
-
-/// `verbose` in the schema of a tool in [`super::core`].
-pub fn verbose_prop() -> Value {
-    json!({ "type": "boolean", "default": false, "description": VERBOSE })
-}
-
-/// An [`Enrichment`] and its transaction, in the schema of a tool in
-/// [`super::core`].
-pub fn enrichment_props() -> Map<String, Value> {
-    let mut schema = object_schema::<Enrichment>();
-    let mut props = std::mem::take(&mut schema["properties"]);
-    props["txnId"] = json!({ "type": "string" });
-    match props {
-        Value::Object(props) => props,
-        _ => Map::new(),
     }
 }

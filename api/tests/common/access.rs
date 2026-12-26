@@ -1,5 +1,4 @@
-//! What holds for every MCP tool that calls a service itself, whatever its
-//! product: who may use it. A test binary gives its tools and how to call each
+//! What holds for every MCP tool, whatever its product: who may use it. A test binary gives its tools and how to call each
 //! ([`Family`]).
 
 #![allow(dead_code)]
@@ -7,10 +6,35 @@
 use serde_json::{Value, json};
 use toolbox::access::READ_ONLY_REFUSAL;
 use toolbox::mcp::typed::{self, Tool};
+use toolbox::mcp::{finance, household, tickets, whoami};
 
 use super::mcp::{Fixture, TestApp, call_tool, rpc};
 
 const NO_SUCH_ID: &str = "no-such-id";
+
+/// The tools that need no membership, so that nobody signed in is refused:
+/// each answers with nothing of any instance the caller isn't in, which its
+/// test checks.
+const OPEN_TO_ANY_USER: [&str; 2] = ["whoami", "list_household_categories"];
+
+/// The tools `mcp_tickets_access_dynamodb_local` covers. It and the two below
+/// are together every tool there is, which `mcp_household_access`'s
+/// `every_tool_is_in_one_access_test` checks.
+pub fn ticket_tools() -> Vec<(String, bool)> {
+    let mut tools = names(whoami::tools());
+    tools.extend(names(tickets::tools()));
+    tools
+}
+
+/// The tools `mcp_finance_access_dynamodb_local` covers.
+pub fn finance_tools() -> Vec<(String, bool)> {
+    names(finance::tools())
+}
+
+/// The tools `mcp_household_access_dynamodb_local` covers.
+pub fn household_tools() -> Vec<(String, bool)> {
+    names(household::tools())
+}
 
 /// Some tools, and arguments each would accept from a full member.
 pub struct Family<'a> {
@@ -31,15 +55,16 @@ pub fn names(tools: Vec<Tool<TestApp>>) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Every record `args` names, however deep: `txnId`, each of `txnIds`, the
-/// `holdingId` of each of `events`.
+/// Every record `args` names, however deep: `txnId`, each of `txnIds` or
+/// `ids`, the `holdingId` of each of `events`.
 fn records<'a>(args: &'a mut Value, named: bool, found: &mut Vec<&'a mut String>) {
     match args {
         Value::String(id) if named => found.push(id),
         Value::Array(list) => list.iter_mut().for_each(|v| records(v, named, found)),
         Value::Object(fields) => {
             for (key, value) in fields {
-                let named = key == "id" || key.ends_with("Id") || key.ends_with("Ids");
+                let named =
+                    key == "id" || key == "ids" || key.ends_with("Id") || key.ends_with("Ids");
                 records(value, named, found);
             }
         }
@@ -60,11 +85,29 @@ fn naming_nothing(args: &Value) -> (Value, Vec<String>) {
     (args, ids)
 }
 
+/// Whether `args` names a record besides its instance.
+pub fn names_a_record(args: &Value) -> bool {
+    let mut args = args.clone();
+    args.as_object_mut().unwrap().remove("instanceId");
+    !naming_nothing(&args).1.is_empty()
+}
+
+/// Whether a tool that does one thing after another refused each of them.
+fn each_was_refused(answer: &Value) -> bool {
+    let results = answer
+        .as_object()
+        .unwrap()
+        .values()
+        .find_map(|v| v["results"].as_array());
+    results.is_some_and(|r| !r.is_empty() && r.iter().all(|one| one["error"].is_string()))
+}
+
 /// What a tool said instead of answering; one that reads a single record may
-/// say it is `null`.
-fn refusal(answer: Result<Value, String>) -> Result<String, Value> {
+/// say it is `null`, and one that takes a list say it of each element.
+pub fn refusal(answer: Result<Value, String>) -> Result<String, Value> {
     match answer {
         Err(refusal) => Ok(refusal),
+        Ok(v) if each_was_refused(&v) => Ok(v.to_string()),
         Ok(v) if v.as_object().unwrap().values().all(Value::is_null) => Ok(v.to_string()),
         Ok(v) => Err(v),
     }
@@ -104,6 +147,9 @@ impl Family<'_> {
     /// answer is the one for an id that is nobody's.
     pub async fn is_refused_like_a_missing_record(&self, who: &str, token: &str) {
         for (tool, _) in &self.tools {
+            if OPEN_TO_ANY_USER.contains(&tool.as_str()) {
+                continue;
+            }
             let args = (self.arguments)(tool);
             let (nothing, ids) = naming_nothing(&args);
             let refused = refusal(call_tool(self.f, token, tool, args).await);

@@ -1,8 +1,10 @@
 //! A household's bank accounts.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, anyhow};
 
-use super::{household_instance, one};
+use super::{by_id, household_instance, one};
 use crate::access::{Actor, Writer};
 use crate::app::HasDb;
 use crate::db;
@@ -106,6 +108,51 @@ pub async fn get(
     let user = who.require_user()?;
     Ok(one(app.db().get_household_accounts(&[id]).await?)
         .filter(|a| user.is_member(&a.instance_id)))
+}
+
+/// An account with the records it names.
+#[derive(Clone, Debug)]
+pub struct LinkedAccount {
+    pub account: db::HouseholdAccount,
+    pub holders: Vec<db::HouseholdPerson>,
+    /// The mortgage or loan it offsets.
+    pub offsets: Option<db::HouseholdAccount>,
+}
+
+/// `accounts`, each with its holders and the account it offsets, read in one
+/// batch of each. `NOT_FOUND` for an account in an instance the caller isn't
+/// in.
+pub async fn linked(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    accounts: Vec<db::HouseholdAccount>,
+) -> Result<Vec<LinkedAccount>> {
+    let user = who.require_user()?;
+    for a in &accounts {
+        user.member_record("HouseholdAccount", &a.id, Some(a), |a| &a.instance_id)?;
+    }
+    let holders = accounts.iter().flat_map(|a| &a.fields.holder_person_ids);
+    let holders: Vec<_> = holders.collect::<BTreeSet<_>>().into_iter().collect();
+    let offset = accounts.iter().flat_map(|a| &a.fields.offsets_account_id);
+    let offset: Vec<_> = offset.collect::<BTreeSet<_>>().into_iter().collect();
+    let people = by_id(app.db().get_household_people(&holders).await?);
+    let loans = by_id(app.db().get_household_accounts(&offset).await?);
+    let link = |account: db::HouseholdAccount| {
+        let here = &account.instance_id;
+        let ids = account.fields.holder_person_ids.iter();
+        let holders = ids.filter_map(|id| people.get(id));
+        let offsets = account.fields.offsets_account_id.as_ref();
+        let offsets = offsets.and_then(|id| loans.get(id));
+        LinkedAccount {
+            holders: holders
+                .filter(|p| p.instance_id == *here)
+                .cloned()
+                .collect(),
+            offsets: offsets.filter(|a| a.instance_id == *here).cloned(),
+            account,
+        }
+    };
+    Ok(accounts.into_iter().map(link).collect())
 }
 
 /// Validate `input` against the instance's current accounts and people.

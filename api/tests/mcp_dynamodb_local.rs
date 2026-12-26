@@ -1,5 +1,5 @@
-//! Integration tests for the MCP endpoint's protocol layer and `whoami`, against
-//! **DynamoDB Local** — through the real schema and the real `mcp::handle_post`,
+//! Integration tests for the MCP endpoint's protocol layer and `whoami`,
+//! against **DynamoDB Local** — through the real `mcp::handle_post`,
 //! authenticated with a real `mtoa_` access token:
 //!
 //!   - auth: no token / a bad token / a token minted for another audience all get

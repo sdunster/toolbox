@@ -1,5 +1,5 @@
-//! Integration tests for a household's investments against **DynamoDB
-//! Local**, through the real schema and `mcp::handle_post`:
+//! Integration tests for a household's investments against **DynamoDB Local**,
+//! through `mcp::handle_post`:
 //!
 //!   - a history recorded in one call, its cost base, parcels and return,
 //!     then corrected, with the later figures following;

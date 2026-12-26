@@ -1,6 +1,6 @@
-//! Integration tests for provisional household transactions against
-//! **DynamoDB Local**, through the real schema and `mcp::handle_post` with
-//! real `mtoa_` tokens. The statement and the receipt are synthetic.
+//! Integration tests for provisional household transactions against **DynamoDB
+//! Local**, through `mcp::handle_post` with real `mtoa_` tokens. The statement
+//! and the receipt are synthetic.
 //!
 //!   - a purchase entered from its receipt counts as spending, and the
 //!     same source twice is one transaction;

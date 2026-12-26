@@ -1365,19 +1365,13 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
       to the caller's own when `grant_id` is set, so neither names the instances left out. **A limited connection also loses the
       superuser flag**: admin functions belong to no instance. Each id must be one of the caller's
       memberships at approval; an instance since left just isn't there to keep.
-    - **Read-only: enforced where a tool gets to write, never by what `tools/list` shows.** There
-      are two ways, one per kind of tool (see the MCP entry below), and neither needs a flag:
-      - **A tool that calls a service** (tickets, `whoami`, finance, some of household) gets the
-        connection's real limits in its `Actor` (`access::Limits`, from `ToolContext::actor`). Declared with `Tool::write`, it is handed a `Writer`, and a
-        read-only connection is refused getting one before the tool runs; declared with
-        `Tool::read`, it has only an `Actor`, which no service that writes accepts — and that is
-        what annotates it `readOnlyHint`, so the two can't disagree. The PDF and workbook links
-        are `Tool::read`. `tests/mcp_{finance,tickets,household}_access_dynamodb_local.rs` go
-        through every tool.
-      - **A tool that runs a GraphQL document** (`mcp/household/core.rs`) is judged by the document
-        (`mcp::tool::allowed_read_only`, checked in `ToolContext::run`): a query runs, a mutation
-        never does. Its `readOnlyHint` is typed by hand: keep it honest.
-
+    - **Read-only: enforced where a tool gets to write, never by what `tools/list` shows.** A tool
+      gets the connection's real limits in its `Actor` (`access::Limits`). Declared with
+      `Tool::write`, it is handed a `Writer`, and a read-only connection is refused getting one
+      before the tool runs; declared with `Tool::read`, it has only an `Actor`, which no service
+      that writes accepts — and that is what annotates it `readOnlyHint`, so the two can't
+      disagree. The PDF and workbook links are `Tool::read`.
+      `tests/mcp_{finance,tickets,household}_access_dynamodb_local.rs` go through every tool.
       `tools/list` hides the tools not annotated `readOnlyHint` from a read-only connection, as a
       courtesy only.
 
@@ -1401,28 +1395,24 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   token gets a 401 with the RFC 9728 `WWW-Authenticate` challenge. **No tool touches the database**, and
   none authorises anyone itself: it passes on the caller's own `AuthInfo`, so what a tool may do is
   what its caller may do on the site — including the superuser boundary: a superuser without a
-  membership sees no instance, ticket or invoice through MCP either. There are two kinds of tool,
-  both registered in `mcp::tool_catalogue`/`dispatch_tool`:
-  - **Tickets (`mcp/tickets.rs`), `whoami`, finance (`mcp/finance/`, a module per topic) and
-    household's receipts, provisional transactions, purchases and investments
-    (`mcp/household/`) call their product's service directly** and name nothing of GraphQL
-    (`src/layering.rs` fails otherwise). A tool is a `typed::Tool` in its
-    topic's `tools()`, `Tool::read` or `Tool::write` (see "Read-only" above); an async function
-    `(app, Actor or Writer, args) -> Result<Value>` (or a `ToolOutcome`, to
-    send a file beside the JSON); and a struct of arguments declared with
-    `tool_args!` (`mcp/args.rs`), from which both its `inputSchema` and the reading of a call come,
-    so they can't disagree. A wrong-typed optional argument is ignored unless its struct says
-    `reading: Typed`, `Exact` or `Strict` (`args::Reading`). What a value may be is
-    still the service's to check. Enum values come
-    from the `db` enums (`choices!`). Rows others point at are read together (`linked.rs`, the
-    services' `by_ids`): no read per row. What household tools' arguments
-    and results share is in `mcp/household/{inputs,views}.rs`. **A new tool goes there**, with a
-    line in its product's `tests/mcp_{tickets,finance,household}_access_dynamodb_local.rs` saying
-    how to call it (that test fails until it has one). The service must exist first: a tool
-    holds no rules.
-  - **The rest of household (`mcp/household/core.rs`) runs a fixed GraphQL document** through
-    `mcp::tool::ToolContext::run`, so every guard applies unchanged. It exposes `catalogue()` and
-    `dispatch()`, and is to move to the first kind.
+  membership sees no instance, ticket or invoice through MCP either. **Every tool calls its product's
+  service directly** and names nothing of GraphQL (`src/layering.rs` fails otherwise).
+  - **What a tool is:** a `typed::Tool` in its topic's `tools()` (`mcp/tickets.rs`, or a module per
+    topic in `mcp/finance/` and `mcp/household/`), `Tool::read` or `Tool::write` (see "Read-only"
+    above); an async function `(app, Actor or Writer, args) -> Result<Value>` (or a `ToolOutcome`,
+    to send a file beside the JSON); and a struct of arguments declared with `tool_args!`
+    (`mcp/args.rs`), from which both its `inputSchema` and the reading of a call come, so they
+    can't disagree. A wrong-typed optional argument is ignored unless its struct says
+    `reading: Typed`, `Exact` or `Strict` (`args::Reading`). What a value may be is still the
+    service's to check. Enum values come from the `db` enums (`choices!`).
+  - **Rows that others point at are read together** (`finance/linked.rs`, the services' `by_ids`,
+    `accounts::linked`, `imports::conflicting_txns`): no read per row. What household tools'
+    arguments and results share is in `mcp/household/{inputs,views}.rs`.
+  - **A new tool** goes in its topic's `tools()`, with a line in its product's
+    `tests/mcp_{tickets,finance,household}_access_dynamodb_local.rs` saying how to call it (that
+    test fails until it has one, and `every_tool_is_in_one_access_test` when a whole module is
+    left out). The service must exist first: a tool holds no rules. A household tool is listed
+    after the older ones, whose place in `tools/list` is `ORDER` in `mcp/household/mod.rs`.
 
   The ticket tools (`mcp/tickets.rs`) send customer mail exactly as the same action on the site does —
   see the "Outbound mail" rule above — and say so in their descriptions (`reply_to_ticket` always,
@@ -1447,10 +1437,10 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   `applied`/`skipped`/`changed`) unless called with `verbose: true`, and
   `suggest_household_transfers` shows a few fields of each side: a backfill touches thousands of
   rows, and echoing each (about 1 KB) is most of what it costs an AI client. Keep new write tools
-  to that (`views::Show::written`; `written_txn_fields` in `core.rs`).
-  `link_household_transfers` links up to 50 pairs by running the
-  single-pair mutation once per pair — each pair its own write, a refused pair reported in its
-  `error` without stopping the rest — so it adds no GraphQL of its own.
+  to that (`views::Show::written`).
+  `link_household_transfers` and `set_household_aud_amounts` take up to 50 and make one write for
+  each: a refused one is reported in its `error` without stopping the rest. The whole list is
+  checked first, and a read-only connection is refused the whole call.
   **`record_household_purchase` (`mcp/household/purchase.rs`) is the way to enter a purchase from
   its receipt: three steps in one call** — the provisional transaction, the receipt on it,
   the receipt's lines — so a client repeats the instance and plumbs ids between none of them.
@@ -1467,7 +1457,7 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   `maxAmountCents` **magnitude** (the sign is ignored), `merchantId`, `hasReceipt` and the
   broader `search` (receipt lines included, given back as `matchedLines`)
   (`household::filter::TxnFilter`, the GraphQL `householdTransactions(filter:)`), and gives each
-  transaction a `receiptCount` (from `householdReceiptCounts`, merged in by the tool);
+  transaction a `receiptCount`;
   `list_household_receipts` takes `summary: true` (an `itemCount` instead of `text` and
   `items`); `list_household_categories` takes a `query`.
   Every tool's description must say plainly if it sends customer email. `whoami` (memberships with
@@ -1476,9 +1466,9 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
 - **`api/.cargo/config.toml` raises `RUST_MIN_STACK` to 8 MiB for `cargo test`/`cargo run`.**
   Debug builds only: unoptimised code gives each arm of an async-graphql `resolve_field` its own
   stack slots, so one poll frame holds all of an object's resolvers. The roots are merged from an
-  object per topic, which keeps those frames small, but the deepest calls (the household MCP
-  tools) still overflow the default 2 MB with "has overflowed its stack". Measured on an arm64
-  Mac: the full suite aborts at 2.25 MiB and passes at 2.5; the rest is headroom for other platforms. Release builds (the Lambdas) don't
+  object per topic, which keeps those frames small. Measured on an arm64 Mac, the full suite passes
+  on the default 2 MiB now that MCP tools don't run GraphQL; the rest is headroom for other
+  platforms. Release builds (the Lambdas) don't
   need it. The `*_dynamodb_local` tests skip in `_check-api.yml` (no database), so
   `_check-local.yml` runs them against DynamoDB Local on every `api/**` change. If they ever
   overflow 8 MiB, split the topic object that grew, or box its resolver bodies

@@ -1,6 +1,6 @@
 //! Integration tests for the household spending summary against **DynamoDB
-//! Local**, through the real schema and `mcp::handle_post` with real `mtoa_`
-//! tokens. The statements are synthetic, in NAB's export shape.
+//! Local**, through `mcp::handle_post` with real `mtoa_` tokens. The statements
+//! are synthetic, in NAB's export shape.
 //!
 //!   - nothing counted until transactions have a kind, and the remainder
 //!     reported;

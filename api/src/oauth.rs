@@ -220,8 +220,7 @@ pub fn limit_auth_info(
 pub struct VerifiedAccess {
     pub auth_info: AuthInfo,
     /// The connection may not change anything — enforced where an MCP
-    /// tool gets its `Writer` (`mcp::typed`) or runs its GraphQL
-    /// (`mcp::tool::ToolContext::run`).
+    /// tool gets its `Writer` (`mcp::typed`).
     pub read_only: bool,
     /// The connection reaches only some of the user's instances.
     pub instance_limited: bool,
