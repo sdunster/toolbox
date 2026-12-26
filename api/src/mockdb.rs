@@ -136,19 +136,21 @@ impl db::AccountStore for Handler {
         _code_hash: &str,
         _expires_at: u64,
         _now: u64,
-    ) -> db::Result<()> {
+        _min_interval: u64,
+    ) -> db::Result<bool> {
         Self::unsupported()
     }
 
-    async fn get_login_code(&self, _email: &str) -> db::Result<Option<db::LoginCode>> {
+    async fn count_login_code_attempt(
+        &self,
+        _email: &str,
+        _now: u64,
+        _max_attempts: u64,
+    ) -> db::Result<Option<db::LoginCode>> {
         Self::unsupported()
     }
 
-    async fn delete_login_code(&self, _email: &str) -> db::Result<()> {
-        Self::unsupported()
-    }
-
-    async fn increment_login_code_attempts(&self, _email: &str) -> db::Result<()> {
+    async fn take_login_code(&self, _email: &str, _code_hash: &str) -> db::Result<bool> {
         Self::unsupported()
     }
 
@@ -265,6 +267,21 @@ impl db::AccountStore for Handler {
     }
 
     async fn delete_ephemeral_state(&self, _id: &str) -> db::Result<()> {
+        Self::unsupported()
+    }
+
+    async fn replace_ephemeral_state(
+        &self,
+        _was: Option<&str>,
+        _id: &str,
+        _kind: &str,
+        _payload: &str,
+        _expires_at: u64,
+    ) -> db::Result<bool> {
+        Self::unsupported()
+    }
+
+    async fn take_ephemeral_state(&self, _id: &str, _payload: &str) -> db::Result<bool> {
         Self::unsupported()
     }
 

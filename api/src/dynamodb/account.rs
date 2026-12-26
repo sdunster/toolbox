@@ -6,7 +6,8 @@ use super::{
 };
 use crate::db;
 use anyhow::anyhow;
-use aws_sdk_dynamodb::types::{AttributeValue, ReturnConsumedCapacity};
+use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::types::{AttributeValue, ReturnConsumedCapacity, ReturnValue};
 use std::collections::HashMap;
 
 impl TryInto<db::User> for Item {
@@ -931,7 +932,8 @@ impl db::AccountStore for Handler {
         code_hash: &str,
         expires_at: u64,
         now: u64,
-    ) -> db::Result<()> {
+        min_interval: u64,
+    ) -> db::Result<bool> {
         self.ensure_writable()?;
         let resp = self
             .client
@@ -942,55 +944,82 @@ impl db::AccountStore for Handler {
             .item("expires_at", AttributeValue::N(expires_at.to_string()))
             .item("attempts", AttributeValue::N("0".to_string()))
             .item("last_sent_at", AttributeValue::N(now.to_string()))
+            .condition_expression("attribute_not_exists(last_sent_at) OR last_sent_at <= :cutoff")
+            .expression_attribute_values(
+                ":cutoff",
+                AttributeValue::N(now.saturating_sub(min_interval).to_string()),
+            )
             .return_consumed_capacity(ReturnConsumedCapacity::Total)
             .send()
-            .await
-            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
-        record_capacity("put_login_code", resp.consumed_capacity(), CapKind::Write);
-        Ok(())
-    }
-
-    async fn get_login_code(&self, email: &str) -> db::Result<Option<db::LoginCode>> {
-        let resp = self
-            .client
-            .get_item()
-            .table_name(self.table_name("login_code"))
-            .key("email", AttributeValue::S(email.to_string()))
-            .return_consumed_capacity(ReturnConsumedCapacity::Total)
-            .send()
-            .await
-            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
-        record_capacity("get_login_code", resp.consumed_capacity(), CapKind::Read);
-        match resp.item {
-            Some(item) => Ok(Some(hydrate_item(item)?)),
-            None => Ok(None),
+            .await;
+        match resp {
+            Ok(r) => {
+                record_capacity("put_login_code", r.consumed_capacity(), CapKind::Write);
+                Ok(true)
+            }
+            Err(SdkError::ServiceError(se)) if se.err().is_conditional_check_failed_exception() => {
+                Ok(false)
+            }
+            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
         }
     }
 
-    async fn delete_login_code(&self, email: &str) -> db::Result<()> {
+    async fn count_login_code_attempt(
+        &self,
+        email: &str,
+        now: u64,
+        max_attempts: u64,
+    ) -> db::Result<Option<db::LoginCode>> {
         self.ensure_writable()?;
-        self.client
-            .delete_item()
-            .table_name(self.table_name("login_code"))
-            .key("email", AttributeValue::S(email.to_string()))
-            .send()
-            .await
-            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
-        Ok(())
-    }
-
-    async fn increment_login_code_attempts(&self, email: &str) -> db::Result<()> {
-        self.ensure_writable()?;
-        self.client
+        let resp = self
+            .client
             .update_item()
             .table_name(self.table_name("login_code"))
             .key("email", AttributeValue::S(email.to_string()))
             .update_expression("ADD attempts :one")
+            // False when there is no row, so this never creates one.
+            .condition_expression("expires_at > :now AND attempts < :max")
             .expression_attribute_values(":one", AttributeValue::N("1".to_string()))
+            .expression_attribute_values(":now", AttributeValue::N(now.to_string()))
+            .expression_attribute_values(":max", AttributeValue::N(max_attempts.to_string()))
+            .return_values(ReturnValue::AllNew)
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
             .send()
-            .await
-            .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
-        Ok(())
+            .await;
+        match resp {
+            Ok(r) => {
+                record_capacity(
+                    "count_login_code_attempt",
+                    r.consumed_capacity(),
+                    CapKind::Write,
+                );
+                Ok(r.attributes.map(hydrate_item).transpose()?)
+            }
+            Err(SdkError::ServiceError(se)) if se.err().is_conditional_check_failed_exception() => {
+                Ok(None)
+            }
+            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        }
+    }
+
+    async fn take_login_code(&self, email: &str, code_hash: &str) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let resp = self
+            .client
+            .delete_item()
+            .table_name(self.table_name("login_code"))
+            .key("email", AttributeValue::S(email.to_string()))
+            .condition_expression("code_hash = :hash")
+            .expression_attribute_values(":hash", AttributeValue::S(code_hash.to_string()))
+            .send()
+            .await;
+        match resp {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(se)) if se.err().is_conditional_check_failed_exception() => {
+                Ok(false)
+            }
+            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        }
     }
 
     // ── user_token ────────────────────────────────────────────────────────
@@ -1566,6 +1595,8 @@ impl db::AccountStore for Handler {
             .get_item()
             .table_name(self.table_name("ephemeral_state"))
             .key("id", AttributeValue::S(id.to_string()))
+            // A code or a challenge is often used moments after it is written.
+            .consistent_read(true)
             .return_consumed_capacity(ReturnConsumedCapacity::Total)
             .send()
             .await
@@ -1591,6 +1622,58 @@ impl db::AccountStore for Handler {
             .await
             .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
         Ok(())
+    }
+
+    async fn replace_ephemeral_state(
+        &self,
+        was: Option<&str>,
+        id: &str,
+        kind: &str,
+        payload: &str,
+        expires_at: u64,
+    ) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let mut put = self
+            .client
+            .put_item()
+            .table_name(self.table_name("ephemeral_state"))
+            .item("id", AttributeValue::S(id.to_string()))
+            .item("kind", AttributeValue::S(kind.to_string()))
+            .item("payload", AttributeValue::S(payload.to_string()))
+            .item("expires_at", AttributeValue::N(expires_at.to_string()));
+        put = match was {
+            Some(was) => put
+                .condition_expression("payload = :was")
+                .expression_attribute_values(":was", AttributeValue::S(was.to_string())),
+            None => put.condition_expression("attribute_not_exists(id)"),
+        };
+        match put.send().await {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(se)) if se.err().is_conditional_check_failed_exception() => {
+                Ok(false)
+            }
+            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        }
+    }
+
+    async fn take_ephemeral_state(&self, id: &str, payload: &str) -> db::Result<bool> {
+        self.ensure_writable()?;
+        let resp = self
+            .client
+            .delete_item()
+            .table_name(self.table_name("ephemeral_state"))
+            .key("id", AttributeValue::S(id.to_string()))
+            .condition_expression("payload = :payload")
+            .expression_attribute_values(":payload", AttributeValue::S(payload.to_string()))
+            .send()
+            .await;
+        match resp {
+            Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(se)) if se.err().is_conditional_check_failed_exception() => {
+                Ok(false)
+            }
+            Err(e) => Err(db::Error::Infrastructure(sdk_err_msg(e))),
+        }
     }
 
     // ── WebAuthn challenge state — a thin view over ephemeral_state ─────────

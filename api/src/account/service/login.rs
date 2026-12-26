@@ -72,14 +72,6 @@ pub async fn request_code(
 
     let now = crate::clock::now_sec();
 
-    // Rate limit: at most one code per LOGIN_CODE_RATE_LIMIT_S per email.
-    if let Ok(Some(existing)) = app.db().get_login_code(&email).await
-        && now < existing.last_sent_at + LOGIN_CODE_RATE_LIMIT_S
-    {
-        info!("Rate limit hit for request_auth_code email={}", email);
-        return;
-    }
-
     let code = crate::nonce::generate_code(LOGIN_CODE_DIGITS);
 
     // Log only in debug builds, so a code never reaches a production log.
@@ -89,13 +81,22 @@ pub async fn request_code(
     let code_hash = auth::hash_token(&code);
     let expires_at = crate::expire::ExpirePolicy::LoginCode.expires_at(now);
 
-    if let Err(e) = app
+    // At most one code per LOGIN_CODE_RATE_LIMIT_S per address. As a new code
+    // starts with no attempts made, this is also what bounds guessing.
+    match app
         .db()
-        .put_login_code(&email, &code_hash, expires_at, now)
+        .put_login_code(&email, &code_hash, expires_at, now, LOGIN_CODE_RATE_LIMIT_S)
         .await
     {
-        warn!("Failed to store login code: {:#}", e);
-        return;
+        Ok(true) => {}
+        Ok(false) => {
+            info!("Rate limit hit for request_auth_code email={}", email);
+            return;
+        }
+        Err(e) => {
+            warn!("Failed to store login code: {:#}", e);
+            return;
+        }
     }
 
     let subject = "Your Toolbox login code";
@@ -114,7 +115,7 @@ pub async fn request_code(
 /// Exchange a code from [`request_code`] for a new `mtu_` session token.
 /// **Takes no caller**, and is `None` on every failure, so a wrong code, an
 /// expired one, one never sent and a disabled user look the same. An attempt is
-/// counted before the code is compared, and a code that matches is deleted
+/// counted before the code is compared, and a code that matches is used up
 /// before anything else is looked at.
 pub async fn verify_code(
     app: &(impl App + HasDb + Sync),
@@ -130,10 +131,19 @@ pub async fn verify_code(
     };
     let now = crate::clock::now_sec();
 
-    let record = match app.db().get_login_code(&email).await {
+    // Counted before the code is compared, and in the same write that checks the
+    // limit, so sending guesses all at once gains nothing.
+    let record = match app
+        .db()
+        .count_login_code_attempt(&email, now, LOGIN_CODE_MAX_ATTEMPTS)
+        .await
+    {
         Ok(Some(r)) => r,
         Ok(None) => {
-            info!("verify_auth_code: no code for email={}", email);
+            info!(
+                "verify_auth_code: no code, an expired one or too many attempts for email={}",
+                email
+            );
             return None;
         }
         Err(e) => {
@@ -142,30 +152,23 @@ pub async fn verify_code(
         }
     };
 
-    if now >= record.expires_at {
-        let _ = app.db().delete_login_code(&email).await;
-        info!("verify_auth_code: expired code for email={}", email);
-        return None;
-    }
-
-    if record.attempts >= LOGIN_CODE_MAX_ATTEMPTS {
-        let _ = app.db().delete_login_code(&email).await;
-        info!("verify_auth_code: too many attempts for email={}", email);
-        return None;
-    }
-
-    // Count this attempt *before* comparing — a burst of guesses still burns
-    // down toward LOGIN_CODE_MAX_ATTEMPTS even if every one of them errors out
-    // some other way before reaching the comparison below.
-    let _ = app.db().increment_login_code_attempts(&email).await;
-
-    let expected_hash = auth::hash_token(code);
-    if record.code_hash != expected_hash {
+    if record.code_hash != auth::hash_token(code) {
         info!("verify_auth_code: wrong code for email={}", email);
         return None;
     }
 
-    let _ = app.db().delete_login_code(&email).await;
+    // One code signs in once: only the request that used it up goes on.
+    match app.db().take_login_code(&email, &record.code_hash).await {
+        Ok(true) => {}
+        Ok(false) => {
+            info!("verify_auth_code: code already used for email={}", email);
+            return None;
+        }
+        Err(e) => {
+            warn!("DB error using up a login code: {:#}", e);
+            return None;
+        }
+    }
 
     let user_id = match app.db().get_user_id_by_email(&email).await {
         Ok(Some(id)) => id,

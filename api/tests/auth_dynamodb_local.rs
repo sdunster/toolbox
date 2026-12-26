@@ -302,9 +302,9 @@ async fn disabled_user_cannot_log_in() {
     assert!(
         my_app
             .db()
-            .get_login_code(&email)
+            .count_login_code_attempt(&email, toolbox::clock::now_sec(), 5)
             .await
-            .expect("get_login_code against DynamoDB Local")
+            .expect("count_login_code_attempt against DynamoDB Local")
             .is_none(),
         "no login_code row should exist for a disabled user"
     );
@@ -360,9 +360,9 @@ async fn login_is_case_insensitive() {
     assert!(
         my_app
             .db()
-            .get_login_code(&stored_email)
+            .count_login_code_attempt(&stored_email, toolbox::clock::now_sec(), 5)
             .await
-            .expect("get_login_code against DynamoDB Local")
+            .expect("count_login_code_attempt against DynamoDB Local")
             .is_some(),
         "login_code must be stored under the normalized (lowercase) email"
     );
@@ -390,4 +390,91 @@ async fn login_is_case_insensitive() {
             .is_some_and(|t| t.starts_with(auth::USER_TOKEN_PREFIX)),
         "verifyAuthCode with a differently-cased email must still succeed: {token:?}"
     );
+}
+
+/// Someone guessing a login code sends every guess at once, so that all of them
+/// are checked before any has been counted.
+#[tokio::test]
+async fn guesses_sent_together_get_no_more_than_the_limit() {
+    let prefix = require_local_db!();
+    let db = dynamodb::Handler::new(&prefix, false).await;
+    let email = unique_email();
+    let now = 1_000_000;
+    assert!(
+        db.put_login_code(&email, "hash", now + 600, now, 30)
+            .await
+            .unwrap()
+    );
+
+    let counted = futures_util::future::join_all(
+        (0..40).map(|_| async { db.count_login_code_attempt(&email, now, 5).await.unwrap() }),
+    )
+    .await;
+    assert_eq!(counted.iter().flatten().count(), 5);
+
+    // Asking for another code straight away doesn't start the count again.
+    assert!(
+        !db.put_login_code(&email, "other", now + 629, now + 29, 30)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.count_login_code_attempt(&email, now + 29, 5)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The next code does, and is refused once it has expired.
+    assert!(
+        db.put_login_code(&email, "other", now + 630, now + 30, 30)
+            .await
+            .unwrap()
+    );
+    let code = db.count_login_code_attempt(&email, now + 30, 5).await;
+    assert_eq!(code.unwrap().unwrap().code_hash, "other");
+    let late = db.count_login_code_attempt(&email, now + 630, 5).await;
+    assert!(late.unwrap().is_none());
+
+    // An attempt at a code nobody asked for leaves nothing behind.
+    let nobody = unique_email();
+    assert!(
+        db.count_login_code_attempt(&nobody, now, 5)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.put_login_code(&nobody, "hash", now + 600, now, 30)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_login_code_signs_in_once_however_many_use_it_together() {
+    let prefix = require_local_db!();
+    let db = dynamodb::Handler::new(&prefix, false).await;
+    let email = unique_email();
+    db.create_user(&email, "Double Click").await.unwrap();
+    let my_app = app::new(
+        db,
+        mockmail::Handler::new(),
+        mockstorage::Storage::new(),
+        mockqueue::Queue::new(),
+        0,
+    );
+
+    // Asked for several times at once, one code is sent.
+    futures_util::future::join_all(
+        (0..5).map(|_| toolbox::account::service::login::request_code(&my_app, &email, None, None)),
+    )
+    .await;
+    assert_eq!(my_app.mail.sent().len(), 1);
+
+    let code = extract_login_code(&my_app.mail, &email);
+    let tokens = futures_util::future::join_all(
+        (0..5).map(|_| toolbox::account::service::login::verify_code(&my_app, &email, &code)),
+    )
+    .await;
+    assert_eq!(tokens.iter().flatten().count(), 1);
 }

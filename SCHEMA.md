@@ -384,8 +384,10 @@ on this table, so a login code requested as `Bob@Example.com` is found again by
 
 - `code_hash` (S) — sha256 of the 6-digit code, never the code itself
 - `expires_at` (N) — 10 minutes from issuance; drives DynamoDB TTL deletion
-- `attempts` (N) — incremented per failed `verifyAuthCode`; burned after 5
-- `last_sent_at` (N) — enforces the one-send-per-30s rate limit
+- `attempts` (N) — counted per `verifyAuthCode`, by the same conditional write that refuses a sixth,
+  so guesses sent together get no more than five
+- `last_sent_at` (N) — enforces the one-send-per-30s rate limit, as the condition of the write that
+  stores a code. A matching code is deleted conditionally on its hash, so it signs in once
 
 ---
 

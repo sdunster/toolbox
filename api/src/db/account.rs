@@ -780,18 +780,35 @@ pub trait AccountStore: Sync {
     ) -> impl Future<Output = Result<()>> + Send;
 
     // ── login_code ────────────────────────────────────────────────────────
+    /// Store a new code for `email`, in place of any other and with no attempts
+    /// made. `false`, storing nothing, when one was already sent less than
+    /// `min_interval` seconds before `now`: checked by the write itself, so of
+    /// several requests at once only one stores a code.
     fn put_login_code(
         &self,
         email: &str,
         code_hash: &str,
         expires_at: u64,
         now: u64,
-    ) -> impl Future<Output = Result<()>> + Send;
-    fn get_login_code(&self, email: &str)
-    -> impl Future<Output = Result<Option<LoginCode>>> + Send;
-    fn delete_login_code(&self, email: &str) -> impl Future<Output = Result<()>> + Send;
-    fn increment_login_code_attempts(&self, email: &str)
-    -> impl Future<Output = Result<()>> + Send;
+        min_interval: u64,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// Count an attempt at `email`'s code and return the code it was made at.
+    /// `None`, counting nothing, when there is no code, it has expired or it has
+    /// had `max_attempts`. One conditional write, so however many attempts
+    /// arrive at once, no more than `max_attempts` of them see the code.
+    fn count_login_code_attempt(
+        &self,
+        email: &str,
+        now: u64,
+        max_attempts: u64,
+    ) -> impl Future<Output = Result<Option<LoginCode>>> + Send;
+    /// Use up `email`'s code, if it is still the one hashing to `code_hash`.
+    /// `true` for exactly one caller.
+    fn take_login_code(
+        &self,
+        email: &str,
+        code_hash: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
 
     // ── user_token ────────────────────────────────────────────────────────
     fn create_user_token(
@@ -871,6 +888,24 @@ pub trait AccountStore: Sync {
         id: &str,
     ) -> impl Future<Output = Result<Option<EphemeralState>>> + Send;
     fn delete_ephemeral_state(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    /// [`put_ephemeral_state`](Self::put_ephemeral_state), if the row's payload
+    /// is still `was` (`None`: if there is no row). `false`, writing nothing,
+    /// when it isn't.
+    fn replace_ephemeral_state(
+        &self,
+        was: Option<&str>,
+        id: &str,
+        kind: &str,
+        payload: &str,
+        expires_at: u64,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// Use up a row, if its payload is still `payload`. `true` for exactly one
+    /// caller.
+    fn take_ephemeral_state(
+        &self,
+        id: &str,
+        payload: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
 
     // ── WebAuthn challenge state (a typed view over ephemeral_state) ─────────
     /// `kind` is `"reg"` or `"auth"`; `user_id` and `state_json` are folded into

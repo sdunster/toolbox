@@ -329,3 +329,59 @@ async fn request_submit_code_is_a_noop_for_an_instance_without_public_submission
         "no code should be sent for an instance without public submission enabled"
     );
 }
+
+#[tokio::test]
+async fn a_submit_code_is_guessed_at_and_used_only_so_often() {
+    use toolbox::support::service::submit;
+
+    let prefix = require_local_db!();
+    let db = dynamodb::Handler::new(&prefix, false).await;
+    let slug = format!("once-{}", nanoid::nanoid!(8)).to_lowercase();
+    db.create_instance(
+        "Once Co",
+        &slug,
+        "Once Co",
+        "",
+        true,
+        toolbox::db::InstanceKind::Support,
+    )
+    .await
+    .expect("create_instance");
+    let my_app = app::new(
+        db,
+        mockmail::Handler::new(),
+        mockstorage::Storage::new(),
+        mockqueue::Queue::new(),
+        0,
+    );
+    let marker = "Your verification code is: ";
+
+    // Asked for several times at once, one code is sent, and it gives one token
+    // though a wrong guess is counted meanwhile.
+    let email = unique_email("once");
+    futures_util::future::join_all(
+        (0..5).map(|_| submit::request_code(&my_app, &slug, &email, None, None)),
+    )
+    .await;
+    assert_eq!(my_app.mail.sent().len(), 1);
+    let code = extract_code(&my_app.mail, &email, marker);
+    let tries = [code.as_str(), "wrong", &code, &code];
+    let tokens = futures_util::future::join_all(
+        tries
+            .iter()
+            .map(|code| submit::verify_code(&my_app, &slug, &email, code)),
+    )
+    .await;
+    assert_eq!(tokens.iter().flatten().count(), 1);
+
+    // Five wrong guesses together use the code up for the right one.
+    let email = unique_email("guessed");
+    submit::request_code(&my_app, &slug, &email, None, None).await;
+    let code = extract_code(&my_app.mail, &email, marker);
+    futures_util::future::join_all(
+        (0..5).map(|_| submit::verify_code(&my_app, &slug, &email, "wrong")),
+    )
+    .await;
+    let token = submit::verify_code(&my_app, &slug, &email, &code).await;
+    assert!(token.is_none());
+}

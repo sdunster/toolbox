@@ -105,8 +105,14 @@ pub async fn request_code(
 
     // Rate limit: at most one code per LOGIN_CODE_RATE_LIMIT_S per
     // (instance, email) — same window as the login-code flow.
-    if let Ok(Some(existing)) = app.db().get_ephemeral_state(&state_id).await
-        && existing.kind == auth::SUBMIT_CODE_STATE_KIND
+    let existing = match app.db().get_ephemeral_state(&state_id).await {
+        Ok(existing) => existing,
+        Err(e) => {
+            warn!("DB error in request_submit_code: {:#}", e);
+            return;
+        }
+    };
+    if let Some(existing) = &existing
         && let Ok(payload) = serde_json::from_str::<auth::SubmitCodePayload>(&existing.payload)
         && now < payload.last_sent_at + auth::LOGIN_CODE_RATE_LIMIT_S
     {
@@ -139,9 +145,12 @@ pub async fn request_code(
     };
     let expires_at = crate::expire::ExpirePolicy::SubmitCode.expires_at(now);
 
-    if let Err(e) = app
+    // Only in place of what was just read, so of several requests at once one
+    // stores a code.
+    match app
         .db()
-        .put_ephemeral_state(
+        .replace_ephemeral_state(
+            existing.as_ref().map(|e| e.payload.as_str()),
             &state_id,
             auth::SUBMIT_CODE_STATE_KIND,
             &payload,
@@ -149,8 +158,18 @@ pub async fn request_code(
         )
         .await
     {
-        warn!("Failed to store submit code: {:#}", e);
-        return;
+        Ok(true) => {}
+        Ok(false) => {
+            info!(
+                "request_submit_code: another request came first instance={} email={}",
+                instance_id, email
+            );
+            return;
+        }
+        Err(e) => {
+            warn!("Failed to store submit code: {:#}", e);
+            return;
+        }
     }
 
     let subject = format!("Your {} verification code", instance.name);
@@ -192,58 +211,39 @@ pub async fn verify_code(
     let now = crate::clock::now_sec();
     let state_id = auth::submit_code_state_id(&instance_id, email);
 
-    let state = match app.db().get_ephemeral_state(&state_id).await {
-        Ok(Some(s)) if s.kind == auth::SUBMIT_CODE_STATE_KIND => s,
-        Ok(_) => {
+    let counted = match count_attempt(app, &state_id, now).await {
+        Ok(Some(counted)) => counted,
+        Ok(None) => {
             info!(
-                "verify_submit_code: no submit code for instance={} email={}",
+                "verify_submit_code: no code, an expired one or too many attempts for \
+                 instance={} email={}",
                 instance_id, email
             );
             return None;
         }
         Err(e) => {
-            warn!("DB error in verify_submit_code: {:#}", e);
+            warn!("Error in verify_submit_code: {:#}", e);
             return None;
         }
     };
 
-    if now >= state.expires_at {
-        let _ = app.db().delete_ephemeral_state(&state_id).await;
-        info!("verify_submit_code: expired code for email={}", email);
-        return None;
-    }
-
-    let Ok(mut payload) = serde_json::from_str::<auth::SubmitCodePayload>(&state.payload) else {
-        warn!("verify_submit_code: corrupt payload for id={}", state_id);
-        return None;
-    };
-
-    if payload.attempts >= auth::LOGIN_CODE_MAX_ATTEMPTS {
-        let _ = app.db().delete_ephemeral_state(&state_id).await;
-        info!("verify_submit_code: too many attempts for email={}", email);
-        return None;
-    }
-
-    // Count this attempt *before* comparing, mirroring verify_auth_code.
-    payload.attempts += 1;
-    if let Ok(updated) = serde_json::to_string(&payload) {
-        let _ = app
-            .db()
-            .put_ephemeral_state(
-                &state_id,
-                auth::SUBMIT_CODE_STATE_KIND,
-                &updated,
-                state.expires_at,
-            )
-            .await;
-    }
-
-    if payload.code_hash != auth::hash_token(code) {
+    if counted.code_hash != auth::hash_token(code) {
         info!("verify_submit_code: wrong code for email={}", email);
         return None;
     }
 
-    let _ = app.db().delete_ephemeral_state(&state_id).await;
+    // One code gives one token: only the request that used it up goes on.
+    match use_up_code(app, &state_id, &counted.code_hash).await {
+        Ok(true) => {}
+        Ok(false) => {
+            info!("verify_submit_code: code already used for email={}", email);
+            return None;
+        }
+        Err(e) => {
+            warn!("Error using up a submit code: {:#}", e);
+            return None;
+        }
+    }
 
     match auth::issue_submit_token(app, email, &instance_id).await {
         Ok(token) => {
@@ -258,6 +258,72 @@ pub async fn verify_code(
             None
         }
     }
+}
+
+/// Count an attempt at the code in `state_id` and return it as it then is.
+/// `None`, counting nothing, when there is no code, it has expired or it has had
+/// every attempt it gets.
+///
+/// Each write replaces exactly what was read, so attempts made at once are all
+/// counted: one that loses to another reads again, and each loss means another
+/// was counted or the code is gone, so there are only so many to lose to.
+async fn count_attempt(
+    app: &(impl HasDb + Sync),
+    state_id: &str,
+    now: u64,
+) -> Result<Option<auth::SubmitCodePayload>> {
+    for _ in 0..=auth::LOGIN_CODE_MAX_ATTEMPTS {
+        let Some(state) = app
+            .db()
+            .get_ephemeral_state(state_id)
+            .await?
+            .filter(|s| s.kind == auth::SUBMIT_CODE_STATE_KIND && now < s.expires_at)
+        else {
+            return Ok(None);
+        };
+        let mut payload: auth::SubmitCodePayload = serde_json::from_str(&state.payload)?;
+        if payload.attempts >= auth::LOGIN_CODE_MAX_ATTEMPTS {
+            return Ok(None);
+        }
+        payload.attempts += 1;
+        if app
+            .db()
+            .replace_ephemeral_state(
+                Some(&state.payload),
+                state_id,
+                auth::SUBMIT_CODE_STATE_KIND,
+                &serde_json::to_string(&payload)?,
+                state.expires_at,
+            )
+            .await?
+        {
+            return Ok(Some(payload));
+        }
+    }
+    Ok(None)
+}
+
+/// Delete the code in `state_id`, if it is still the one hashing to `code_hash`.
+/// `true` for exactly one caller. Tries again when only the attempts counted
+/// have changed, which a wrong guess made meanwhile does.
+async fn use_up_code(app: &(impl HasDb + Sync), state_id: &str, code_hash: &str) -> Result<bool> {
+    for _ in 0..=auth::LOGIN_CODE_MAX_ATTEMPTS {
+        let Some(state) = app.db().get_ephemeral_state(state_id).await? else {
+            return Ok(false);
+        };
+        let payload: auth::SubmitCodePayload = serde_json::from_str(&state.payload)?;
+        if payload.code_hash != code_hash {
+            return Ok(false);
+        }
+        if app
+            .db()
+            .take_ephemeral_state(state_id, &state.payload)
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Open a ticket from the public form. For the holder of a submit token only: the
