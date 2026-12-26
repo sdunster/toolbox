@@ -780,8 +780,8 @@ async fn fetch_eligible_items(
 /// exceed `Number.MAX_SAFE_INTEGER` — see CLAUDE.md's "Finance" house
 /// rule ("Totals overflow") and `finance::validate_total_within_safe_integer`.
 /// `items` are the invoice's existing rows, `new_items` the lines entered
-/// directly in the same call.
-fn check_invoice_total_within_safe_integer(
+/// or edited in the same call.
+pub(super) fn check_invoice_total_within_safe_integer(
     items: &[db::BillableItem],
     new_items: &[ValidBillableItem],
     gst_registered: bool,

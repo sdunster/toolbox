@@ -6,10 +6,11 @@ use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
 
+use super::invoices::{self, check_invoice_total_within_safe_integer};
 use super::projects::{check_project_filter, require_project_member};
 use super::{
-    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, distinct, encode_date_cursor, one, require_finance_instance,
-    split_date_cursor, visible,
+    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, distinct, encode_date_cursor, instance_gst_registered, one,
+    require_finance_instance, split_date_cursor, visible,
 };
 use crate::access::{Actor, Writer};
 use crate::app::HasDb;
@@ -113,6 +114,16 @@ pub async fn update(
     )?;
     if fields.discount && item.source_expense_id.is_some() {
         return Err(anyhow!("A re-billed expense can't be made a discount"));
+    }
+    if let Some(invoice) = &invoice {
+        let mut others = invoices::items(app, invoice).await?;
+        others.retain(|other| other.id != item.id);
+        let registered = instance_gst_registered(app, &item.instance_id).await?;
+        check_invoice_total_within_safe_integer(
+            &others,
+            std::slice::from_ref(&fields),
+            registered,
+        )?;
     }
     let written = app
         .db()

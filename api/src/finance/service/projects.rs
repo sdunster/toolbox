@@ -77,25 +77,25 @@ pub async fn update(
         )
         .await?;
     // A draft shows its project's brand; re-stamp the stored copy that
-    // the invoice list's brand filter reads to match.
-    if fields.brand_id != project.brand_id {
-        let drafts = app
-            .db()
-            .list_invoices(
-                db::InvoiceScope::Project(&project.id),
-                db::InvoiceListFilter::Draft,
-                None,
-                db::ListInvoicesPage {
-                    after: None,
-                    limit: i32::MAX,
-                },
-            )
+    // the invoice list's brand filter reads to match. Looked for even when the
+    // brand didn't change: a call that failed before this left some behind, and
+    // repeating it repairs them.
+    let drafts = app
+        .db()
+        .list_invoices(
+            db::InvoiceScope::Project(&project.id),
+            db::InvoiceListFilter::Draft,
+            None,
+            db::ListInvoicesPage {
+                after: None,
+                limit: i32::MAX,
+            },
+        )
+        .await?;
+    for draft in drafts.iter().filter(|d| d.brand_id != fields.brand_id) {
+        app.db()
+            .set_draft_invoice_brand(&draft.id, fields.brand_id.as_deref())
             .await?;
-        for draft in drafts {
-            app.db()
-                .set_draft_invoice_brand(&draft.id, fields.brand_id.as_deref())
-                .await?;
-        }
     }
     Ok(db::Project {
         client_id: fields.client_id,

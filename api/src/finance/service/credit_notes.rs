@@ -224,8 +224,9 @@ pub async fn issue(
     Ok(note)
 }
 
-/// One credit note by id: `None` for one that's missing and one in an
-/// instance the caller isn't a member of, alike.
+/// One credit note by id: `None` for one that's missing, in an instance the
+/// caller isn't a member of, or in an instance that isn't a finance one,
+/// alike.
 pub async fn get(
     app: &(impl HasDb + Sync),
     who: Actor<'_>,
@@ -233,7 +234,12 @@ pub async fn get(
 ) -> Result<Option<db::CreditNote>> {
     let user = who.require_user()?;
     let note = app.db().get_credit_note_consistent(id).await?;
-    Ok(note.filter(|n| user.is_member(&n.instance_id)))
+    let Some(note) = note.filter(|n| user.is_member(&n.instance_id)) else {
+        return Ok(None);
+    };
+    let is_finance = one(app.db().get_instances(&[note.instance_id.as_str()]).await?)
+        .is_some_and(|i| i.kind == db::InstanceKind::Finance);
+    Ok(is_finance.then_some(note))
 }
 
 /// A finance instance's credit notes, or one invoice's, in list order. An

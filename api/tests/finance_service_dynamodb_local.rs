@@ -1114,3 +1114,123 @@ async fn reports_read_the_period_even_on_a_read_only_connection() {
         .unwrap();
     assert!(url.ends_with(".xlsx"), "{url}");
 }
+
+/// A total JavaScript can't hold exactly is refused before a line is saved,
+/// rather than by finalize, once the number is taken.
+#[tokio::test]
+async fn an_edited_line_cannot_take_its_invoice_past_the_largest_total() {
+    let Some(w) = setup().await else { return };
+    let (app, p) = (&w.app, w.project_id.as_str());
+    let who = read_write(&w.agent).writer().ok().unwrap();
+    let largest = || BillableItemInput {
+        unit_price_cents: Some(1_000_000_000),
+        ..line("1000000")
+    };
+    let mut lines: Vec<_> = (0..8).map(|_| largest()).collect();
+    lines.push(line("1"));
+    let draft = invoices::create(app, who, p, draft_of(lines))
+        .await
+        .unwrap();
+    let small = invoices::items(app, &draft).await.unwrap();
+    let small = small.iter().find(|i| i.quantity_hundredths == 100).unwrap();
+
+    let refused = items::update(app, who, &small.id, largest()).await;
+    let entered = invoices::add_items(app, who, &draft.id, &[], &[largest()]).await;
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        entered.unwrap_err().to_string()
+    );
+    let now = invoices::get(app, *who, &draft.id).await.unwrap().unwrap();
+    assert_eq!(now.version, draft.version);
+    // The line it replaces doesn't count, and one on no invoice has no total.
+    let big = invoices::items(app, &draft).await.unwrap();
+    let big = big.iter().find(|i| i.quantity_hundredths > 100).unwrap();
+    items::update(app, who, &big.id, largest()).await.unwrap();
+}
+
+#[tokio::test]
+async fn saving_a_project_again_repairs_a_draft_left_under_its_old_brand() {
+    let Some(w) = setup().await else { return };
+    let (app, id) = (&w.app, w.instance_id.as_str());
+    let who = read_write(&w.agent).writer().ok().unwrap();
+    let owner = user(
+        vec![Membership {
+            instance_id: id.into(),
+            is_owner: true,
+        }],
+        false,
+    );
+    let owner = read_write(&owner).writer().ok().unwrap();
+    let branded = settings::add_brand(app, owner, id, brand("Second Name"))
+        .await
+        .unwrap();
+    let brand_id = branded.brands[0].id.as_str();
+    let project = projects::get(app, *who, &w.project_id).await.unwrap();
+    let mut input = project_input(&project.unwrap().client_id, "Fictional Job");
+    input.brand_id = Some(brand_id.into());
+    input.default_unit_price_cents = Some(10_000);
+    projects::update(app, who, &w.project_id, input.clone(), false)
+        .await
+        .unwrap();
+    let draft = invoices::create(app, who, &w.project_id, draft_of(vec![line("1")]))
+        .await
+        .unwrap();
+    let kept = invoices::create(app, who, &w.project_id, draft_of(vec![line("1")]))
+        .await
+        .unwrap();
+    // What a failure between the project's write and its drafts' leaves.
+    app.db
+        .set_draft_invoice_brand(&draft.id, None)
+        .await
+        .unwrap();
+
+    projects::update(app, who, &w.project_id, input, false)
+        .await
+        .unwrap();
+    let after = invoices::get(app, *who, &draft.id).await.unwrap().unwrap();
+    assert_eq!(after.brand_id.as_deref(), Some(brand_id));
+    let kept_now = invoices::get(app, *who, &kept.id).await.unwrap().unwrap();
+    assert_eq!(kept_now, kept);
+}
+
+#[tokio::test]
+async fn a_credit_note_outside_a_finance_instance_is_not_there() {
+    let Some(w) = setup().await else { return };
+    let app = &w.app;
+    let (issued, note) = issued_invoice(&w).await;
+    let support = app
+        .db
+        .create_instance(
+            &unique("support"),
+            &unique("support-slug").to_lowercase(),
+            "Support",
+            "",
+            false,
+            db::InstanceKind::Support,
+        )
+        .await
+        .unwrap();
+    // Nothing writes one there; the row is planted.
+    let stray = db::CreditNote {
+        id: unique("note"),
+        instance_id: support.id.clone(),
+        ..note.clone()
+    };
+    let planted = app.db.create_credit_note(&stray, issued.version, None);
+    assert!(planted.await.unwrap());
+    let member = |instance_id: &str| {
+        let instance_id = instance_id.to_string();
+        user(
+            vec![Membership {
+                instance_id,
+                is_owner: true,
+            }],
+            false,
+        )
+    };
+    let theirs = member(&support.id);
+    let got = credit_notes::get(app, read_write(&theirs), &stray.id).await;
+    assert!(got.unwrap().is_none());
+    let got = credit_notes::get(app, read_write(&w.agent), &note.id).await;
+    assert_eq!(got.unwrap().unwrap().id, note.id);
+}
