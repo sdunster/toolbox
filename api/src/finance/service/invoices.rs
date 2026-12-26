@@ -6,7 +6,7 @@
 //! it afterwards is in [`super::payments`], [`super::credit_notes`] and
 //! [`super::documents`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
@@ -15,9 +15,9 @@ use super::items::{
 };
 use super::projects::{check_project_filter, require_project_member};
 use super::{
-    DEFAULT_PAGE_SIZE, MAX_FIELD_LEN, MAX_PAGE_SIZE, brand_filter, explicit_number,
+    DEFAULT_PAGE_SIZE, MAX_FIELD_LEN, MAX_PAGE_SIZE, brand_filter, distinct, explicit_number,
     invoice_changed, normalize_field, one, require_finance_instance, require_instance,
-    split_list_cursor,
+    split_list_cursor, visible,
 };
 use crate::access::{Actor, Writer};
 use crate::app::HasDb;
@@ -508,6 +508,23 @@ pub async fn get(
         .await?)
     .is_some_and(|i| i.kind == db::InstanceKind::Finance);
     Ok(is_finance.then_some(invoice))
+}
+
+/// Several invoices at once, by id, in one batch read: for showing the ones other
+/// rows point at. One that is missing or in an instance the caller isn't a
+/// member of is left out.
+pub async fn by_ids(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    ids: Vec<&str>,
+) -> Result<HashMap<String, db::Invoice>> {
+    let user = who.require_user()?;
+    let ids = distinct(ids);
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = app.db().get_invoices(&ids).await?;
+    Ok(visible(user, rows, |r| (&r.id, &r.instance_id)))
 }
 
 /// A finance instance's invoices, or one project's, in list order. A

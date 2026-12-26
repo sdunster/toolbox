@@ -1,9 +1,12 @@
 //! Clients: who gets billed.
 
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow};
 
 use super::{
-    MAX_FIELD_LEN, MAX_LONG_FIELD_LEN, normalize_field, one, require_finance_instance, require_name,
+    MAX_FIELD_LEN, MAX_LONG_FIELD_LEN, distinct, normalize_field, one, require_finance_instance,
+    require_name, visible,
 };
 use crate::access::{Actor, Writer};
 use crate::app::HasDb;
@@ -56,6 +59,23 @@ pub async fn update(
         updated_at: crate::clock::now_sec(),
         ..client
     })
+}
+
+/// Several clients at once, by id, in one batch read: for showing the ones other
+/// rows point at. One that is missing or in an instance the caller isn't a
+/// member of is left out.
+pub async fn by_ids(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    ids: Vec<&str>,
+) -> Result<HashMap<String, db::Client>> {
+    let user = who.require_user()?;
+    let ids = distinct(ids);
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = app.db().get_clients(&ids).await?;
+    Ok(visible(user, rows, |r| (&r.id, &r.instance_id)))
 }
 
 /// Every client of a finance instance, by name ignoring case.

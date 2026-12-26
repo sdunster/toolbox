@@ -2,7 +2,7 @@
 //!
 //! One module per topic, each a set of free functions taking the app, the
 //! caller and plain inputs, and returning `db` rows. Whatever interface called
-//! them (GraphQL today) converts its own types at the edge; nothing here
+//! them (GraphQL, or an MCP tool) converts its own types at the edge; nothing here
 //! knows about it (`crate::layering` checks).
 //!
 //! **Every operation authorises its caller itself**, before reading anything
@@ -37,6 +37,8 @@ pub mod projects;
 pub mod reports;
 pub mod settings;
 
+use std::collections::{BTreeSet, HashMap};
+
 use anyhow::{Result, anyhow};
 
 #[cfg(doc)]
@@ -56,6 +58,29 @@ const MAX_LONG_FIELD_LEN: usize = 2000;
 /// The row a store's `get_*(&[id])` found for a single id.
 fn one<T>(rows: Vec<Option<T>>) -> Option<T> {
     rows.into_iter().next().flatten()
+}
+
+/// The rows found for some ids, by id, without those in an instance `user`
+/// isn't a member of — what the `by_ids` reads return. A missing id and one
+/// the caller may not see are simply not there, alike.
+fn visible<T>(
+    user: User<'_>,
+    rows: Vec<Option<T>>,
+    id_and_instance: impl Fn(&T) -> (&str, &str),
+) -> HashMap<String, T> {
+    rows.into_iter()
+        .flatten()
+        .filter(|row| user.is_member(id_and_instance(row).1))
+        .map(|row| (id_and_instance(&row).0.to_string(), row))
+        .collect()
+}
+
+/// `ids` without repeats: a batch read refuses the same key twice.
+fn distinct(ids: Vec<&str>) -> Vec<&str> {
+    ids.into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Trim an optional text field; a blank result is `None` (the caller

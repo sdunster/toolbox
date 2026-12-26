@@ -368,8 +368,9 @@ pub enum BillableItemScope<'a> {
 /// The listing filter, applied as a DynamoDB `FilterExpression`:
 /// `Unbilled` = `attribute_not_exists(invoice_id)`, `Billed` =
 /// `attribute_exists(invoice_id)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BillableItemFilter {
+    #[default]
     All,
     Unbilled,
     Billed,
@@ -427,6 +428,20 @@ impl TaxLabel {
         Self::RepairsMaintenance,
         Self::AllOther,
     ];
+
+    /// Its name in the interfaces (in upper case); never stored.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CostOfSales => "cost_of_sales",
+            Self::Contractors => "contractors",
+            Self::LeaseExpenses => "lease_expenses",
+            Self::RentExpenses => "rent_expenses",
+            Self::InterestExpenses => "interest_expenses",
+            Self::MotorVehicle => "motor_vehicle",
+            Self::RepairsMaintenance => "repairs_maintenance",
+            Self::AllOther => "all_other",
+        }
+    }
 
     /// The schedule's wording — the same labels as the web app's
     /// `lib/expenses.ts`.

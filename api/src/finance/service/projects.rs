@@ -1,10 +1,12 @@
 //! Projects: a job for one client, and what it has made.
 
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow};
 
 use super::{
-    MAX_FIELD_LEN, instance_gst_registered, normalize_field, one, require_finance_instance,
-    require_name,
+    MAX_FIELD_LEN, distinct, instance_gst_registered, normalize_field, one,
+    require_finance_instance, require_name, visible,
 };
 use crate::access::{Actor, Writer};
 use crate::app::HasDb;
@@ -105,6 +107,23 @@ pub async fn update(
         updated_at: crate::clock::now_sec(),
         ..project
     })
+}
+
+/// Several projects at once, by id, in one batch read: for showing the ones other
+/// rows point at. One that is missing or in an instance the caller isn't a
+/// member of is left out.
+pub async fn by_ids(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    ids: Vec<&str>,
+) -> Result<HashMap<String, db::Project>> {
+    let user = who.require_user()?;
+    let ids = distinct(ids);
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = app.db().get_projects(&ids).await?;
+    Ok(visible(user, rows, |r| (&r.id, &r.instance_id)))
 }
 
 /// Every project of a finance instance, by name ignoring case.

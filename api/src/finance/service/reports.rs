@@ -222,8 +222,7 @@ pub async fn export(
 /// Takes an [`Actor`], not a `Writer`, like the PDF downloads in
 /// [`super::documents`]: all it writes is a rendering of what the caller can
 /// already read, made afresh on every call and stored where the bucket
-/// expires it after a day, so a read-only connection may call it
-/// (`mcp::tool::READ_ONLY_MUTATIONS`).
+/// expires it after a day, so a read-only connection may call it.
 pub async fn tax_workbook(
     app: &(impl HasDb + HasStorage + Sync),
     who: Actor<'_>,

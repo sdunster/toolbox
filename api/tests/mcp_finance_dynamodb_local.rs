@@ -13,7 +13,8 @@
 //!     checked);
 //!   - the boundaries: a superuser without a membership sees nothing (and
 //!     someone else's invoice looks exactly like a missing one), and a support
-//!     instance is refused by the resolver's own kind check.
+//!     instance is refused by the service's own kind check. Every tool's are in
+//!     `mcp_finance_access_dynamodb_local.rs`.
 //!
 //! # Running this test
 //!

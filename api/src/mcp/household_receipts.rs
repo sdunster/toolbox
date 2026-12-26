@@ -25,11 +25,11 @@ use serde_json::{Value, json};
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::household::receipt;
 
-use super::finance::{rename, string_arg, wrap};
 use super::household::{
     enrichment_props, enrichment_result_schema, verbose_prop, written_txn_fields,
 };
-use super::tool::{ToolContext, ToolOutcome, missing_argument};
+use super::tool::{ToolContext, ToolOutcome, missing_argument, rename, string_arg};
+use super::typed::wrap;
 
 pub(super) const RECEIPT_FIELDS: &str = "id txnId hasFile filename contentType size text merchantName \
     purchasedOn totalCents currency createdAt \

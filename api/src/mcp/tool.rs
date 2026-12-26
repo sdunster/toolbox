@@ -1,8 +1,9 @@
-//! Shared plumbing for MCP tools: how a tool runs a GraphQL document as its
-//! caller, and how its result is rendered for the protocol.
+//! Shared plumbing for MCP tools: how one runs a GraphQL document as its
+//! caller, and how a result is rendered for the protocol. The finance tools
+//! call their service instead ([`super::typed`]) and share only the latter.
 //!
 //! **Same permissions, by construction.** No tool touches the database
-//! directly. Each one runs a fixed GraphQL document against the in-process
+//! directly. One that uses GraphQL runs a fixed GraphQL document against the in-process
 //! schema with the caller's [`AuthInfo`] attached exactly as the GraphQL
 //! endpoint builds its own request (`server.rs::index` /
 //! `bin/lambda/handler.rs`) — `AuthInfo`, the app, `ClientIp`, the dataloader —
@@ -16,12 +17,12 @@ use std::sync::Arc;
 use async_graphql::Variables;
 use serde_json::{Value, json};
 
-use crate::access::READ_ONLY_REFUSAL;
+use crate::access::{Actor, READ_ONLY_REFUSAL};
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::auth::AuthInfo;
 use crate::graphql::{self, ClientIp, ToolboxSchema};
 
-/// Everything a tool needs to run GraphQL as the authenticated caller.
+/// The app and the authenticated caller a tool runs as.
 pub struct ToolContext<'a, A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static>
 {
     pub app: &'a Arc<A>,
@@ -39,17 +40,13 @@ pub struct ToolContext<'a, A: App + HasDb + HasMail + HasStorage + HasQueue + Se
 /// Mutations a read-only connection may still run: each only hands back a
 /// download link to something that already exists (rendering and caching the
 /// file on the way), and changes nothing a user could see.
-pub const READ_ONLY_MUTATIONS: &[&str] = &[
-    "downloadInvoicePdf",
-    "downloadCreditNotePdf",
-    "downloadTaxWorkbook",
-    "downloadHouseholdInvestmentWorkbook",
-];
+pub const READ_ONLY_MUTATIONS: &[&str] = &["downloadHouseholdInvestmentWorkbook"];
 
 /// Whether a read-only connection may run `document`: a query always, a
 /// mutation only when every root field is in [`READ_ONLY_MUTATIONS`], anything
 /// that doesn't parse or isn't plainly one of those never. Decided from the
-/// document itself, so a new tool needs no flag to be covered.
+/// document itself, so a new tool needs no flag to be covered. (A tool that
+/// runs no document can't write without a `Writer`: see [`super::typed`].)
 pub fn allowed_read_only(document: &str) -> bool {
     use async_graphql::parser::types::{DocumentOperations, OperationType, Selection};
     let Ok(doc) = async_graphql::parser::parse_query(document) else {
@@ -73,6 +70,12 @@ impl<A> ToolContext<'_, A>
 where
     A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static,
 {
+    /// The caller, for a tool that calls a service itself ([`super::typed`]):
+    /// this connection's user, able to write only if the connection is.
+    pub fn actor(&self) -> Actor<'_> {
+        Actor::new(Some(self.auth_info), self.read_only)
+    }
+
     /// Run a fixed GraphQL document as the caller (see the module doc). Returns
     /// the response's `data` as plain JSON on success, or every error message on
     /// failure (a guard rejection, a not-found, a validation failure — whatever
@@ -154,7 +157,19 @@ impl From<Result<Value, Vec<String>>> for ToolOutcome {
 }
 
 pub fn missing_argument(name: &str) -> ToolOutcome {
-    ToolOutcome::error(format!("Missing or invalid \"{name}\" argument"))
+    ToolOutcome::error(super::args::missing(name))
+}
+
+/// A string among a GraphQL tool's arguments.
+pub fn string_arg<'a>(arguments: &'a Value, name: &str) -> Option<&'a str> {
+    arguments.get(name).and_then(Value::as_str)
+}
+
+/// Move a mutation's root field to the tool's documented output key.
+pub fn rename(result: Result<Value, Vec<String>>, from: &str, to: &str) -> ToolOutcome {
+    result
+        .map(|mut data| json!({ to: data[from].take() }))
+        .into()
 }
 
 #[cfg(test)]
@@ -166,21 +181,21 @@ mod tests {
         assert!(allowed_read_only("query McpWhoami { me { id } }"));
         assert!(allowed_read_only("{ me { id } }"));
         assert!(allowed_read_only(
-            "mutation McpPdf($id: ID!) { downloadInvoicePdf(invoiceId: $id) }"
+            "mutation McpBook($id: ID!) { downloadHouseholdInvestmentWorkbook(instanceId: $id) }"
         ));
         assert!(!allowed_read_only(
             "mutation McpNote($t: ID!, $b: String!) { addInternalNote(ticketId: $t, body: $b) { id } }"
         ));
         // One allowed field doesn't carry another.
         assert!(!allowed_read_only(
-            "mutation M($id: ID!) { downloadInvoicePdf(invoiceId: $id) deleteInvoice(id: $id) }"
+            "mutation M($id: ID!) { downloadHouseholdInvestmentWorkbook(instanceId: $id) deleteInvoice(id: $id) }"
         ));
         // Nor does a second operation, or an alias that reads like a download.
         assert!(!allowed_read_only(
             "query A { me { id } } mutation B($id: ID!) { deleteInvoice(id: $id) }"
         ));
         assert!(!allowed_read_only(
-            "mutation M($id: ID!) { downloadInvoicePdf: deleteInvoice(id: $id) }"
+            "mutation M($id: ID!) { downloadHouseholdInvestmentWorkbook: deleteInvoice(id: $id) }"
         ));
         assert!(!allowed_read_only("mutation M { ...F }"));
         assert!(!allowed_read_only("not graphql"));

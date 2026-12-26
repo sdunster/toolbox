@@ -374,6 +374,12 @@ async fn every_operation_authorises_its_own_caller() {
         .await
         .unwrap();
 
+    let client_id = projects::get(&w.app, *member, &w.project_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .client_id;
+
     let elsewhere = user(
         vec![Membership {
             instance_id: "another-instance".into(),
@@ -415,6 +421,32 @@ async fn every_operation_authorises_its_own_caller() {
             assert_eq!(code(&invoice.unwrap_err()), expected, "{who}");
             assert_eq!(code(&credit_note.unwrap_err()), expected, "{who}");
         }
+        // Fetching several by id leaves out the ones a user can't see.
+        let ids = |id| vec![id, id, "no-such-id"];
+        let several = [
+            invoices::by_ids(&w.app, actor, ids(&issued.id))
+                .await
+                .map(|r| r.len()),
+            items::by_ids(&w.app, actor, ids(&draft.item_ids[0]))
+                .await
+                .map(|r| r.len()),
+            projects::by_ids(&w.app, actor, ids(&w.project_id))
+                .await
+                .map(|r| r.len()),
+            clients::by_ids(&w.app, actor, ids(&client_id))
+                .await
+                .map(|r| r.len()),
+            settings::get(&w.app, actor, &w.instance_id)
+                .await
+                .map(|r| r.iter().len()),
+        ];
+        for found in several {
+            if expected == ErrorCode::NotFound {
+                assert_eq!(found.unwrap(), 0, "{who}");
+            } else {
+                assert_eq!(code(&found.unwrap_err()), expected, "{who}");
+            }
+        }
         let id = w.instance_id.as_str();
         for error in [
             invoices::list(&w.app, actor, id, ListInvoicesInput::default())
@@ -427,6 +459,24 @@ async fn every_operation_authorises_its_own_caller() {
             assert_eq!(code(&error), ErrorCode::Unauthenticated, "{who}");
         }
     }
+
+    // A member finds each, once.
+    let ids = vec![issued.id.as_str(), &issued.id, "no-such-id", &draft.id];
+    let mut found: Vec<_> = invoices::by_ids(&w.app, *member, ids)
+        .await
+        .unwrap()
+        .into_keys()
+        .collect();
+    let mut both = vec![issued.id.clone(), draft.id.clone()];
+    found.sort();
+    both.sort();
+    assert_eq!(found, both);
+    assert!(
+        settings::get(&w.app, *member, &w.instance_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // None of that changed or sent anything.
     for before in [&draft, &issued] {

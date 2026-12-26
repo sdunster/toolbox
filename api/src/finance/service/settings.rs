@@ -4,8 +4,8 @@
 
 use anyhow::{Result, anyhow};
 
-use super::{MAX_FIELD_LEN, MAX_LONG_FIELD_LEN, normalize_field, require_finance_instance};
-use crate::access::Writer;
+use super::{MAX_FIELD_LEN, MAX_LONG_FIELD_LEN, normalize_field, one, require_finance_instance};
+use crate::access::{Actor, Writer};
 use crate::app::HasDb;
 use crate::db;
 use crate::db::prelude::*;
@@ -266,6 +266,19 @@ pub async fn next_credit_note_number(
     Ok(number_after(
         app.db().get_credit_note_counter(&instance.id).await?,
     ))
+}
+
+/// An instance the caller is a member of, whatever its kind, or `None`: what
+/// its brands, terms and GST registration are read from.
+pub async fn get(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    instance_id: &str,
+) -> Result<Option<db::Instance>> {
+    if !who.require_user()?.is_member(instance_id) {
+        return Ok(None);
+    }
+    Ok(one(app.db().get_instances(&[instance_id]).await?))
 }
 
 /// Every name an instance issues under: the default brand, then the others in

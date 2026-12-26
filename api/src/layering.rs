@@ -1,15 +1,22 @@
 //! Tests of what the code may depend on: which domain code knows of GraphQL
 //! (none), and which product's GraphQL code names another product's (a listed few).
 //!
-//! A product's logic is called by GraphQL (and later by MCP tools directly), so it must know about
+//! A product's logic is called by GraphQL and by MCP tools directly, so it must know about
 //! neither: it takes an [`Actor`](crate::access::Actor) or a
 //! [`Writer`](crate::access::Writer) and plain inputs, and returns rows.
 
 use std::path::{Path, PathBuf};
 
 /// Source directories that must not name `crate::graphql` or `async_graphql`.
-/// Add a product's here once its logic has moved out of the resolvers.
-const GRAPHQL_FREE: &[&str] = &["src/account", "src/finance", "src/household", "src/support"];
+/// Add a product's here once its logic has moved out of the resolvers, and its
+/// MCP tools' once they call it directly.
+const GRAPHQL_FREE: &[&str] = &[
+    "src/account",
+    "src/finance",
+    "src/household",
+    "src/mcp/finance",
+    "src/support",
+];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {

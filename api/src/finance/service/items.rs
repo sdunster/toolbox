@@ -2,12 +2,14 @@
 //! yet. What makes one valid is shared with the lines entered directly on a
 //! draft invoice ([`super::invoices`]).
 
+use std::collections::HashMap;
+
 use anyhow::{Result, anyhow};
 
 use super::projects::{check_project_filter, require_project_member};
 use super::{
-    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, encode_date_cursor, one, require_finance_instance,
-    split_date_cursor,
+    DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, distinct, encode_date_cursor, one, require_finance_instance,
+    split_date_cursor, visible,
 };
 use crate::access::{Actor, Writer};
 use crate::app::HasDb;
@@ -171,6 +173,23 @@ pub async fn delete(app: &(impl HasDb + Sync), who: Writer<'_>, id: &str) -> Res
         .into());
     }
     Ok(item.id)
+}
+
+/// Several billable items at once, by id, in one batch read: for showing the ones other
+/// rows point at. One that is missing or in an instance the caller isn't a
+/// member of is left out.
+pub async fn by_ids(
+    app: &(impl HasDb + Sync),
+    who: Actor<'_>,
+    ids: Vec<&str>,
+) -> Result<HashMap<String, db::BillableItem>> {
+    let user = who.require_user()?;
+    let ids = distinct(ids);
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = app.db().get_billable_items(&ids).await?;
+    Ok(visible(user, rows, |r| (&r.id, &r.instance_id)))
 }
 
 /// A finance instance's billable items, or one project's, newest date first.

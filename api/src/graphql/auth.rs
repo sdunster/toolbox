@@ -15,7 +15,8 @@ use crate::error::ApiError;
 /// calls a service.
 ///
 /// Never read-only: the one kind of connection that can be (MCP) checks each
-/// document before running it (`mcp::tool::allowed_read_only`).
+/// document before running it (`mcp::tool::allowed_read_only`), or runs none
+/// and makes its own [`Actor`] (`mcp::tool::ToolContext::actor`).
 pub(crate) fn actor<'a>(ctx: &'a Context<'_>) -> Actor<'a> {
     Actor::new(ctx.data_opt::<AuthInfo>(), false)
 }

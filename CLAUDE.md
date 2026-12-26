@@ -580,13 +580,13 @@ unit_price_cents / 100`) (`db::BillableItem::amount_cents`), so it can't drift f
     or one over 20 MB. The list is written conditioned on the value read (`CONFLICT` otherwise).
     Files are kept forever, like invoice PDFs: they back a tax claim.
   - **Categories are a fixed list in code** (`db::ExpenseCategory`/`ExpenseCategoryType`, labels in
-    `web/src/lib/expenses.ts`, the MCP tools' `EXPENSE_CATEGORIES`), not per-instance
+    `web/src/lib/expenses.ts`; the MCP tools list the `db` enum's), not per-instance
     configuration, so totals stay comparable. **They're organised around the ATO's Business and
     professional items schedule** (the sole trader's business schedule): every category reports
     under exactly one `db::TaxLabel` (`ExpenseCategory::tax_label`, `Expense.taxLabel`), a
     schedule line that is one kind of spending (cost of sales, rent, interest…) is one category,
     and only "All other expenses" is broken down further. The schedule line is derived, never
-    stored. Adding a category is an enum value in all four places _and_ its tax label in both
+    stored. Adding a category is an enum value in all three places _and_ its tax label in both
     mirrors; renaming or removing one needs `ExpenseCategory::parse` to keep reading the old
     string (as it does for the pre-split `rent_utilities`).
   - **A purchase stores its GST-inclusive `total_cents` plus an optional `gst_cents`** (the GST
@@ -1365,13 +1365,23 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
       `whoami` doesn't name the instances left out. **A limited connection also loses the
       superuser flag**: admin functions belong to no instance. Each id must be one of the caller's
       memberships at approval; an instance since left just isn't there to keep.
-    - **Read-only: decided from the GraphQL document, not from a tool's annotations**
-      (`mcp::tool::allowed_read_only`, checked in `ToolContext::run`). A query runs; a mutation
-      runs only if every root field is in `READ_ONLY_MUTATIONS` — the three `download*` mutations
-      that hand back a link to an existing document. So a new tool is covered without a flag; a
-      new mutation that only reads needs adding to that list. `tools/list` hides the tools not
-      annotated `readOnlyHint` from a read-only connection, as a courtesy only — keep that
-      annotation honest on new tools, but the document check is the enforcement.
+    - **Read-only: enforced where a tool gets to write, never by what `tools/list` shows.** There
+      are two ways, one per kind of tool (see the MCP entry below), and neither needs a flag:
+      - **A tool that calls a service** (finance) gets the connection's real read-only flag in its
+        `Actor` (`ToolContext::actor`). Declared with `Tool::write`, it is handed a `Writer`, and a
+        read-only connection is refused getting one before the tool runs; declared with
+        `Tool::read`, it has only an `Actor`, which no service that writes accepts — and that is
+        what annotates it `readOnlyHint`, so the two can't disagree. The PDF and workbook links
+        are `Tool::read`. `tests/mcp_finance_access_dynamodb_local.rs` goes through every tool.
+      - **A tool that runs a GraphQL document** (everything else) is judged by the document
+        (`mcp::tool::allowed_read_only`, checked in `ToolContext::run`). A query runs; a mutation
+        runs only if every root field is in `READ_ONLY_MUTATIONS` — the `download*` mutation that
+        hands back a link to a rendering. A new mutation that only reads needs adding there. Its
+        `readOnlyHint` is typed by hand: keep it honest.
+
+      `tools/list` hides the tools not annotated `readOnlyHint` from a read-only connection, as a
+      courtesy only.
+
     - `whoami` reports both (`access.readOnly`, `access.instances` = `ALL`/`LIMITED`), and
       Settings → "Connected AI apps" shows each grant's limits (`OAuthGrant.instanceIds`/
       `readOnly`).
@@ -1384,25 +1394,38 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
     fails with the _same_ "not found" as a nonexistent id, so ids can't be probed. Token hashes and
     the client id are never exposed — the redirect host is what identifies a client to a viewer.
 
-- **MCP interface (`api/src/mcp/`): `POST /mcp`, stateless JSON-RPC, tools that only ever run GraphQL.**
+- **MCP interface (`api/src/mcp/`): `POST /mcp`, stateless JSON-RPC, tools that act as their caller.**
   A hand-rolled Streamable-HTTP dispatcher (no `rmcp`: its session machinery has to be switched off
   to suit Lambda, and our bearer check is an async DB call that must precede its dispatch anyway).
   Auth is `oauth::verify_access_token` only (`mtoa_`, audience `<api base>/mcp`); a missing or bad
-  token gets a 401 with the RFC 9728 `WWW-Authenticate` challenge. **No tool touches the database.**
-  Each runs a fixed GraphQL document through `mcp::tool::ToolContext::run` with the caller's own
-  `AuthInfo`, so every existing guard applies unchanged — including the superuser boundary: a
-  superuser without a membership sees no instance, ticket or invoice through MCP either. A tool can
-  narrow what its caller could do over GraphQL, never widen it. A family of tools is one module
-  exposing `catalogue()` and `dispatch()`; register it in `mcp::tool_catalogue`/`dispatch_tool`.
+  token gets a 401 with the RFC 9728 `WWW-Authenticate` challenge. **No tool touches the database**, and
+  none authorises anyone itself: it passes on the caller's own `AuthInfo`, so what a tool may do is
+  what its caller may do on the site — including the superuser boundary: a superuser without a
+  membership sees no instance, ticket or invoice through MCP either. There are two kinds of tool,
+  both registered in `mcp::tool_catalogue`/`dispatch_tool`:
+  - **Finance (`mcp/finance/`, a module per topic) calls `finance::service` directly** and names
+    nothing of GraphQL (`src/layering.rs` fails otherwise). A tool is a `typed::Tool` in its
+    topic's `tools()`, `Tool::read` or `Tool::write` (see "Read-only" above); an async function
+    `(app, Actor or Writer, args) -> Result<Value>`; and a struct of arguments declared with
+    `tool_args!` (`mcp/args.rs`), from which both its `inputSchema` and the reading of a call come,
+    so they can't disagree. What a value may be is still the service's to check. Enum values come
+    from the `db` enums (`choices!`). Rows others point at are read together (`linked.rs`, the
+    services' `by_ids`): no read per row. **A new finance tool goes there**, with a line in
+    `tests/mcp_finance_access_dynamodb_local.rs` saying how to call it (that test fails until it
+    has one). The service must exist first: a tool holds no rules.
+  - **Tickets, `whoami` and household run a fixed GraphQL document** through
+    `mcp::tool::ToolContext::run`, so every guard applies unchanged. Such a family is one module
+    exposing `catalogue()` and `dispatch()`. They are to move to the first kind.
+
   The ticket tools (`mcp/tickets.rs`) send customer mail exactly as the same GraphQL mutation does —
   see the "Outbound mail" rule above — and say so in their descriptions (`reply_to_ticket` always,
   `set_ticket_status` on a close or reopen). Attachments are deliberately not exposed.
-  The finance tools (`mcp/finance.rs`) are refused for a support instance by the resolvers'
-  own kind check; only `send_invoice`/`send_credit_note` send email, and say so in capitals.
+  The finance tools are refused for a support instance by the services' own kind check; only
+  `send_invoice`/`send_credit_note` send email, and say so in capitals.
   Receipts are two tools around an upload the agent makes itself:
-  `create_expense_receipt_upload` returns the 15-minute presigned PUT (`createExpenseReceiptUpload`)
-  and `attach_expense_receipt` attaches the key; both accept only `RECEIPT_CONTENT_TYPES` (PDF and
-  common image types), and attaching keeps every existing check. Detaching stays in the web app.
+  `create_expense_receipt_upload` returns the 15-minute presigned PUT and
+  `attach_expense_receipt` attaches the key; both accept only a `ReceiptType` (PDF and common
+  image types), and attaching keeps every existing check. Detaching stays in the web app.
   `finalize_invoice` and `issue_credit_note` are strictly irreversible, so their descriptions say
   so, they are annotated destructive, and they require an explicit date (no default); the
   owner-level `updateFinanceSettings`/`setNextInvoiceNumber`/`setNextCreditNoteNumber`/

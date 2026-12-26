@@ -11,22 +11,27 @@
 //! through `http::request::Parts` extensions, while our bearer check is itself
 //! an async DB-backed call that has to run *before* rmcp's dispatch anyway; and
 //! bridging one `tower::Service` to both poem and `lambda_http` is two fresh
-//! pieces of glue. For tools that each run one fixed GraphQL document, a
+//! pieces of glue. For tools that are each one call and its result, a
 //! dispatcher shaped like the OAuth endpoints ([`crate::oauth_http`]'s
 //! `HttpReply`) is less code and runs identically under poem and `lambda_http`.
 //!
 //! **Layout.** This module is the protocol (auth, JSON-RPC, the tool registry);
-//! [`tool`] holds the shared plumbing every tool uses to run GraphQL as its
-//! caller; each family of tools is its own module exposing `catalogue()` (its
-//! `tools/list` entries) and `dispatch()` (`None` for a name that isn't its own).
-//! Adding a family is one module plus one line in each of [`tool_catalogue`] and
-//! [`dispatch_tool`].
+//! each family of tools is its own module, registered in [`tool_catalogue`] and
+//! [`dispatch_tool`]. There are two kinds:
+//!
+//!   - [`finance`] calls its product's service directly: a `tools()` list of
+//!     [`typed::Tool`]s, each with its arguments declared as a struct
+//!     ([`args`]), and nothing of GraphQL;
+//!   - the others run a fixed GraphQL document as their caller ([`tool`]), and
+//!     expose `catalogue()` (their `tools/list` entries) and `dispatch()`
+//!     (`None` for a name that isn't their own).
 //!
 //! **Auth.** Only an OAuth `mtoa_` access token audience-bound to `<api
 //! base>/mcp` is accepted here — see [`oauth::verify_access_token`]. Missing or
 //! invalid tokens get a 401 carrying `WWW-Authenticate` pointing at the
 //! protected-resource metadata (RFC 9728), per the MCP authorization spec.
 
+pub mod args;
 pub mod finance;
 pub mod household;
 pub mod household_portfolio;
@@ -35,6 +40,7 @@ pub mod household_purchase;
 pub mod household_receipts;
 pub mod tickets;
 pub mod tool;
+pub mod typed;
 pub mod whoami;
 
 use std::sync::Arc;
@@ -51,6 +57,7 @@ use crate::oauth_http::HttpReply;
 use crate::telemetry::RequestTelemetry;
 
 use self::tool::{ToolContext, ToolOutcome};
+use self::typed::ToolApp;
 
 /// MCP protocol versions we can speak, newest first. [`negotiate_protocol_version`]
 /// echoes the client's choice when it's in this list, else falls back to
@@ -159,10 +166,10 @@ const INSTRUCTIONS: &str = "Toolbox is a multi-tenant support-ticket and finance
 /// Every tool's `tools/list` entry. Built fresh per request (cheap `json!`
 /// values) rather than cached — `tools/list` is not a hot path, and this keeps
 /// each schema next to the tool it describes.
-fn tool_catalogue() -> Vec<Value> {
+fn tool_catalogue<A: ToolApp>() -> Vec<Value> {
     let mut tools = whoami::catalogue();
     tools.extend(tickets::catalogue());
-    tools.extend(finance::catalogue());
+    tools.extend(typed::catalogue(&finance::tools::<A>()));
     tools.extend(household::catalogue());
     tools.extend(household_receipts::catalogue());
     tools.extend(household_provisional::catalogue());
@@ -173,10 +180,11 @@ fn tool_catalogue() -> Vec<Value> {
 
 /// What `tools/list` shows a connection. A read-only one is shown only the
 /// tools annotated `readOnlyHint` — a courtesy, so a client doesn't plan around
-/// tools that will refuse; the limit itself is enforced in
-/// [`tool::ToolContext::run`], whatever is listed or called.
-fn tools_for(read_only: bool) -> Vec<Value> {
-    let mut tools = tool_catalogue();
+/// tools that will refuse; the limit itself is enforced where a tool runs
+/// ([`typed::Tool::write`], [`tool::ToolContext::run`]), whatever is listed or
+/// called.
+fn tools_for<A: ToolApp>(read_only: bool) -> Vec<Value> {
+    let mut tools = tool_catalogue::<A>();
     if read_only {
         tools.retain(|t| t["annotations"]["readOnlyHint"] == json!(true));
     }
@@ -193,7 +201,9 @@ where
     if let Some(outcome) = tickets::dispatch(ctx, name, arguments).await {
         return outcome;
     }
-    if let Some(outcome) = finance::dispatch(ctx, name, arguments).await {
+    let finance = finance::tools();
+    if let Some(outcome) = typed::dispatch(finance, &**ctx.app, ctx.actor(), name, arguments).await
+    {
         return outcome;
     }
     if let Some(outcome) = household::dispatch(ctx, name, arguments).await {
@@ -348,7 +358,7 @@ where
         "ping" => ("mcp:ping".to_string(), rpc_result(id, json!({}))),
         "tools/list" => (
             "mcp:tools/list".to_string(),
-            rpc_result(id, json!({ "tools": tools_for(read_only) })),
+            rpc_result(id, json!({ "tools": tools_for::<A>(read_only) })),
         ),
         "tools/call" => {
             let tool_name = params
@@ -370,7 +380,7 @@ where
             };
             let outcome = dispatch_tool(&ctx, &tool_name, &arguments).await;
             // Only known tool names reach telemetry: the name is client-supplied.
-            let known = tool_catalogue()
+            let known = tool_catalogue::<A>()
                 .iter()
                 .any(|t| t["name"].as_str() == Some(tool_name.as_str()));
             let label = if known { tool_name.as_str() } else { "unknown" };

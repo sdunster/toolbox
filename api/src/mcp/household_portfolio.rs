@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 
-use super::finance::{rename, string_arg, wrap};
-use super::tool::{ToolContext, ToolOutcome, missing_argument};
+use super::tool::{ToolContext, ToolOutcome, missing_argument, rename, string_arg};
+use super::typed::wrap;
 
 const FIGURES: &str = "costBaseCents investedCents boughtCents marketValueCents unrealisedCents \
     unrealisedTaxableCents realisedCents incomeCents totalReturnCents totalReturnBps";

@@ -17,10 +17,11 @@ use chrono::NaiveDate;
 use crate::db;
 
 /// Which date makes a sale count in a period.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Basis {
     /// When the money arrives: each payment's date, with its GST share
     /// apportioned from the invoice it pays.
+    #[default]
     Cash,
     /// When the invoice (or credit note) is issued.
     Accrual,

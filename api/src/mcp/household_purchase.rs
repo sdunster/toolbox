@@ -28,12 +28,12 @@ use serde_json::{Value, json};
 
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 
-use super::finance::{string_arg, wrap};
 use super::household::{TXN_BRIEF_FIELDS, enrichment_props, verbose_prop, written_txn_fields};
 use super::household_receipts::{
     DETAIL_ARGS, RECEIPT_FIELDS, detail_props, items_input_schema, items_with_kind, receipt_schema,
 };
-use super::tool::{ToolContext, ToolOutcome, missing_argument};
+use super::tool::{ToolContext, ToolOutcome, missing_argument, string_arg};
+use super::typed::wrap;
 
 pub fn catalogue() -> Vec<Value> {
     let mut enrichment = enrichment_props();
