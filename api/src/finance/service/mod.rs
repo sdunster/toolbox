@@ -75,7 +75,7 @@ fn visible<T>(
         .collect()
 }
 
-/// `ids` without repeats: a batch read refuses the same key twice.
+/// `ids` without repeats.
 fn distinct(ids: Vec<&str>) -> Vec<&str> {
     ids.into_iter()
         .collect::<BTreeSet<_>>()

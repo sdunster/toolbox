@@ -288,6 +288,9 @@ impl db::AccountStore for Handler {
     }
 
     async fn get_instance_id_by_slug(&self, slug: &str) -> db::Result<Option<String>> {
+        if slug.is_empty() {
+            return Ok(None); // DynamoDB refuses an empty key.
+        }
         let resp = self
             .client
             .query()

@@ -32,7 +32,7 @@ use aws_sdk_dynamodb::types::{
 };
 use aws_sdk_dynamodb::{Client, types::AttributeValue};
 use nanoid::nanoid;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const NANOID_ALPHABET: [char; 62] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I',
@@ -561,24 +561,66 @@ impl Handler {
     }
 
     /// Batch-fetch rows by id, positionally aligned with `ids` (a `None` names
-    /// exactly which requested id is missing).
-    ///
+    /// exactly which requested id is missing). An id given twice is answered
+    /// twice, and an empty one is missing.
+    pub async fn get_records<R, T>(&self, name: &str, ids: &[T]) -> db::Result<Vec<Option<R>>>
+    where
+        T: AsRef<str> + Sync,
+        R: HasID + Clone + 'static,
+        Item: TryInto<R, Error = HydrationError>,
+    {
+        self.batch_get(&format!("batch_get {name}"), name, ids, false)
+            .await
+    }
+
+    /// [`Self::get_records`], with `ConsistentRead` set on every
+    /// `BatchGetItem` chunk — the "Consistent BatchGetItem variant" invoices
+    /// need (see `db::FinanceStore::get_billable_items_consistent`'s doc
+    /// comment).
+    pub async fn get_records_consistent<R, T>(
+        &self,
+        name: &str,
+        ids: &[T],
+    ) -> db::Result<Vec<Option<R>>>
+    where
+        T: AsRef<str> + Sync,
+        R: HasID + Clone + 'static,
+        Item: TryInto<R, Error = HydrationError>,
+    {
+        self.batch_get(&format!("batch_get_consistent {name}"), name, ids, true)
+            .await
+    }
+
     /// Chunks into groups of 100 (DynamoDB's `BatchGetItem` limit) and retries
     /// `UnprocessedKeys` with backoff — DynamoDB is allowed to return fewer items
     /// than requested (under throttling, or when a response would exceed 16MB) and
     /// defers the rest there; skipping the retry would make an existing row look
     /// like it doesn't exist.
-    pub async fn get_records<R, T>(&self, name: &str, ids: &[T]) -> db::Result<Vec<Option<R>>>
+    ///
+    /// DynamoDB refuses a whole request that has the same key twice or an empty
+    /// one, so neither is sent.
+    async fn batch_get<R, T>(
+        &self,
+        op: &str,
+        name: &str,
+        ids: &[T],
+        consistent: bool,
+    ) -> db::Result<Vec<Option<R>>>
     where
         T: AsRef<str> + Sync,
-        R: HasID + 'static,
+        R: HasID + Clone + 'static,
         Item: TryInto<R, Error = HydrationError>,
     {
-        let ids = ids.iter().map(|id| id.as_ref()).collect::<Vec<&str>>();
         let table_name = self.table_name(name);
         let mut results: HashMap<String, R> = HashMap::new();
+        let mut seen = HashSet::new();
+        let wanted: Vec<&str> = ids
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|id| !id.is_empty() && seen.insert(*id))
+            .collect();
 
-        for chunk in ids.chunks(100) {
+        for chunk in wanted.chunks(100) {
             let mut pending: Vec<HashMap<String, AttributeValue>> = chunk
                 .iter()
                 .map(|id| HashMap::from([("id".to_string(), AttributeValue::S(id.to_string()))]))
@@ -596,6 +638,7 @@ impl Handler {
                         table_name.clone(),
                         KeysAndAttributes::builder()
                             .set_keys(Some(pending.clone()))
+                            .consistent_read(consistent)
                             .build()
                             .map_err(|e| db::Error::Infrastructure(e.to_string()))?,
                     )
@@ -604,11 +647,7 @@ impl Handler {
                     .await
                     .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
 
-                batch_record_capacity(
-                    &format!("batch_get {name}"),
-                    resp.consumed_capacity(),
-                    CapKind::Read,
-                );
+                batch_record_capacity(op, resp.consumed_capacity(), CapKind::Read);
                 if let Some(mut responses) = resp.responses
                     && let Some(items) = responses.remove(&table_name)
                 {
@@ -626,6 +665,7 @@ impl Handler {
                     table = %table_name,
                     unprocessed = pending.len(),
                     attempt,
+                    consistent,
                     "batch_get returned unprocessed keys; retrying"
                 );
             }
@@ -634,103 +674,15 @@ impl Handler {
                 // Returning `None` for these would be indistinguishable from the
                 // rows not existing, so fail loudly instead.
                 return Err(db::Error::Infrastructure(format!(
-                    "batch_get {table_name}: {} key(s) still unprocessed after {BATCH_GET_MAX_ATTEMPTS} attempts",
+                    "{op}: {} key(s) still unprocessed after {BATCH_GET_MAX_ATTEMPTS} attempts",
                     pending.len(),
                 )));
             }
         }
 
         Ok(ids
-            .clone()
-            .into_iter()
-            .map(|id| results.remove(id))
-            .collect())
-    }
-
-    /// [`Self::get_records`], with `ConsistentRead` set on every
-    /// `BatchGetItem` chunk — the "Consistent BatchGetItem variant" invoices
-    /// need (see `db::FinanceStore::get_billable_items_consistent`'s doc
-    /// comment). Same chunking/retry behaviour, just not eventually
-    /// consistent.
-    pub async fn get_records_consistent<R, T>(
-        &self,
-        name: &str,
-        ids: &[T],
-    ) -> db::Result<Vec<Option<R>>>
-    where
-        T: AsRef<str> + Sync,
-        R: HasID + 'static,
-        Item: TryInto<R, Error = HydrationError>,
-    {
-        let ids = ids.iter().map(|id| id.as_ref()).collect::<Vec<&str>>();
-        let table_name = self.table_name(name);
-        let mut results: HashMap<String, R> = HashMap::new();
-
-        for chunk in ids.chunks(100) {
-            let mut pending: Vec<HashMap<String, AttributeValue>> = chunk
-                .iter()
-                .map(|id| HashMap::from([("id".to_string(), AttributeValue::S(id.to_string()))]))
-                .collect();
-
-            for attempt in 1..=BATCH_GET_MAX_ATTEMPTS {
-                if attempt > 1 {
-                    tokio::time::sleep(batch_get_backoff(attempt - 1)).await;
-                }
-
-                let resp = self
-                    .client
-                    .batch_get_item()
-                    .request_items(
-                        table_name.clone(),
-                        KeysAndAttributes::builder()
-                            .set_keys(Some(pending.clone()))
-                            .consistent_read(true)
-                            .build()
-                            .map_err(|e| db::Error::Infrastructure(e.to_string()))?,
-                    )
-                    .return_consumed_capacity(ReturnConsumedCapacity::Total)
-                    .send()
-                    .await
-                    .map_err(|e| db::Error::Infrastructure(sdk_err_msg(e)))?;
-
-                batch_record_capacity(
-                    &format!("batch_get_consistent {name}"),
-                    resp.consumed_capacity(),
-                    CapKind::Read,
-                );
-                if let Some(mut responses) = resp.responses
-                    && let Some(items) = responses.remove(&table_name)
-                {
-                    for item in items {
-                        let rec: R = hydrate_item(item)?;
-                        results.insert(rec.id().to_string(), rec);
-                    }
-                }
-
-                pending = unprocessed_keys_for(&table_name, resp.unprocessed_keys);
-                if pending.is_empty() {
-                    break;
-                }
-                tracing::warn!(
-                    table = %table_name,
-                    unprocessed = pending.len(),
-                    attempt,
-                    "consistent batch_get returned unprocessed keys; retrying"
-                );
-            }
-
-            if !pending.is_empty() {
-                return Err(db::Error::Infrastructure(format!(
-                    "batch_get_consistent {table_name}: {} key(s) still unprocessed after {BATCH_GET_MAX_ATTEMPTS} attempts",
-                    pending.len(),
-                )));
-            }
-        }
-
-        Ok(ids
-            .clone()
-            .into_iter()
-            .map(|id| results.remove(id))
+            .iter()
+            .map(|id| results.get(id.as_ref()).cloned())
             .collect())
     }
 
@@ -749,6 +701,9 @@ impl Handler {
     where
         Item: TryInto<R, Error = HydrationError>,
     {
+        if id.is_empty() {
+            return Ok(None); // DynamoDB refuses an empty key.
+        }
         let resp = self
             .client
             .get_item()
@@ -952,10 +907,15 @@ where
 /// The loop breaks only when DynamoDB reports no continuation key. With a
 /// `FilterExpression` a page can come back with zero items and still have more to
 /// read, so breaking on an empty item list would silently truncate.
+///
+/// The rows of an empty id are none, as DynamoDB refuses an empty key.
 pub async fn query_all_items(
     op: &'static str,
     build: impl Fn() -> QueryFluentBuilder,
 ) -> db::Result<Vec<HashMap<String, AttributeValue>>> {
+    if partition_is_empty(&build()) {
+        return Ok(vec![]);
+    }
     let mut items: Vec<HashMap<String, AttributeValue>> = Vec::new();
     let mut exclusive_start_key: Option<HashMap<String, AttributeValue>> = None;
 
@@ -977,6 +937,19 @@ pub async fn query_all_items(
             return Ok(items);
         }
     }
+}
+
+/// Whether a query's partition key is an empty string. Every key condition here
+/// starts with it: `instance_id = :instance_id AND …`.
+fn partition_is_empty(query: &QueryFluentBuilder) -> bool {
+    let input = query.as_input();
+    let condition = input.get_key_condition_expression().as_deref();
+    let placeholder = condition.and_then(|c| c.split_whitespace().nth(2));
+    let values = input.get_expression_attribute_values().as_ref();
+    placeholder
+        .and_then(|p| values?.get(p))
+        .and_then(|v| v.as_s().ok())
+        .is_some_and(String::is_empty)
 }
 
 /// [`query_all_items`], hydrated into typed records.
