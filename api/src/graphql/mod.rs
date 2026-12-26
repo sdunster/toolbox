@@ -2,11 +2,16 @@
 //! per-request DataLoader, and the always-on extension that classifies every
 //! resolver error into a machine-readable `extensions.code`.
 //!
-//! `QueryRoot<A>` and `MutationRoot<A>` (in `query.rs`/`mutations.rs`) are generic
-//! over the `App` type, mirroring seslogin: each resolver either reaches the app
-//! through `ctx.data_unchecked::<Arc<A>>()` (`QueryRoot`, which holds no field of
-//! its own) or through a stored `app: Arc<A>` field (`MutationRoot`, matching
-//! seslogin's `self.app.db()` idiom). `A` is fixed to a concrete `MyApp<H, M>` at
+//! Each product has a directory (`account`, `finance`, `household`, `support`) with
+//! a file per module of its `service`, holding that topic's types, queries and
+//! mutations; `roots` merges them into `QueryRoot<A>` and `MutationRoot<A>`. A
+//! product's directory names no other product's, beside the few references
+//! `src/layering.rs` lists. What several products share is a file here.
+//!
+//! Everything is generic over the `App` type, mirroring seslogin: each resolver
+//! either reaches the app through `ctx.data_unchecked::<Arc<A>>()` (a query, whose
+//! object holds no field of its own) or through a stored `app: Arc<A>` field (a
+//! mutation, matching seslogin's `self.app.db()` idiom). `A` is fixed to a concrete `MyApp<H, M>` at
 //! the two places a schema actually gets built: `build_schema` below, and the
 //! Lambda handler's `GraphQlSchema<H, M>` alias.
 
@@ -22,52 +27,22 @@ use crate::auth::AuthInfo;
 use crate::request_metrics;
 use crate::telemetry::{self, OperationKind};
 
+pub mod account;
 pub mod auth;
+pub mod convert;
 pub mod dataloader;
 pub mod error;
 pub mod finance;
 pub mod household;
-pub mod household_portfolio;
-pub mod household_provisional;
-pub mod household_receipts;
-pub mod mutations;
+pub mod instance;
 pub mod pagination;
-pub mod query;
+pub mod roots;
+pub mod support;
+pub mod upload;
 
-pub use mutations::MutationRoot;
-pub use query::{OAuthAuthorizationRequest, OAuthGrant, PasskeyInfo, QueryRoot, User};
+pub use roots::{MutationRoot, QueryRoot};
 
 use self::dataloader::DatabaseLoader;
-
-/// DataLoader keys. `Ticket.assignee`/`Ticket.instance` are the first fields
-/// that need batching — a page of tickets resolving both per-node would
-/// otherwise N+1 on `user`/`instance` `GetItem`s. Named/shaped exactly like
-/// seslogin's `graphql/mod.rs` (`UserId(pub ID)`, etc.) — see
-/// `graphql::dataloader`'s module doc.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct UserId(pub async_graphql::ID);
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct InstanceId(pub async_graphql::ID);
-
-/// `BillableItem.project` — a page of items resolves its project per node.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ProjectId(pub async_graphql::ID);
-
-/// `Project.client` — a project list resolves its client per row.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ClientId(pub async_graphql::ID);
-
-/// `BillableItem.status`/`BillableItem.invoice` — telling `DRAFT` from
-/// `INVOICED` (and resolving `invoice` itself) needs the invoice's current
-/// `status`, batched the same way.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct InvoiceId(pub async_graphql::ID);
-
-/// `TicketMessage.deliveries` — every message in a thread reads the same
-/// ticket's `message_delivery` rows, so they're loaded once per ticket.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TicketDeliveriesKey(pub async_graphql::ID);
 
 /// Client IP for the current request, threaded from the HTTP layer so resolvers
 /// (e.g. a future Turnstile verification) can forward it to external services.
@@ -195,15 +170,11 @@ pub fn build_schema<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sy
     app: Arc<A>,
     webauthn: Arc<webauthn_rs::prelude::Webauthn>,
 ) -> ToolboxSchema<A> {
-    Schema::build(
-        QueryRoot::new(),
-        MutationRoot { app: app.clone() },
-        EmptySubscription,
-    )
-    .data(app)
-    .data(webauthn)
-    .extension(RequestMetricsExt)
-    .finish()
+    Schema::build(QueryRoot::new(), MutationRoot::new(&app), EmptySubscription)
+        .data(app)
+        .data(webauthn)
+        .extension(RequestMetricsExt)
+        .finish()
 }
 
 pub fn get_dataloader<A: App + HasDb + Send + Sync + 'static>(

@@ -39,6 +39,14 @@ local setup, and `SCHEMA.md` for the data model.
   is signing in, passkeys, connected apps, users, instances and members. One that could extend a
   connected app's own reach (approving or changing a grant, registering a passkey) also needs the
   user's own session (`account::service::own_session`).
+- **A new GraphQL field goes in `api/src/graphql/{product}/`, in the file named after the
+  `service` module it calls**, on that file's `…Query` or `…Mutation` object. `{product}/mod.rs`
+  merges a product's files and `graphql/roots.rs` the products (`MergedObject`), so a new file's
+  object is added to the product's; the merging is invisible in the schema, where every field is
+  on `QueryRoot`/`MutationRoot`. A field of `Instance` goes in `graphql/instance.rs`, the one type
+  that joins the products. A product's directory names no other product's, beside the few listed
+  in `src/layering.rs`; what they share is a file of `graphql/` itself. Don't put a doc comment on
+  a merged object: it would become the root's description in the schema.
 - **Worker jobs: one queue, one worker (`api/src/queue.rs`, `bin/worker`).** The worker Lambda
   (`toolbox-worker`, formerly the inbound-mail Lambda) does everything in the background. It
   consumes one SQS queue (`toolbox-worker`) carrying two kinds of message: inbound mail (SNS
@@ -835,8 +843,7 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     in the repo — tests use synthetic fixtures.
   - The pure rules live in `household/`, the operations in `household/service/` (which
     authorise the caller, load the rows, call the rules and write), and
-    `graphql/household.rs` and `graphql/household_*.rs` have only the GraphQL types and
-    their conversions, so `query.rs`/`mutations.rs` stay thin wrappers.
+    `graphql/household/` has only the GraphQL types, their conversions and thin resolvers.
   - **FX rates (`household/fx.rs`, `{prefix}_household_fx_rate`): AUD/USD only, per instance,
     from the RBA.** Some accounts are USD while reporting is AUD, so a household instance holds
     historical daily rates, loaded deterministically from the Reserve Bank's table F11.1 CSV
@@ -1435,15 +1442,16 @@ HttpReply` — and wired into both `server.rs` (poem) and `bin/lambda/handler.rs
   Every tool's description must say plainly if it sends customer email. `whoami` (memberships with
   role and instance kind) is the first tool; call it first to learn which instances apply.
 
-- **`api/.cargo/config.toml` raises `RUST_MIN_STACK` to 16 MiB for `cargo test`/`cargo run`.**
-  Debug builds only: async-graphql's `#[Object]` puts every mutation in one
-  `MutationRoot::resolve_field` poll frame, and unoptimised code gives each match arm its own
-  stack slots (~1.2 MB at 70 mutations, ~17 KB more per mutation). On the default 2 MB stack the
-  `*_dynamodb_local` tests aborted with "has overflowed its stack". Release builds (the Lambdas)
-  are fine. The `*_dynamodb_local` tests skip in `_check-api.yml` (no database), so
+- **`api/.cargo/config.toml` raises `RUST_MIN_STACK` to 8 MiB for `cargo test`/`cargo run`.**
+  Debug builds only: unoptimised code gives each arm of an async-graphql `resolve_field` its own
+  stack slots, so one poll frame holds all of an object's resolvers. The roots are merged from an
+  object per topic, which keeps those frames small, but the deepest calls (the household MCP
+  tools) still overflow the default 2 MB with "has overflowed its stack". Measured on an arm64
+  Mac: the full suite aborts at 2.25 MiB and passes at 2.5; the rest is headroom for other platforms. Release builds (the Lambdas) don't
+  need it. The `*_dynamodb_local` tests skip in `_check-api.yml` (no database), so
   `_check-local.yml` runs them against DynamoDB Local on every `api/**` change. If they ever
-  overflow 16 MiB, box the resolver bodies (`Box::pin(async move { … }).await`) rather than
-  raising the limit again.
+  overflow 8 MiB, split the topic object that grew, or box its resolver bodies
+  (`Box::pin(async move { … }).await`), rather than raising the limit again.
 
 - **Tests that touch environment variables must serialize on a `tokio::sync::Mutex` held across
   every `.await`.** The process environment is global and tests run in parallel, so a test that

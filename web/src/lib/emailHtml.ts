@@ -1,8 +1,8 @@
 import { strFromU8, unzipSync } from "fflate";
 
 /**
- * Image types an HTML broadcast can host — mirrors `BROADCAST_ASSET_TYPES`
- * in the API's `graphql/mutations.rs`, which is the authority.
+ * Image types an HTML broadcast can host — mirrors `ASSET_TYPES` in
+ * the API's `support/service/broadcasts.rs`, which is the authority.
  */
 const IMAGE_TYPES: Record<string, string> = {
   png: "image/png",

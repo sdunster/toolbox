@@ -4,9 +4,9 @@
 //! `UserId`/`InstanceId`, needed because a page of tickets resolves
 //! `Ticket.assignee`/`Ticket.instance` once per node. Follows seslogin's
 //! `graphql/dataloader.rs` shape exactly: a small `XId(pub ID)` newtype per
-//! entity (defined in `graphql::mod`), and a `load` that calls
-//! `self.app.db().get_xs(...)` and zips the results back onto the requested
-//! keys. [`get_dataloader`](super::get_dataloader) wires one of these into the
+//! entity, and a `load` that calls `self.app.db().get_xs(...)` and zips the
+//! results back onto the requested keys. A key only one product loads by is in its
+//! `loaders.rs`; the two every product uses are here. [`get_dataloader`](super::get_dataloader) wires one of these into the
 //! request context per request.
 
 use std::collections::HashMap;
@@ -14,16 +14,25 @@ use std::iter::zip;
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use async_graphql::ID;
 use async_graphql::dataloader::Loader;
 
 use crate::app::{App, HasDb};
 use crate::db;
 use crate::db::prelude::*;
 
-use super::{ClientId, InstanceId, InvoiceId, ProjectId, TicketDeliveriesKey, UserId};
+/// DataLoader keys. `Ticket.assignee`/`Ticket.instance` are the first fields
+/// that need batching — a page of tickets resolving both per-node would
+/// otherwise N+1 on `user`/`instance` `GetItem`s. Named/shaped exactly like
+/// seslogin's `graphql/mod.rs` (`UserId(pub ID)`, etc.) — see this module's doc.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UserId(pub ID);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InstanceId(pub ID);
 
 pub struct DatabaseLoader<A: App + HasDb + Send + Sync> {
-    app: Arc<A>,
+    pub(super) app: Arc<A>,
 }
 
 impl<A: App + HasDb + Send + Sync> DatabaseLoader<A> {
@@ -75,100 +84,6 @@ impl<A: App + HasDb + Send + Sync + 'static> Loader<InstanceId> for DatabaseLoad
         let map = zip(keys.iter().cloned(), recs)
             .filter_map(|(key, rec)| rec.map(|r| (key, r)))
             .collect();
-        Ok(map)
-    }
-}
-
-impl<A: App + HasDb + Send + Sync + 'static> Loader<ProjectId> for DatabaseLoader<A> {
-    type Value = db::Project;
-    type Error = Arc<anyhow::Error>;
-
-    async fn load(
-        &self,
-        keys: &[ProjectId],
-    ) -> std::result::Result<HashMap<ProjectId, db::Project>, Arc<anyhow::Error>> {
-        let str_keys = keys.iter().map(|k| k.0.as_str()).collect::<Vec<&str>>();
-        let recs = self
-            .app
-            .db()
-            .get_projects(&str_keys)
-            .await
-            .map_err(|e| Arc::new(anyhow!("DB error: {:?}", e)))?;
-        let map = zip(keys.iter().cloned(), recs)
-            .filter_map(|(key, rec)| rec.map(|r| (key, r)))
-            .collect();
-        Ok(map)
-    }
-}
-
-impl<A: App + HasDb + Send + Sync + 'static> Loader<ClientId> for DatabaseLoader<A> {
-    type Value = db::Client;
-    type Error = Arc<anyhow::Error>;
-
-    async fn load(
-        &self,
-        keys: &[ClientId],
-    ) -> std::result::Result<HashMap<ClientId, db::Client>, Arc<anyhow::Error>> {
-        let str_keys = keys.iter().map(|k| k.0.as_str()).collect::<Vec<&str>>();
-        let recs = self
-            .app
-            .db()
-            .get_clients(&str_keys)
-            .await
-            .map_err(|e| Arc::new(anyhow!("DB error: {:?}", e)))?;
-        let map = zip(keys.iter().cloned(), recs)
-            .filter_map(|(key, rec)| rec.map(|r| (key, r)))
-            .collect();
-        Ok(map)
-    }
-}
-
-impl<A: App + HasDb + Send + Sync + 'static> Loader<InvoiceId> for DatabaseLoader<A> {
-    type Value = db::Invoice;
-    type Error = Arc<anyhow::Error>;
-
-    async fn load(
-        &self,
-        keys: &[InvoiceId],
-    ) -> std::result::Result<HashMap<InvoiceId, db::Invoice>, Arc<anyhow::Error>> {
-        let str_keys = keys.iter().map(|k| k.0.as_str()).collect::<Vec<&str>>();
-        let recs = self
-            .app
-            .db()
-            .get_invoices(&str_keys)
-            .await
-            .map_err(|e| Arc::new(anyhow!("DB error: {:?}", e)))?;
-        let map = zip(keys.iter().cloned(), recs)
-            .filter_map(|(key, rec)| rec.map(|r| (key, r)))
-            .collect();
-        Ok(map)
-    }
-}
-
-/// Every `message_delivery` row (delivery and engagement) of each requested ticket (one
-/// `ticket_id-index` query per ticket — in practice one per request, since a
-/// thread view shows one ticket). A ticket with none maps to an empty list.
-impl<A: App + HasDb + Send + Sync + 'static> Loader<TicketDeliveriesKey> for DatabaseLoader<A> {
-    type Value = Vec<db::MessageDeliveryRow>;
-    type Error = Arc<anyhow::Error>;
-
-    async fn load(
-        &self,
-        keys: &[TicketDeliveriesKey],
-    ) -> std::result::Result<
-        HashMap<TicketDeliveriesKey, Vec<db::MessageDeliveryRow>>,
-        Arc<anyhow::Error>,
-    > {
-        let mut map = HashMap::new();
-        for key in keys {
-            let rows = self
-                .app
-                .db()
-                .list_message_deliveries(key.0.as_str())
-                .await
-                .map_err(|e| Arc::new(anyhow!("DB error: {:?}", e)))?;
-            map.insert(key.clone(), rows);
-        }
         Ok(map)
     }
 }

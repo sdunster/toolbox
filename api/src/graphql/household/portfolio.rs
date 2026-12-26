@@ -1,14 +1,21 @@
-//! GraphQL types for a household's investments (see CLAUDE.md's
-//! "Investments" entry), and their conversions from and to
-//! `household::service::portfolio`, which holds the operations.
+//! A household's investments (see CLAUDE.md's "Investments" entry). See
+//! `household::service::portfolio`.
 
-use async_graphql::{Enum, ID, InputObject, SimpleObject};
+use std::marker::PhantomData;
+use std::sync::Arc;
 
-use crate::db::{self, HoldingEventDetail as Detail};
-use crate::household::portfolio::{self as pf, EventKind};
+use anyhow::Result;
+use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
+
+use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
+use crate::db;
+use crate::db::HoldingEventDetail as Detail;
+use crate::graphql::auth::{AuthGuard, AuthRequirement, actor};
+use crate::household::portfolio as pf;
+use crate::household::portfolio::EventKind;
 use crate::household::service::portfolio;
 
-use super::household::{id_strings, into_all};
+use crate::graphql::convert::{id_strings, into_all};
 
 /// What an entry in a holding's history records.
 #[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
@@ -604,5 +611,236 @@ impl From<portfolio::InvestmentYear> for HouseholdInvestmentTaxYear {
             dividends: into_all(y.dividends),
             problems: y.problems,
         }
+    }
+}
+
+pub(super) struct HouseholdPortfolioQuery<A>(pub(super) PhantomData<A>);
+
+#[Object]
+impl<A: App + HasDb + HasStorage + Send + Sync + 'static> HouseholdPortfolioQuery<A> {
+    /// A household's investments as they stand: each holding's units, cost
+    /// base, parcels, history and return, worked out from what was recorded,
+    /// with totals per set of owners. `personId` keeps only holdings that
+    /// person owns or part-owns. Figures are AUD. Member; refuses another
+    /// kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_portfolio(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        person_id: Option<ID>,
+    ) -> Result<HouseholdPortfolio> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(portfolio::overview(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            person_id.as_ref().map(|p| p.as_str()),
+        )
+        .await?
+        .into())
+    }
+
+    /// One holding. `null` when it's missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn household_holding(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+    ) -> Result<Option<HouseholdHoldingInfo>> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(portfolio::get(&**app, actor(ctx), id.as_str())
+            .await?
+            .map(Into::into))
+    }
+
+    /// Capital gains and dividends for one Australian financial year
+    /// (`financialYear` is the year it starts in), per person; a joint
+    /// holding's are shared equally. A guide for an accountant, not advice.
+    /// Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn household_investment_tax_year(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        financial_year: i32,
+        person_id: Option<ID>,
+    ) -> Result<HouseholdInvestmentTaxYear> {
+        let app = ctx.data_unchecked::<Arc<A>>();
+        Ok(portfolio::tax_year(
+            &**app,
+            actor(ctx),
+            instance_id.as_str(),
+            financial_year,
+            person_id.as_ref().map(|p| p.as_str()),
+        )
+        .await?
+        .into())
+    }
+}
+
+pub(super) struct HouseholdPortfolioMutation<A> {
+    pub(super) app: Arc<A>,
+}
+
+#[Object]
+impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static>
+    HouseholdPortfolioMutation<A>
+{
+    /// Add a holding: one security owned by one person, or jointly in equal
+    /// shares. It starts empty; `addHouseholdHoldingEvents` records its
+    /// history. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn create_household_holding(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        input: HouseholdHoldingInput,
+    ) -> Result<HouseholdHoldingInfo> {
+        Ok(portfolio::create(
+            &*self.app,
+            actor(ctx).writer()?,
+            instance_id.as_str(),
+            &input.into(),
+        )
+        .await?
+        .into())
+    }
+
+    /// Change a holding's details (a full replace). Its owners and currency
+    /// are fixed once it has a history. Any member; `NOT_FOUND` for one
+    /// that's missing or not yours.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_holding(
+        &self,
+        ctx: &Context<'_>,
+        id: ID,
+        input: HouseholdHoldingInput,
+    ) -> Result<HouseholdHoldingInfo> {
+        Ok(
+            portfolio::update(&*self.app, actor(ctx).writer()?, id.as_str(), &input.into())
+                .await?
+                .into(),
+        )
+    }
+
+    /// Delete a holding with no history; `CONFLICT` for one that has any.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn delete_household_holding(&self, ctx: &Context<'_>, id: ID) -> Result<ID> {
+        Ok(ID(portfolio::delete(
+            &*self.app,
+            actor(ctx).writer()?,
+            id.as_str(),
+        )
+        .await?))
+    }
+
+    /// Record buys, sales, splits, residency changes, returns of capital and
+    /// dividends — up to 50, on any of the household's holdings, all or
+    /// nothing. Refused when a history wouldn't work out (more sold than
+    /// held on that day), or when the same entry is already there unless
+    /// `allowDuplicates`. Returns the holdings changed. Member; refuses
+    /// another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn add_household_holding_events(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        events: Vec<HouseholdNewHoldingEventInput>,
+        #[graphql(default = false)] allow_duplicates: bool,
+    ) -> Result<Vec<HouseholdHoldingInfo>> {
+        Ok(into_all(
+            portfolio::add_events(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &into_all(events),
+                allow_duplicates,
+            )
+            .await?,
+        ))
+    }
+
+    /// Correct an entry (a full replace). Everything after it is worked out
+    /// again; refused when that no longer adds up.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn update_household_holding_event(
+        &self,
+        ctx: &Context<'_>,
+        holding_id: ID,
+        event_id: ID,
+        event: HouseholdHoldingEventInput,
+    ) -> Result<HouseholdHoldingInfo> {
+        Ok(portfolio::update_event(
+            &*self.app,
+            actor(ctx).writer()?,
+            holding_id.as_str(),
+            event_id.as_str(),
+            &event.into(),
+        )
+        .await?
+        .into())
+    }
+
+    /// Remove an entry made by mistake; refused when what follows needs it.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Authenticated)")]
+    async fn remove_household_holding_event(
+        &self,
+        ctx: &Context<'_>,
+        holding_id: ID,
+        event_id: ID,
+    ) -> Result<HouseholdHoldingInfo> {
+        Ok(portfolio::remove_event(
+            &*self.app,
+            actor(ctx).writer()?,
+            holding_id.as_str(),
+            event_id.as_str(),
+        )
+        .await?
+        .into())
+    }
+
+    /// Record current prices by symbol, each for every holding of it.
+    /// Toolbox fetches none itself. A price older than the one recorded is
+    /// ignored. Returns the holdings changed. Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn set_household_prices(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        prices: Vec<HouseholdPriceInput>,
+    ) -> Result<Vec<HouseholdHoldingInfo>> {
+        Ok(into_all(
+            portfolio::set_prices(
+                &*self.app,
+                actor(ctx).writer()?,
+                instance_id.as_str(),
+                &into_all(prices),
+            )
+            .await?,
+        ))
+    }
+
+    /// One financial year of `householdInvestmentTaxYear` as an `.xlsx` for
+    /// an accountant: a summary per person over every gain, dividend, parcel
+    /// held at 30 June and entry of the year. Returns a presigned link. A
+    /// mutation, like `downloadTaxWorkbook`, because it stores the file
+    /// (under `exports/`, expired after a day). Member; refuses another kind.
+    #[graphql(guard = "AuthGuard::new(AuthRequirement::Member(instance_id.to_string()))")]
+    async fn download_household_investment_workbook(
+        &self,
+        ctx: &Context<'_>,
+        instance_id: ID,
+        financial_year: i32,
+        person_id: Option<ID>,
+    ) -> Result<String> {
+        portfolio::workbook(
+            &*self.app,
+            actor(ctx),
+            instance_id.as_str(),
+            financial_year,
+            person_id.as_ref().map(|p| p.as_str()),
+        )
+        .await
     }
 }

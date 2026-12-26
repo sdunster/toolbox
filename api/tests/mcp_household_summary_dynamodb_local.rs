@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use toolbox::access::Actor;
 use toolbox::auth::{AuthInfo, Membership};
 use toolbox::db;
-use toolbox::graphql::household::HouseholdSpendingLines;
+use toolbox::graphql::household::spending::HouseholdSpendingLines;
 use toolbox::household::service::spending;
 use toolbox::household::summary::Basis;
 

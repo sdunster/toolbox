@@ -976,3 +976,64 @@ async fn admin_instances_includes_deleted_ones_and_requires_superuser() {
         .unwrap_or_else(|| panic!("deleted instance missing from adminInstances: {rows:?}"));
     assert_eq!(found["deleted"], true);
 }
+
+/// Mutations of one document run one after another in the document's order, not
+/// in the order the products are merged into `MutationRoot`. The second here is an
+/// account mutation that shows what the first, a finance one, wrote; the third
+/// overwrites it, so running any two of them out of turn or at once shows.
+#[tokio::test]
+async fn mutations_in_one_document_run_in_order_across_products() {
+    let prefix = require_local_db!();
+    let db = dynamodb::Handler::new(&prefix, false).await;
+    let instance = db
+        .create_instance(
+            "Before",
+            &unique_id("serial"),
+            "Before",
+            "",
+            false,
+            db::InstanceKind::Finance,
+        )
+        .await
+        .expect("create_instance");
+    let (_my_app, schema) = build_app_and_schema(db);
+
+    let settings = |business: &str| {
+        json!({
+            "businessName": business, "businessAbn": "", "businessAddress": "",
+            "businessPhone": "", "businessEmail": "", "paymentDetails": "",
+            "gstRegistered": false, "currency": "",
+        })
+    };
+    let response = schema
+        .execute(
+            Request::new(
+                r#"mutation($id: ID!, $one: FinanceSettingsInput!, $two: FinanceSettingsInput!) {
+                    first: updateFinanceSettings(instanceId: $id, input: $one) { name }
+                    second: updateInstance(
+                        id: $id, name: "After", fromName: "After", signature: "",
+                        publicSubmissionEnabled: false
+                    ) { name financeSettings { businessName } }
+                    third: updateFinanceSettings(instanceId: $id, input: $two) {
+                        name financeSettings { businessName }
+                    }
+                }"#,
+            )
+            .variables(Variables::from_json(json!({
+                "id": instance.id, "one": settings("One"), "two": settings("Two"),
+            })))
+            .data(superuser_auth("su1")),
+        )
+        .await;
+    assert_eq!(expect_data(&response, "first.name"), "Before");
+    assert_eq!(expect_data(&response, "second.name"), "After");
+    assert_eq!(
+        expect_data(&response, "second.financeSettings.businessName"),
+        "One"
+    );
+    assert_eq!(expect_data(&response, "third.name"), "After");
+    assert_eq!(
+        expect_data(&response, "third.financeSettings.businessName"),
+        "Two"
+    );
+}

@@ -684,7 +684,7 @@ pub enum InboundClaim {
 
 /// `ticket_message.kind`. `Note` rows are internal-only: never emailed, and
 /// filtered out of any requester-visible resolver (enforced in
-/// `graphql::query::Ticket::messages`, not only in the web UI).
+/// `graphql::support::tickets::Ticket::messages`, not only in the web UI).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TicketMessageKind {
     Inbound,

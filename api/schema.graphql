@@ -858,7 +858,7 @@ type FinanceSettingsInfo {
 [`NotificationSettingsInput`]'s per-field patch: every call writes every
 field. Every string field is required by the schema but treated as
 "unset" when blank after trimming — see
-`graphql::mutations::update_finance_settings`'s doc comment for the
+`updateFinanceSettings`'s doc comment for the
 REMOVE-on-blank rule this input drives.
 """
 input FinanceSettingsInput {
@@ -3688,7 +3688,7 @@ type Instance {
 	assignee picker needs the team list, and colleague names/emails are
 	not sensitive within an instance — and by a superuser, whose admin UI
 	manages membership through `addMember`/`removeMember`/`setMemberRole`
-	(superuser-only, `graphql::mutations`); `bin/cli.rs`'s `member add`
+	(superuser-only, `graphql::account::members`); `bin/cli.rs`'s `member add`
 	remains available for operators working outside the web UI. A
 	colleague's `User` reached through here can't be used to see which
 	*other* instances they belong to: `User.memberships` is
@@ -4032,27 +4032,6 @@ type MessageDelivery {
 
 type MutationRoot {
 	"""
-	Approve an OAuth authorization request: the user has seen the consent
-	screen (`oauthAuthorizationRequest`) and clicked "Approve". Mints a
-	single-use authorization code and returns the client's `redirect_uri`
-	with `code` (and `state`, if given) appended — the caller just navigates
-	there.
-	
-	`User` only (a web session, `mtu_`): an `mtoa_` OAuth token never reaches
-	GraphQL at all, so an MCP client can't approve further grants for itself.
-	Re-validates the client id and redirect URI itself rather than trusting
-	whatever the consent page last read: nothing stops a client from calling
-	this directly, so every check the query made is repeated here.
-	
-	`instanceIds` limits the connection to those instances (each must be
-	one the caller belongs to; omitted means all of them, including any
-	joined later) and `readOnly` to looking without changing anything.
-	Both are the user's choice on the consent screen — nothing in the
-	client's own request can set or widen them. They can be changed later
-	by the user with `updateOauthGrant`.
-	"""
-	approveOauthAuthorization(clientId: String!, redirectUri: String!, codeChallenge: String!, codeChallengeMethod: String!, scope: String, resource: String, state: String, instanceIds: [ID!], readOnly: Boolean): String!
-	"""
 	Request an email login code. **Always returns `true`**, whether or not the
 	address belongs to a real, enabled user — telling the caller otherwise
 	would let anyone enumerate registered emails one guess at a time. Every
@@ -4077,184 +4056,88 @@ type MutationRoot {
 	"""
 	verifyAuthCode(email: String!, code: String!): String
 	"""
-	Request a public-submit-form email verification code for `(slug,
-	email)`. **Always returns `true`**, same anti-enumeration rationale as
-	[`Self::request_auth_code`] — a bad Turnstile token, an unresolvable
-	slug, and an instance with public submission disabled are all
-	indistinguishable from the outside. The code itself is stored in
-	`ephemeral_state` under `kind: "submit_code"` — never in `login_code`;
-	see `auth::SUBMIT_CODE_STATE_KIND`'s doc comment for why that
-	separation is load-bearing, not incidental.
+	Revoke the calling token, if there is one to revoke (a `Requester`
+	capability token, or an impersonated dev-auth session, has none — this is
+	still a harmless `true` for either).
 	"""
-	requestSubmitCode(slug: String!, email: String!, turnstileToken: String): Boolean!
+	logout: Boolean!
 	"""
-	Verify a public-submit-form code and return a short-lived (15 minute)
-	capability token scoped to exactly `(email, instance_id)` on success —
-	authorised for `submitTicket` alone, never anything a real user
-	session can do. **Returns `null` on every failure path**, mirroring
-	[`Self::verify_auth_code`]. Reads and writes `ephemeral_state` under
-	`kind: "submit_code"` exclusively — never `login_code` — which is what
-	makes it structurally impossible for a code minted by
-	[`Self::request_auth_code`] to be accepted here, or vice versa; see
-	`tests/submit_code_dynamodb_local.rs` for the regression tests.
+	Start passkey registration for the authenticated user. Returns a JSON
+	challenge to pass to the browser's WebAuthn API.
 	"""
-	verifySubmitCode(slug: String!, email: String!, code: String!): String
+	beginPasskeyRegistration: PasskeyChallenge!
 	"""
-	Send a broadcast email from a support instance: one copy per
-	recipient, each addressed to that recipient alone, from an address on
-	one of the instance's own domains. **Sends customer email that cannot
-	be unsent.** See CLAUDE.md's "Broadcasts" entry and `crate::broadcast`
-	for the rules, chiefly: a reply opens a *new* ticket for its sender —
-	one per reply, never a shared one — because a broadcast carries no
-	reply tag, no stored Message-ID and no `[#slug-n]` subject.
+	Finish passkey registration: verify the browser response and store the
+	credential.
+	"""
+	finishPasskeyRegistration(challengeId: String!, credentialJson: String!, name: String!): PasskeyInfo!
+	"""
+	Start a discoverable passkey login (no username required). Returns a JSON
+	challenge to pass to the browser's WebAuthn API.
+	"""
+	beginPasskeyLogin: PasskeyChallenge!
+	"""
+	Finish passkey login: verify the browser response and return an opaque
+	`mtu_` token. `Ok(None)` for anything that means "this credential doesn't
+	authenticate" (expired challenge, unknown credential, disabled user) — an
+	`Err` is reserved for the request itself being malformed.
+	"""
+	finishPasskeyLogin(challengeId: String!, credentialJson: String!): String
+	"""
+	Rename one of the authenticated user's passkeys. A credential belonging
+	to someone else reports the same "not found" as a nonexistent one — never
+	"belongs to another user" — so this can't be used to probe who owns a
+	guessed credential id.
+	"""
+	renamePasskey(id: String!, name: String!): PasskeyInfo!
+	"""
+	Delete one of the authenticated user's passkeys. Same ownership-hiding
+	"not found" as [`Self::rename_passkey`].
+	"""
+	deletePasskey(id: String!): Boolean!
+	"""
+	Approve an OAuth authorization request: the user has seen the consent
+	screen (`oauthAuthorizationRequest`) and clicked "Approve". Mints a
+	single-use authorization code and returns the client's `redirect_uri`
+	with `code` (and `state`, if given) appended — the caller just navigates
+	there.
 	
-	**Owner-only — not superuser.** Mass mail from an instance's domain is
-	both a reputation risk (owner, like `addInboundAddress`) and customer
-	communication whose replies become tickets (the ticket side of the
-	superuser boundary). A finance, deleted or missing instance is
-	`NOT_FOUND`, per the kind-isolation rule.
+	`User` only (a web session, `mtu_`): an `mtoa_` OAuth token never reaches
+	GraphQL at all, so an MCP client can't approve further grants for itself.
+	Re-validates the client id and redirect URI itself rather than trusting
+	whatever the consent page last read: nothing stops a client from calling
+	this directly, so every check the query made is repeated here.
 	
-	**Queues, doesn't send.** Everything is validated (and one copy
-	test-built) here; suppressed addresses (`crate::suppression`) are recorded
-	`SUPPRESSED`; the row is written with every other recipient `PENDING`
-	and the first batch is queued for the worker, which sends
-	`broadcast::BATCH_SIZE` recipients every `broadcast::BATCH_INTERVAL_SECS`
-	(`crate::broadcast_send`). The result comes back `inProgress`. If the
-	batch can't be queued, the pending recipients are recorded `FAILED`
-	and the mutation fails — nothing has been sent.
+	`instanceIds` limits the connection to those instances (each must be
+	one the caller belongs to; omitted means all of them, including any
+	joined later) and `readOnly` to looking without changing anything.
+	Both are the user's choice on the consent screen — nothing in the
+	client's own request can set or widen them. They can be changed later
+	by the user with `updateOauthGrant`.
 	"""
-	sendBroadcast(instanceId: ID!, input: SendBroadcastInput!): Broadcast!
+	approveOauthAuthorization(clientId: String!, redirectUri: String!, codeChallenge: String!, codeChallengeMethod: String!, scope: String, resource: String, state: String, instanceIds: [ID!], readOnly: Boolean): String!
 	"""
-	Save a broadcast draft — create one (`input.id` absent) or replace
-	one's content. **Sends nothing.** A draft is how an HTML broadcast is
-	built up: paste or upload the HTML, upload each image it reports
-	missing (`createBroadcastAssetUpload`, then save again with
-	`assetUrls`), send yourself a test (`sendBroadcastTest`), and only
-	then send it (`sendBroadcastDraft`). See CLAUDE.md's "Broadcasts".
-	
-	Validated like `sendBroadcast` (`broadcast::validate` with
-	`Purpose::Draft`), except the recipient list may be empty and images
-	may be missing — `Broadcast.missingAssets` lists them. Saving clears
-	`lastTestSentAt`: that test no longer shows what would go out. Same
-	owner-only guard and `NOT_FOUND` posture as `sendBroadcast`; a draft
-	sent in the meantime is `CONFLICT`.
+	Revoke one of the caller's own "connected AI apps". Same ownership-hiding
+	"not found" as [`Self::delete_passkey`]: a grant that doesn't exist and
+	one that belongs to someone else fail identically, so a caller can't
+	probe for other users' grant ids. Deliberately **not** superuser-
+	overridable — a superuser can't list another user's grants either (see
+	`User.oauthGrants`), and disabling a user already stops every credential
+	of theirs, this one included, via `fetch_update_user_auth_info`.
 	"""
-	saveBroadcastDraft(instanceId: ID!, input: SaveBroadcastDraftInput!): Broadcast!
+	revokeOauthGrant(id: ID!): Boolean!
 	"""
-	Send a test copy of a saved draft to `to` (at most 5 addresses, the
-	owner's own, typically) — built exactly as the real copies will be,
-	subject prefixed `[TEST]`. **Sends email**, but only to `to`: never
-	to the draft's recipients, never recorded as one of them, and not
-	tagged for delivery tracking. A draft with missing images is refused,
-	and so is a suppressed test address (`CONFLICT`, naming it — pick
-	another). Sending is this mutation's whole effect, so a send failure
-	fails it. Records `lastTestSentAt`. Same guard and posture as
-	`saveBroadcastDraft`.
+	Change the limits of one of the caller's own "connected AI apps": which
+	instances it may reach (`instanceIds`, `null` = every instance, including
+	any joined later) and whether it is `readOnly`. A full replace, with the
+	same validation as approval (each id one of the caller's memberships).
+	Same ownership-hiding "not found" and no superuser override as
+	[`Self::revoke_oauth_grant`]. Needs a real user session (`mtu_`): an
+	`mtoa_` token never reaches GraphQL, so a connection can't widen itself.
+	Takes effect on the connection's next request — limits are read from the
+	grant on every verify — and touches no token.
 	"""
-	sendBroadcastTest(instanceId: ID!, broadcastId: ID!, to: [String!]!): Broadcast!
-	"""
-	Send a saved draft for real: the same as `sendBroadcast` from here
-	on (one copy per recipient, queued and sent in paced batches, a
-	reply opens a new ticket). **Sends customer email that cannot be
-	unsent.** Re-validated in full first (`Purpose::Send`: at least one
-	recipient, no missing image). The draft turns into the sent
-	broadcast in one conditional write, so a second call — a double
-	click — is `CONFLICT`, never a second send. Same guard and posture as
-	`saveBroadcastDraft`.
-	"""
-	sendBroadcastDraft(instanceId: ID!, broadcastId: ID!): Broadcast!
-	"""
-	Delete a draft broadcast. A sent broadcast is a record and can't be
-	deleted (`CONFLICT`). Same guard and posture as `saveBroadcastDraft`.
-	Its uploaded images stay where they are — they're write-once.
-	"""
-	deleteBroadcastDraft(instanceId: ID!, broadcastId: ID!): ID!
-	"""
-	Presign an upload of one image an HTML broadcast shows. The file goes
-	to the **public** email-assets bucket under
-	`email-assets/{instance_id}/{random}/{filename}` and is served from the
-	web app's own origin at `url` — permanently: assets are write-once and
-	never deleted, so mail already sent keeps rendering. PNG, JPEG, GIF or
-	WebP, at most 5 MB (`size` is signed into the upload, which must match
-	it). Same owner-only guard and `NOT_FOUND` posture as `sendBroadcast`.
-	"""
-	createBroadcastAssetUpload(instanceId: ID!, filename: String!, contentType: String!, size: Int!): BroadcastAssetUpload!
-	"""
-	Save a From name + address to pick from when drafting a broadcast
-	(`Instance.broadcastSenders`), e.g. `SES Activity Updates
-	<updates@seslogin.com>`. Sends nothing. The address must pass the
-	same check `sendBroadcast` applies to a From address
-	(`broadcast::validate_sender`); `sendBroadcast` still re-checks it at
-	send time, so a sender whose domain is later removed is refused then
-	rather than trusted. Returns the instance, so a client's cached
-	`broadcastSenders` updates in place.
-	
-	Owner-only — not superuser — like `sendBroadcast`, the only thing a
-	sender is for. A finance, deleted or missing instance is
-	`NOT_FOUND`; a concurrent change to the list is `CONFLICT`.
-	"""
-	addBroadcastSender(instanceId: ID!, name: String!, address: String!): Instance!
-	"""
-	Remove a saved broadcast sender. Same guard and `NOT_FOUND`/`CONFLICT`
-	posture as `addBroadcastSender`; an unknown `senderId` is `NOT_FOUND`.
-	Past broadcasts are unaffected — each one stores the From it was
-	actually sent with.
-	"""
-	deleteBroadcastSender(instanceId: ID!, senderId: ID!): Instance!
-	"""
-	Add an inbound address to an instance. Owner-or-superuser — see
-	`Instance::inbound_addresses`'s doc comment. `address` is normalized
-	and classified (exact vs. `*@domain` wildcard) by
-	`inbound::routing::classify_for_storage`, the same logic `bin/cli.rs`'s
-	`address add` uses, so the two can never disagree about what counts as
-	a valid address.
-	"""
-	addInboundAddress(instanceId: ID!, address: String!): InboundAddressInfo!
-	"""
-	Remove an inbound address from an instance. Owner-or-superuser — see
-	`Instance::inbound_addresses`'s doc comment. An address that doesn't
-	exist, or that belongs to a different instance, is reported the same
-	"not found" either way — so this can't be used to probe another
-	instance's addresses.
-	"""
-	removeInboundAddress(instanceId: ID!, address: String!): Boolean!
-	"""
-	Create a new instance. Superuser-only — instance creation is now also
-	a web action, not only `bin/cli.rs`'s `instance create`, but stays
-	gated the same way: an operator-driven, low-frequency action, not a
-	self-serve one. Slug format (`db::validate_slug`) and the taken-slug
-	pre-check (`get_instance_id_by_slug`) mirror the CLI's `instance
-	create` exactly, so the two entry points can never disagree about
-	what counts as a valid or available slug — see `SCHEMA.md`'s
-	slug-uniqueness race entry for the pre-check-then-write window this
-	still leaves open, unchanged by this mutation existing. `fromName`
-	defaults to `name`, matching the CLI.
-	"""
-	createInstance(name: String!, slug: String!, fromName: String, signature: String, publicSubmissionEnabled: Boolean!, kind: InstanceKindType! = SUPPORT): Instance!
-	"""
-	Update an instance's name/from-name/signature/public-submission
-	setting (`InstanceUpdateShape::Fields`). Superuser-only. There is no
-	`slug` argument — slugs are immutable once created (a rename would
-	break `[#{slug}-{number}]` subject tags already stamped on past
-	tickets and emailed to requesters). Deleting/restoring is a separate
-	mutation, [`Self::set_instance_deleted`] — matching
-	`InstanceUpdateShape` itself treating `deleted` as its own variant.
-	"""
-	updateInstance(id: ID!, name: String!, fromName: String!, signature: String!, publicSubmissionEnabled: Boolean!): Instance!
-	"""
-	Soft-delete (`deleted: true`) or restore (`deleted: false`) an
-	instance — `db::InstanceUpdateShape::SetDeleted`. Superuser-only.
-	See `SCHEMA.md`'s instance soft-delete section for what `deleted`
-	now actually hides: the instance drops out of every member's
-	`memberships` list, `instance(slug)` resolves to `null` for it (both
-	identically to "not a member"/"no such slug", not an error — no
-	probing), and inbound mail addressed to it is dropped the same way
-	mail to no known instance is (logged, no ticket, no mail sent) rather
-	than continuing to open tickets nobody will ever see. A no-op
-	transition (already at the requested state) still succeeds, mirroring
-	`setTicketStatus`'s idempotency.
-	"""
-	setInstanceDeleted(id: ID!, deleted: Boolean!): Instance!
+	updateOauthGrant(id: ID!, instanceIds: [ID!], readOnly: Boolean!): OauthGrant!
 	"""
 	Create a new user. Does not grant any membership — pair with
 	[`Self::add_member`], mirroring `bin/cli.rs`'s `user create` +
@@ -4303,6 +4186,43 @@ type MutationRoot {
 	"""
 	deleteUser(id: ID!): User!
 	"""
+	Create a new instance. Superuser-only — instance creation is now also
+	a web action, not only `bin/cli.rs`'s `instance create`, but stays
+	gated the same way: an operator-driven, low-frequency action, not a
+	self-serve one. Slug format (`db::validate_slug`) and the taken-slug
+	pre-check (`get_instance_id_by_slug`) mirror the CLI's `instance
+	create` exactly, so the two entry points can never disagree about
+	what counts as a valid or available slug — see `SCHEMA.md`'s
+	slug-uniqueness race entry for the pre-check-then-write window this
+	still leaves open, unchanged by this mutation existing. `fromName`
+	defaults to `name`, matching the CLI.
+	"""
+	createInstance(name: String!, slug: String!, fromName: String, signature: String, publicSubmissionEnabled: Boolean!, kind: InstanceKindType! = SUPPORT): Instance!
+	"""
+	Update an instance's name/from-name/signature/public-submission
+	setting (`InstanceUpdateShape::Fields`). Superuser-only. There is no
+	`slug` argument — slugs are immutable once created (a rename would
+	break `[#{slug}-{number}]` subject tags already stamped on past
+	tickets and emailed to requesters). Deleting/restoring is a separate
+	mutation, [`Self::set_instance_deleted`] — matching
+	`InstanceUpdateShape` itself treating `deleted` as its own variant.
+	"""
+	updateInstance(id: ID!, name: String!, fromName: String!, signature: String!, publicSubmissionEnabled: Boolean!): Instance!
+	"""
+	Soft-delete (`deleted: true`) or restore (`deleted: false`) an
+	instance — `db::InstanceUpdateShape::SetDeleted`. Superuser-only.
+	See `SCHEMA.md`'s instance soft-delete section for what `deleted`
+	now actually hides: the instance drops out of every member's
+	`memberships` list, `instance(slug)` resolves to `null` for it (both
+	identically to "not a member"/"no such slug", not an error — no
+	probing), and inbound mail addressed to it is dropped the same way
+	mail to no known instance is (logged, no ticket, no mail sent) rather
+	than continuing to open tickets nobody will ever see. A no-op
+	transition (already at the requested state) still succeeds, mirroring
+	`setTicketStatus`'s idempotency.
+	"""
+	setInstanceDeleted(id: ID!, deleted: Boolean!): Instance!
+	"""
 	Grant `userId` a role in `instanceId`. Superuser-only — the web
 	counterpart to `bin/cli.rs`'s `member add`. Verifies the instance and
 	the user both exist, and rejects if a membership already exists
@@ -4327,91 +4247,6 @@ type MutationRoot {
 	membership row at all if a second write failed. Superuser-only.
 	"""
 	setMemberRole(instanceId: ID!, userId: ID!, role: MembershipRoleType!): Instance!
-	"""
-	Mint a fresh `mta_` integration token for `instanceId`, scoped to
-	exactly `submitVerifiedTicket` (see `auth::AuthInfo::ApiToken`'s doc
-	comment). Owner-or-superuser, the same posture as `addInboundAddress` —
-	this is instance settings, and the superuser boundary in `CLAUDE.md`
-	explicitly allows a superuser to manage those without granting any
-	ticket access.
-	
-	**`token` is the only time the full secret ever exists outside the
-	caller's own storage** — only its sha256 hash is persisted (see
-	`auth::issue_api_token`), mirroring `issue_user_token`'s "the caller
-	keeps nothing else" contract. There is no way to recover a lost
-	secret; the only remedy is deleting the row and minting a new one.
-	"""
-	createApiToken(instanceId: ID!, name: String!): CreatedApiToken!
-	"""
-	Rename and/or enable/disable an existing token. Takes only `id` — the
-	instance it belongs to is a fact of the record, not a caller-supplied
-	argument — so this mutation carries **no static guard**;
-	`require_api_token_manager` is the entire authorization story (see
-	its doc comment). Disabling takes effect on the token's very next
-	request: `verify_token`'s `mta_` branch checks `enabled` on every
-	call, and nothing caches the result.
-	"""
-	updateApiToken(id: ID!, name: String!, enabled: Boolean!): ApiTokenInfo!
-	"""
-	Hard delete — see `db::Handler::delete_api_token`'s doc comment for
-	why there's no soft-delete marker to set instead. Same no-static-guard,
-	`require_api_token_manager`-only authorization as
-	[`Self::update_api_token`].
-	"""
-	deleteApiToken(id: ID!): Boolean!
-	"""
-	Open a new ticket from the public submit form. **Requester-token
-	only** — the instance and the requester's email come from the token
-	(`AuthInfo::Requester`), never from an argument, so this can't be used
-	to open a ticket in someone else's name or in an instance the token
-	wasn't scoped to. The requester's own submission becomes the ticket's
-	first message, stored as `kind: INBOUND` with `fromEmail` set (never
-	`authorUserId` — no staff member wrote it).
-	
-	Sends the requester a brief acknowledgement — with the `Reply-To`
-	thread already wired up, so the web form's result lands in their
-	inbox ready to reply to. **Best-effort**: see
-	`send_system_notification`'s doc comment for why a failure here is
-	logged, not surfaced — the ticket itself is the primary effect and
-	already exists by the time this runs; failing the mutation over it
-	would risk a duplicate submission on retry.
-	"""
-	submitTicket(subject: String!, body: String!): Ticket!
-	"""
-	Open a new ticket with a **caller-supplied, trusted** list of
-	requester (`to`) and CC (`cc`) addresses — the integration-token
-	counterpart to `submitTicket`. `AuthRequirement::ApiToken` means the
-	instance comes from the token, never an argument (same reasoning as
-	`submitTicket`'s `Requester` token), but unlike `submitTicket` the
-	*addresses* are also taken on the caller's word rather than proven by
-	an email-verification code — that is the entire point of this
-	mutation, and why an `mta_` token is instance-owner-or-superuser
-	minted rather than self-service: whoever holds one can open a ticket
-	claiming to be any address they name. An external service that has
-	already verified its own users' addresses (a customer portal behind
-	its own login, say) is the intended caller.
-	
-	`to[0]` is treated as the submitter for the first message's
-	`fromEmail` — with a caller-supplied list rather than
-	`submitTicket`'s always-exactly-one-address token, some convention is
-	needed, and "the primary requester is whichever address the caller
-	listed first" is the least surprising one available. `to`/`cc` are
-	normalized ([`normalize_ticket_email`]), deduped, and capped at
-	[`MAX_VERIFIED_TICKET_RECIPIENTS`] by
-	[`normalize_verified_recipients`] before anything is written; an
-	address matching one of this instance's own inbound addresses is
-	rejected outright (`outbound::is_own_address`) rather than silently
-	dropped — silently dropping it (the way `build_outbound` treats
-	`To`/`Cc`) could leave a ticket whose requester is itself, or whose
-	acknowledgement has nowhere left to go.
-	
-	Sends the same best-effort acknowledgement `submitTicket` does (see
-	`send_system_notification`'s doc comment for the best-effort
-	reasoning) to every `to`/`cc` address, and the same best-effort
-	`NewTicket` staff notice, attributed to `to[0]` — there is no user or
-	requester identity to attribute it to otherwise.
-	"""
-	submitVerifiedTicket(subject: String!, body: String!, to: [String!]!, cc: [String!]! = []): SubmittedTicket!
 	"""
 	Mint a presigned S3 PUT into `pending/{instance_id}/{nanoid}/{filename}`
 	for an agent to upload an attachment to, ahead of attaching it to a
@@ -4543,6 +4378,233 @@ type MutationRoot {
 	"""
 	removeTicketCc(ticketId: ID!, email: String!): Ticket!
 	"""
+	Request a public-submit-form email verification code for `(slug,
+	email)`. **Always returns `true`**, same anti-enumeration rationale as
+	[`Self::request_auth_code`] — a bad Turnstile token, an unresolvable
+	slug, and an instance with public submission disabled are all
+	indistinguishable from the outside. The code itself is stored in
+	`ephemeral_state` under `kind: "submit_code"` — never in `login_code`;
+	see `auth::SUBMIT_CODE_STATE_KIND`'s doc comment for why that
+	separation is load-bearing, not incidental.
+	"""
+	requestSubmitCode(slug: String!, email: String!, turnstileToken: String): Boolean!
+	"""
+	Verify a public-submit-form code and return a short-lived (15 minute)
+	capability token scoped to exactly `(email, instance_id)` on success —
+	authorised for `submitTicket` alone, never anything a real user
+	session can do. **Returns `null` on every failure path**, mirroring
+	[`Self::verify_auth_code`]. Reads and writes `ephemeral_state` under
+	`kind: "submit_code"` exclusively — never `login_code` — which is what
+	makes it structurally impossible for a code minted by
+	[`Self::request_auth_code`] to be accepted here, or vice versa; see
+	`tests/submit_code_dynamodb_local.rs` for the regression tests.
+	"""
+	verifySubmitCode(slug: String!, email: String!, code: String!): String
+	"""
+	Open a new ticket from the public submit form. **Requester-token
+	only** — the instance and the requester's email come from the token
+	(`AuthInfo::Requester`), never from an argument, so this can't be used
+	to open a ticket in someone else's name or in an instance the token
+	wasn't scoped to. The requester's own submission becomes the ticket's
+	first message, stored as `kind: INBOUND` with `fromEmail` set (never
+	`authorUserId` — no staff member wrote it).
+	
+	Sends the requester a brief acknowledgement — with the `Reply-To`
+	thread already wired up, so the web form's result lands in their
+	inbox ready to reply to. **Best-effort**: see
+	`send_system_notification`'s doc comment for why a failure here is
+	logged, not surfaced — the ticket itself is the primary effect and
+	already exists by the time this runs; failing the mutation over it
+	would risk a duplicate submission on retry.
+	"""
+	submitTicket(subject: String!, body: String!): Ticket!
+	"""
+	Open a new ticket with a **caller-supplied, trusted** list of
+	requester (`to`) and CC (`cc`) addresses — the integration-token
+	counterpart to `submitTicket`. `AuthRequirement::ApiToken` means the
+	instance comes from the token, never an argument (same reasoning as
+	`submitTicket`'s `Requester` token), but unlike `submitTicket` the
+	*addresses* are also taken on the caller's word rather than proven by
+	an email-verification code — that is the entire point of this
+	mutation, and why an `mta_` token is instance-owner-or-superuser
+	minted rather than self-service: whoever holds one can open a ticket
+	claiming to be any address they name. An external service that has
+	already verified its own users' addresses (a customer portal behind
+	its own login, say) is the intended caller.
+	
+	`to[0]` is treated as the submitter for the first message's
+	`fromEmail` — with a caller-supplied list rather than
+	`submitTicket`'s always-exactly-one-address token, some convention is
+	needed, and "the primary requester is whichever address the caller
+	listed first" is the least surprising one available. `to`/`cc` are
+	normalized ([`normalize_ticket_email`]), deduped, and capped at
+	[`MAX_VERIFIED_TICKET_RECIPIENTS`] by
+	[`normalize_verified_recipients`] before anything is written; an
+	address matching one of this instance's own inbound addresses is
+	rejected outright (`outbound::is_own_address`) rather than silently
+	dropped — silently dropping it (the way `build_outbound` treats
+	`To`/`Cc`) could leave a ticket whose requester is itself, or whose
+	acknowledgement has nowhere left to go.
+	
+	Sends the same best-effort acknowledgement `submitTicket` does (see
+	`send_system_notification`'s doc comment for the best-effort
+	reasoning) to every `to`/`cc` address, and the same best-effort
+	`NewTicket` staff notice, attributed to `to[0]` — there is no user or
+	requester identity to attribute it to otherwise.
+	"""
+	submitVerifiedTicket(subject: String!, body: String!, to: [String!]!, cc: [String!]! = []): SubmittedTicket!
+	"""
+	Send a broadcast email from a support instance: one copy per
+	recipient, each addressed to that recipient alone, from an address on
+	one of the instance's own domains. **Sends customer email that cannot
+	be unsent.** See CLAUDE.md's "Broadcasts" entry and `crate::broadcast`
+	for the rules, chiefly: a reply opens a *new* ticket for its sender —
+	one per reply, never a shared one — because a broadcast carries no
+	reply tag, no stored Message-ID and no `[#slug-n]` subject.
+	
+	**Owner-only — not superuser.** Mass mail from an instance's domain is
+	both a reputation risk (owner, like `addInboundAddress`) and customer
+	communication whose replies become tickets (the ticket side of the
+	superuser boundary). A finance, deleted or missing instance is
+	`NOT_FOUND`, per the kind-isolation rule.
+	
+	**Queues, doesn't send.** Everything is validated (and one copy
+	test-built) here; suppressed addresses (`crate::suppression`) are recorded
+	`SUPPRESSED`; the row is written with every other recipient `PENDING`
+	and the first batch is queued for the worker, which sends
+	`broadcast::BATCH_SIZE` recipients every `broadcast::BATCH_INTERVAL_SECS`
+	(`crate::broadcast_send`). The result comes back `inProgress`. If the
+	batch can't be queued, the pending recipients are recorded `FAILED`
+	and the mutation fails — nothing has been sent.
+	"""
+	sendBroadcast(instanceId: ID!, input: SendBroadcastInput!): Broadcast!
+	"""
+	Save a broadcast draft — create one (`input.id` absent) or replace
+	one's content. **Sends nothing.** A draft is how an HTML broadcast is
+	built up: paste or upload the HTML, upload each image it reports
+	missing (`createBroadcastAssetUpload`, then save again with
+	`assetUrls`), send yourself a test (`sendBroadcastTest`), and only
+	then send it (`sendBroadcastDraft`). See CLAUDE.md's "Broadcasts".
+	
+	Validated like `sendBroadcast` (`broadcast::validate` with
+	`Purpose::Draft`), except the recipient list may be empty and images
+	may be missing — `Broadcast.missingAssets` lists them. Saving clears
+	`lastTestSentAt`: that test no longer shows what would go out. Same
+	owner-only guard and `NOT_FOUND` posture as `sendBroadcast`; a draft
+	sent in the meantime is `CONFLICT`.
+	"""
+	saveBroadcastDraft(instanceId: ID!, input: SaveBroadcastDraftInput!): Broadcast!
+	"""
+	Send a test copy of a saved draft to `to` (at most 5 addresses, the
+	owner's own, typically) — built exactly as the real copies will be,
+	subject prefixed `[TEST]`. **Sends email**, but only to `to`: never
+	to the draft's recipients, never recorded as one of them, and not
+	tagged for delivery tracking. A draft with missing images is refused,
+	and so is a suppressed test address (`CONFLICT`, naming it — pick
+	another). Sending is this mutation's whole effect, so a send failure
+	fails it. Records `lastTestSentAt`. Same guard and posture as
+	`saveBroadcastDraft`.
+	"""
+	sendBroadcastTest(instanceId: ID!, broadcastId: ID!, to: [String!]!): Broadcast!
+	"""
+	Send a saved draft for real: the same as `sendBroadcast` from here
+	on (one copy per recipient, queued and sent in paced batches, a
+	reply opens a new ticket). **Sends customer email that cannot be
+	unsent.** Re-validated in full first (`Purpose::Send`: at least one
+	recipient, no missing image). The draft turns into the sent
+	broadcast in one conditional write, so a second call — a double
+	click — is `CONFLICT`, never a second send. Same guard and posture as
+	`saveBroadcastDraft`.
+	"""
+	sendBroadcastDraft(instanceId: ID!, broadcastId: ID!): Broadcast!
+	"""
+	Delete a draft broadcast. A sent broadcast is a record and can't be
+	deleted (`CONFLICT`). Same guard and posture as `saveBroadcastDraft`.
+	Its uploaded images stay where they are — they're write-once.
+	"""
+	deleteBroadcastDraft(instanceId: ID!, broadcastId: ID!): ID!
+	"""
+	Presign an upload of one image an HTML broadcast shows. The file goes
+	to the **public** email-assets bucket under
+	`email-assets/{instance_id}/{random}/{filename}` and is served from the
+	web app's own origin at `url` — permanently: assets are write-once and
+	never deleted, so mail already sent keeps rendering. PNG, JPEG, GIF or
+	WebP, at most 5 MB (`size` is signed into the upload, which must match
+	it). Same owner-only guard and `NOT_FOUND` posture as `sendBroadcast`.
+	"""
+	createBroadcastAssetUpload(instanceId: ID!, filename: String!, contentType: String!, size: Int!): BroadcastAssetUpload!
+	"""
+	Save a From name + address to pick from when drafting a broadcast
+	(`Instance.broadcastSenders`), e.g. `SES Activity Updates
+	<updates@seslogin.com>`. Sends nothing. The address must pass the
+	same check `sendBroadcast` applies to a From address
+	(`broadcast::validate_sender`); `sendBroadcast` still re-checks it at
+	send time, so a sender whose domain is later removed is refused then
+	rather than trusted. Returns the instance, so a client's cached
+	`broadcastSenders` updates in place.
+	
+	Owner-only — not superuser — like `sendBroadcast`, the only thing a
+	sender is for. A finance, deleted or missing instance is
+	`NOT_FOUND`; a concurrent change to the list is `CONFLICT`.
+	"""
+	addBroadcastSender(instanceId: ID!, name: String!, address: String!): Instance!
+	"""
+	Remove a saved broadcast sender. Same guard and `NOT_FOUND`/`CONFLICT`
+	posture as `addBroadcastSender`; an unknown `senderId` is `NOT_FOUND`.
+	Past broadcasts are unaffected — each one stores the From it was
+	actually sent with.
+	"""
+	deleteBroadcastSender(instanceId: ID!, senderId: ID!): Instance!
+	"""
+	Add an inbound address to an instance. Owner-or-superuser — see
+	`Instance::inbound_addresses`'s doc comment. `address` is normalized
+	and classified (exact vs. `*@domain` wildcard) by
+	`inbound::routing::classify_for_storage`, the same logic `bin/cli.rs`'s
+	`address add` uses, so the two can never disagree about what counts as
+	a valid address.
+	"""
+	addInboundAddress(instanceId: ID!, address: String!): InboundAddressInfo!
+	"""
+	Remove an inbound address from an instance. Owner-or-superuser — see
+	`Instance::inbound_addresses`'s doc comment. An address that doesn't
+	exist, or that belongs to a different instance, is reported the same
+	"not found" either way — so this can't be used to probe another
+	instance's addresses.
+	"""
+	removeInboundAddress(instanceId: ID!, address: String!): Boolean!
+	"""
+	Mint a fresh `mta_` integration token for `instanceId`, scoped to
+	exactly `submitVerifiedTicket` (see `auth::AuthInfo::ApiToken`'s doc
+	comment). Owner-or-superuser, the same posture as `addInboundAddress` —
+	this is instance settings, and the superuser boundary in `CLAUDE.md`
+	explicitly allows a superuser to manage those without granting any
+	ticket access.
+	
+	**`token` is the only time the full secret ever exists outside the
+	caller's own storage** — only its sha256 hash is persisted (see
+	`auth::issue_api_token`), mirroring `issue_user_token`'s "the caller
+	keeps nothing else" contract. There is no way to recover a lost
+	secret; the only remedy is deleting the row and minting a new one.
+	"""
+	createApiToken(instanceId: ID!, name: String!): CreatedApiToken!
+	"""
+	Rename and/or enable/disable an existing token. Takes only `id` — the
+	instance it belongs to is a fact of the record, not a caller-supplied
+	argument — so this mutation carries **no static guard**;
+	`require_api_token_manager` is the entire authorization story (see
+	its doc comment). Disabling takes effect on the token's very next
+	request: `verify_token`'s `mta_` branch checks `enabled` on every
+	call, and nothing caches the result.
+	"""
+	updateApiToken(id: ID!, name: String!, enabled: Boolean!): ApiTokenInfo!
+	"""
+	Hard delete — see `db::Handler::delete_api_token`'s doc comment for
+	why there's no soft-delete marker to set instead. Same no-static-guard,
+	`require_api_token_manager`-only authorization as
+	[`Self::update_api_token`].
+	"""
+	deleteApiToken(id: ID!): Boolean!
+	"""
 	Update the caller's own staff-notification preferences for
 	`instanceId` (`db::NotificationSettingsPatch`, `SET`-only — see
 	`CLAUDE.md`'s omit-optional-attributes house rule). Member-only,
@@ -4557,68 +4619,6 @@ type MutationRoot {
 	second read of the row this just wrote.
 	"""
 	updateNotificationSettings(instanceId: ID!, settings: NotificationSettingsInput!): MembershipInfo!
-	"""
-	Revoke the calling token, if there is one to revoke (a `Requester`
-	capability token, or an impersonated dev-auth session, has none — this is
-	still a harmless `true` for either).
-	"""
-	logout: Boolean!
-	"""
-	Start passkey registration for the authenticated user. Returns a JSON
-	challenge to pass to the browser's WebAuthn API.
-	"""
-	beginPasskeyRegistration: PasskeyChallenge!
-	"""
-	Finish passkey registration: verify the browser response and store the
-	credential.
-	"""
-	finishPasskeyRegistration(challengeId: String!, credentialJson: String!, name: String!): PasskeyInfo!
-	"""
-	Start a discoverable passkey login (no username required). Returns a JSON
-	challenge to pass to the browser's WebAuthn API.
-	"""
-	beginPasskeyLogin: PasskeyChallenge!
-	"""
-	Finish passkey login: verify the browser response and return an opaque
-	`mtu_` token. `Ok(None)` for anything that means "this credential doesn't
-	authenticate" (expired challenge, unknown credential, disabled user) — an
-	`Err` is reserved for the request itself being malformed.
-	"""
-	finishPasskeyLogin(challengeId: String!, credentialJson: String!): String
-	"""
-	Rename one of the authenticated user's passkeys. A credential belonging
-	to someone else reports the same "not found" as a nonexistent one — never
-	"belongs to another user" — so this can't be used to probe who owns a
-	guessed credential id.
-	"""
-	renamePasskey(id: String!, name: String!): PasskeyInfo!
-	"""
-	Delete one of the authenticated user's passkeys. Same ownership-hiding
-	"not found" as [`Self::rename_passkey`].
-	"""
-	deletePasskey(id: String!): Boolean!
-	"""
-	Revoke one of the caller's own "connected AI apps". Same ownership-hiding
-	"not found" as [`Self::delete_passkey`]: a grant that doesn't exist and
-	one that belongs to someone else fail identically, so a caller can't
-	probe for other users' grant ids. Deliberately **not** superuser-
-	overridable — a superuser can't list another user's grants either (see
-	`User.oauthGrants`), and disabling a user already stops every credential
-	of theirs, this one included, via `fetch_update_user_auth_info`.
-	"""
-	revokeOauthGrant(id: ID!): Boolean!
-	"""
-	Change the limits of one of the caller's own "connected AI apps": which
-	instances it may reach (`instanceIds`, `null` = every instance, including
-	any joined later) and whether it is `readOnly`. A full replace, with the
-	same validation as approval (each id one of the caller's memberships).
-	Same ownership-hiding "not found" and no superuser override as
-	[`Self::revoke_oauth_grant`]. Needs a real user session (`mtu_`): an
-	`mtoa_` token never reaches GraphQL, so a connection can't widen itself.
-	Takes effect on the connection's next request — limits are read from the
-	grant on every verify — and touches no token.
-	"""
-	updateOauthGrant(id: ID!, instanceIds: [ID!], readOnly: Boolean!): OauthGrant!
 	"""
 	Full-replace a finance instance's seller settings/payment footer —
 	`InstanceUpdateShape::SetFinanceSettings`. Owner-or-superuser, the
@@ -4656,6 +4656,319 @@ type MutationRoot {
 	future invoices, never a finalized one.
 	"""
 	updateBrand(instanceId: ID!, brandId: ID!, input: BrandInput!, archived: Boolean! = false): Instance!
+	"""
+	Owner-or-superuser: set the next invoice number to be assigned by
+	`finalizeInvoice` (`db::Handler::set_last_invoice_number` writes
+	`next - 1` to the counter). Forward-only — `CONFLICT` if `next`
+	would move the counter backward. `next` must be at least 1.
+	"""
+	setNextInvoiceNumber(instanceId: ID!, next: Int!): Instance!
+	"""
+	Owner-or-superuser: the credit-note counterpart of
+	`setNextInvoiceNumber` — forward-only, `next` at least 1.
+	"""
+	setNextCreditNoteNumber(instanceId: ID!, next: Int!): Instance!
+	"""
+	Owner-or-superuser: how invoice and credit-note numbers print — a
+	prefix for each (≤ 12 characters of letters, digits, spaces and
+	`. _ -`; the invoice prefix may be blank, the credit-note one may
+	not, so the two sequences can't be confused) and a zero-padding
+	width (`1..=8`). Applies to documents issued from now on: each
+	document's number is frozen as it was printed.
+	"""
+	setNumberFormat(instanceId: ID!, invoicePrefix: String!, creditNotePrefix: String!, padding: Int!): Instance!
+	"""
+	Create a client in a finance instance. Member, like `createProject`;
+	rejects a support instance. See `ClientInput`.
+	"""
+	createClient(instanceId: ID!, input: ClientInput!): Client!
+	"""
+	Update a client — full replace, including `archived`. Id-only,
+	authorised like `updateProject` (`NOT_FOUND` for missing or not
+	yours). A change reaches its projects' drafts; a finalized invoice
+	froze its bill-to.
+	"""
+	updateClient(id: ID!, input: ClientInput!, archived: Boolean! = false): Client!
+	"""
+	Create a project in a finance instance. Member (owner or agent) —
+	managing projects/items/draft invoices is day-to-day work, not an
+	owner-only setting, per CLAUDE.md's "Finance" house rule. Rejects a
+	support instance.
+	"""
+	createProject(instanceId: ID!, input: CreateProjectInput!): Project!
+	"""
+	Update a project — full replace, including `archived`. Takes only
+	`id`; the instance it belongs to is a fact of the record, so
+	authorization happens in the body after fetching the row (mirroring
+	`require_ticket_member`) rather than a static `#[graphql(guard)]`. A
+	project that doesn't exist, or whose instance the caller isn't a
+	member of, is `NOT_FOUND` either way — no probing.
+	"""
+	updateProject(id: ID!, input: UpdateProjectInput!): Project!
+	"""
+	Record a billable item against a project. Any member of the project's
+	(finance) instance — authorised through the project, like
+	`updateProject`: `NOT_FOUND` for a missing project and a non-member
+	alike, and a superuser without a membership is a non-member. An
+	archived project takes no new items (un-archive it first). See
+	`BillableItemInput` for the validation rules.
+	"""
+	createBillableItem(projectId: ID!, input: BillableItemInput!): BillableItem!
+	"""
+	Full-replace a billable item's date/description/quantity/unit price.
+	Id-only, authorised like `updateProject` (`NOT_FOUND` for missing or
+	not yours). An unbilled item is a plain conditional update, unchanged
+	from before invoices existed. An item on a *draft* invoice stays
+	editable — the write also bumps that invoice's `version` in the same
+	transaction (`db::Handler::update_billable_item`), conditioned on it
+	still being a draft. An item on a *finalized* invoice is refused —
+	checked up front here for a clear message, and again atomically in
+	the write's condition, so a concurrent finalize is never silently
+	edited around.
+	"""
+	updateBillableItem(id: ID!, input: BillableItemInput!): BillableItem!
+	"""
+	Delete a billable item, returning its id (for the client's store).
+	Unbilled only, regardless of the item's invoice's own status — see
+	CLAUDE.md's "Finance" house rule. Deleting an item `rebillExpense`
+	made frees its expense to be re-billed again (same transaction).
+	"""
+	deleteBillableItem(id: ID!): ID!
+	"""
+	Create a draft invoice for a project, in one transaction
+	(`db::Handler::create_invoice`), from the project's unbilled items
+	(`itemIds`), lines entered directly on it (`newItems`), or both.
+	Authorised through the project like `createBillableItem` —
+	`NOT_FOUND` for a missing project or a non-member alike; an archived
+	project is allowed for `itemIds` alone (you may be finance final
+	work on a job you've since archived) but takes no `newItems`, like
+	`createBillableItem`. Every id in `itemIds` must belong to this
+	project and be currently unbilled (`CONFLICT`/`NOT_FOUND`
+	otherwise), no duplicates. Each of `newItems` is validated exactly as
+	`createBillableItem` validates its input (an omitted price takes the
+	project's default rate) and is created already on this draft — it
+	never sits in the project's unbilled pool. 1–50 items in all
+	(`MAX_INVOICE_ITEMS`). `reference` (a PO number, printed in place of
+	the project's) and `notes` are optional — see `updateInvoiceDetails`.
+	"""
+	createInvoice(projectId: ID!, itemIds: [ID!]! = [], newItems: [BillableItemInput!]! = [], reference: String, notes: String): Invoice!
+	"""
+	Set a draft's own `reference` (a PO number, printed in place of its
+	project's) and `notes` (printed above the payment details) — a full
+	replace: blank or omitted clears one. `CONFLICT` once finalized, or
+	if it changed concurrently; bumps `version`, so a finalize that read
+	the draft before this fails rather than freezing stale details.
+	"""
+	updateInvoiceDetails(invoiceId: ID!, reference: String, notes: String): Invoice!
+	"""
+	Add to a draft invoice — the project's unbilled items (`itemIds`),
+	lines entered directly on it (`newItems`), or both — in one
+	transaction (`db::Handler::add_invoice_items`) that also bumps the
+	invoice's `version`. `NOT_FOUND`/`CONFLICT` and the `newItems` rules
+	(validated like `createBillableItem`, refused for an archived
+	project) are `createInvoice`'s; `CONFLICT` if the invoice is already
+	finalized, or changed concurrently (a stale `version`).
+	"""
+	addInvoiceItems(invoiceId: ID!, itemIds: [ID!]! = [], newItems: [BillableItemInput!]! = []): Invoice!
+	"""
+	Remove items from a draft invoice, in one transaction
+	(`db::Handler::remove_invoice_items`) that also bumps the invoice's
+	`version`. Removing every item (an empty draft) is allowed —
+	finalizing one is not. `CONFLICT` if the invoice is finalized, an id
+	isn't currently on it, or the invoice changed concurrently.
+	"""
+	removeInvoiceItems(invoiceId: ID!, itemIds: [ID!]!): Invoice!
+	"""
+	Delete a draft invoice, returning its id. Draft only — a `Delete` on
+	the invoice plus `REMOVE invoice_id` on each of its items, in one
+	transaction (`db::Handler::delete_invoice`) conditioned on the
+	`version` this resolver just read.
+	"""
+	deleteInvoice(invoiceId: ID!): ID!
+	"""
+	Finalize a draft invoice — CLAUDE.md's "finalize algorithm", steps
+	1–6: re-read the items this resolver's `require_invoice_member`
+	fetch named (consistently, so this sees each item's just-attached
+	`invoice_id`), read the project and instance (requiring
+	`businessName` to be set), allocate the next number from the
+	per-instance counter, build the frozen snapshot, and write it all in
+	one conditional transaction with the number's reservation row
+	(`db::Handler::finalize_invoice`). Strictly final — no void, no
+	un-finalize; only `setInvoicePaid` may touch a finalized invoice
+	afterward. `CONFLICT` if the draft changed concurrently (a stale
+	`version`, checked both up front — via the consistent items read —
+	and in the final write's own condition).
+	
+	`issueDate` may be any valid date, past or future — backdating is how
+	an existing invoice is imported as it was issued. `number`, when given,
+	replaces step 4's counter allocation with exactly that number — for
+	importing an invoice under its original number. Owner-only, like
+	`setNextInvoiceNumber`, since it can move the same counter. Any number
+	no invoice in the instance already has is accepted, lower than the
+	counter or not; a used one is `CONFLICT`, and the invoice stays a
+	draft. A number above the counter moves the counter up to it first,
+	so automatic numbering never runs into it. The guarantee against a
+	duplicate is the number's reservation row, written in the same
+	transaction as the finalize (`db::Handler::finalize_invoice`).
+	
+	`dueDate` (`YYYY-MM-DD`, on or after `issueDate`) defaults to
+	`issueDate` + the project's payment terms (else the instance's, else
+	14 days); it is frozen onto the row and printed on the invoice.
+	"""
+	finalizeInvoice(invoiceId: ID!, issueDate: String!, number: Int, dueDate: String): Invoice!
+	"""
+	Mark a finalized invoice paid in full on `paidDate` — a shortcut for
+	`recordInvoicePayment` of its whole remaining balance — or, with
+	`null`, remove every payment recorded against it. `CONFLICT` on a
+	draft, when `paidDate` is given but nothing is owed, or if the
+	invoice changed concurrently.
+	"""
+	setInvoicePaid(invoiceId: ID!, paidDate: String): Invoice!
+	"""
+	Record a payment received against a finalized invoice: `amountCents`
+	(GST-inclusive, > 0, no more than the balance owing) on `date`. When
+	it settles the balance the invoice becomes PAID, dated by the latest
+	payment. `CONFLICT` on a draft, an already-settled invoice, or a
+	concurrent change.
+	"""
+	recordInvoicePayment(invoiceId: ID!, input: RecordPaymentInput!): Invoice!
+	"""
+	Remove one recorded payment (a mistake, a bounced transfer). The
+	invoice goes back to UNPAID if that leaves anything owing.
+	`NOT_FOUND` for a payment id not on this invoice.
+	"""
+	deleteInvoicePayment(invoiceId: ID!, paymentId: ID!): Invoice!
+	"""
+	**Irreversible.** Issue a credit note (an adjustment note, when the
+	invoice was a tax invoice) against a finalized invoice: numbered from
+	its own `CN-` sequence, frozen at once, and never editable or
+	deletable — the correction for a finalized invoice, which itself can
+	never change. `input.lines` are GST-exclusive amounts to credit;
+	omit them to credit the whole invoice (only while nothing has been
+	credited against it). The credit note's total (with GST, at the
+	invoice's own GST registration) can't exceed what's left
+	uncredited. The invoice's balance drops by that total, and if that
+	settles it, it becomes PAID as of the credit note's date. Any member;
+	sends no email (see `sendCreditNote`). `CONFLICT` on a draft or a
+	concurrent change.
+	"""
+	issueCreditNote(invoiceId: ID!, input: CreditNoteInput!): CreditNote!
+	"""
+	**Sends email.** Mail a finalized invoice to the client with its PDF
+	attached: to `input.to` (default: the project's client email) and
+	`input.cc`, at most 10 in total, with an optional covering
+	`message`. Sent from the system sender under the business name, with
+	`Reply-To` the business email — see `finance::send`. Sending is
+	this mutation's whole point, so a send failure fails it (nothing is
+	recorded); on success `sentAt`/`sentTo` are updated. Can be sent
+	again (a reminder). `CONFLICT` on a draft.
+	"""
+	sendInvoice(invoiceId: ID!, input: SendDocumentInput! = {to: [], cc: [], message: null}): Invoice!
+	"""
+	Download an invoice's PDF: a presigned URL with
+	`Content-Disposition: attachment; filename="Invoice-{displayNumber}.pdf"`
+	(`storage::Handler::presign_get_download`, filename sanitised there).
+	
+	A draft gets `Invoice-DRAFT.pdf` instead: its live content (what the
+	preview shows), rendered with "DRAFT" stamped across every page
+	(`finance::pdf::render_draft_invoice_pdf`) so a copy forwarded to a
+	client can't pass for an issued invoice. It's rendered afresh on
+	every call — a draft keeps changing — and stored under
+	`invoice-drafts/`, which the bucket expires after a day; nothing is
+	written to the invoice row.
+	
+	This is a mutation, not a query, because the *first* call for a
+	given invoice writes: it renders the frozen `snapshot` (the only input
+	`finance::pdf::render_invoice_pdf` reads), stores it, and caches the
+	key on the row (`db::Handler::set_invoice_pdf_key`). Every later call
+	presigns the cached key. Rendering is deterministic from the snapshot,
+	so two callers racing the first render each store a correct PDF of
+	the same invoice — see `finance::pdf`'s doc comment.
+	"""
+	downloadInvoicePdf(invoiceId: ID!): String!
+	"""
+	Download a credit note's PDF — `downloadInvoicePdf`'s twin: rendered
+	from the frozen snapshot on first call, cached after.
+	"""
+	downloadCreditNotePdf(creditNoteId: ID!): String!
+	"""
+	**Sends email.** `sendInvoice` for a credit note: mails it with its
+	PDF to `input.to` (default: the project's client email) and `cc`.
+	"""
+	sendCreditNote(creditNoteId: ID!, input: SendDocumentInput! = {to: [], cc: [], message: null}): CreditNote!
+	"""
+	Record an expense in a finance instance, optionally against one
+	of its projects. Any member (owner or agent); superusers without a
+	membership get nothing. Rejects a support instance. See
+	`ExpenseInput` for which fields a purchase and a vehicle trip take.
+	"""
+	createExpense(instanceId: ID!, input: ExpenseInput!): Expense!
+	"""
+	Full-replace an expense — including its category (a purchase can
+	become a trip and vice versa) and its project (omit `projectId` to
+	detach it). Id-only, `NOT_FOUND` for missing or not yours. A trip's
+	rate is looked up again from its (possibly new) date.
+	"""
+	updateExpense(id: ID!, input: ExpenseInput!): Expense!
+	"""
+	Delete an expense, returning its id. Refused (`CONFLICT`) while it
+	is re-billed — delete the billable item `rebillExpense` made first.
+	"""
+	deleteExpense(id: ID!): ID!
+	"""
+	Re-bill an expense to its project's client: create an UNBILLED
+	billable item for its cost (what was paid less the GST claimed back
+	— `db::Expense::cost_cents`; the full amount for a business not
+	registered for GST) plus `markupPercent`
+	(default 0, at most 1000, 2 dp), dated like the expense, linked to it
+	so it can't be billed twice. `description` defaults to the
+	expense's category and supplier. `gstFree` (default `false`) marks
+	the new line GST-free. Refused for an expense with no project, on an
+	archived project, or already re-billed (`CONFLICT`). Deleting the
+	item frees the expense to be re-billed again.
+	"""
+	rebillExpense(expenseId: ID!, markupPercent: String, description: String, gstFree: Boolean! = false): BillableItem!
+	"""
+	Mint a presigned PUT for an expense's receipt, at
+	`receipts/{instanceId}/{expenseId}/{random}/{filename}`. Upload the
+	file there, then call `attachExpenseReceipt` with the returned key.
+	"""
+	createExpenseReceiptUpload(expenseId: ID!, filename: String!, contentType: String!): AttachmentUpload!
+	"""
+	Attach an uploaded receipt (a key from `createExpenseReceiptUpload`
+	for this same expense) to the expense, after any earlier ones (at most
+	`db::MAX_EXPENSE_RECEIPTS`). Refused for a key belonging to another
+	expense, a file that wasn't uploaded, one over 20 MB, or one already
+	attached.
+	"""
+	attachExpenseReceipt(expenseId: ID!, key: String!, contentType: String!): Expense!
+	"""
+	Detach one of an expense's receipts. The file stays in storage, like
+	every receipt: it may back a tax claim.
+	"""
+	removeExpenseReceipt(expenseId: ID!, receiptId: ID!): Expense!
+	"""
+	A presigned download URL for one of an expense's receipts.
+	`NOT_FOUND` when it has no such receipt.
+	"""
+	downloadExpenseReceipt(expenseId: ID!, receiptId: ID!): String!
+	"""
+	The tax-year workbook for a sole trader's accountant: one financial
+	year (`financialYear` is the year it starts in — `2025` is 1 July
+	2025 – 30 June 2026) as an `.xlsx` — a Summary by the lines of the
+	ATO's Business and professional items schedule, then the sales,
+	payments, credit notes, debtors, expenses, assets and vehicle km
+	behind it (`finance::tax_year`, `finance::workbook`). `basis`
+	(default `CASH`) decides how income is counted. Returns a presigned
+	download URL.
+	
+	Member; a support instance is rejected. Never filtered by brand —
+	one ABN, one return; rows carry a brand column instead when the
+	instance has more than one. A mutation, like `downloadInvoicePdf`,
+	because it writes: the file is rendered afresh on every call and
+	stored under `exports/`, which the bucket expires after a day.
+	"""
+	downloadTaxWorkbook(instanceId: ID!, financialYear: Int!, basis: ReportBasisType! = CASH): String!
 	"""
 	Add a person to a household instance. Member; refuses another kind of
 	instance. See `HouseholdPersonInput`.
@@ -4705,6 +5018,37 @@ type MutationRoot {
 	"""
 	resolveHouseholdConflict(id: ID!, resolution: HouseholdConflictResolution!): HouseholdConflict!
 	"""
+	Record an account's closing balance on a day, as a statement shows
+	it (`balanceCents` signed from the account's perspective: money owed
+	is negative), and report whether the imported transactions agree.
+	One per account per day — recording the day again replaces it. Not in
+	the future. Any member; `NOT_FOUND` for an account that's missing or
+	not yours.
+	"""
+	recordHouseholdBalance(accountId: ID!, date: String!, balanceCents: Int!, note: String): HouseholdBalanceCheck!
+	"""
+	Delete a recorded balance (a mistyped amount or day); returns its id.
+	Transactions are untouched. Any member; `NOT_FOUND` for one that's
+	missing or not yours.
+	"""
+	removeHouseholdBalanceCheck(id: ID!): ID!
+	"""
+	Propose enrichment for up to 50 transactions (source `LLM`, each with
+	a 0–100 confidence). The whole batch is validated before anything is
+	written. A field a person set or confirmed, or that a rule set, is
+	never overwritten — it comes back in `skipped`. Applied fields are unconfirmed. The bank's
+	own facts never change. Member; refuses another kind.
+	"""
+	proposeHouseholdEnrichment(instanceId: ID!, proposals: [HouseholdEnrichmentProposal!]!): [HouseholdEnrichmentResult!]!
+	"""
+	Record a person's decision on up to 50 transactions: the values
+	given are set as theirs, `clear` removes fields, and every other
+	field already set is confirmed — so a confirmation with only a
+	`txnId` means "what's there is right". Confirmed fields are never
+	overwritten by a proposal. Member; refuses another kind.
+	"""
+	confirmHouseholdEnrichment(instanceId: ID!, confirmations: [HouseholdEnrichmentConfirmation!]!): [HouseholdEnrichmentResult!]!
+	"""
 	Add a merchant to a household instance. Names are unique in the
 	household, ignoring case. Member; refuses another kind.
 	"""
@@ -4750,22 +5094,6 @@ type MutationRoot {
 	(`more` says to call again). Member; refuses another kind.
 	"""
 	applyHouseholdRules(instanceId: ID!): HouseholdRulesApplied!
-	"""
-	Propose enrichment for up to 50 transactions (source `LLM`, each with
-	a 0–100 confidence). The whole batch is validated before anything is
-	written. A field a person set or confirmed, or that a rule set, is
-	never overwritten — it comes back in `skipped`. Applied fields are unconfirmed. The bank's
-	own facts never change. Member; refuses another kind.
-	"""
-	proposeHouseholdEnrichment(instanceId: ID!, proposals: [HouseholdEnrichmentProposal!]!): [HouseholdEnrichmentResult!]!
-	"""
-	Record a person's decision on up to 50 transactions: the values
-	given are set as theirs, `clear` removes fields, and every other
-	field already set is confirmed — so a confirmation with only a
-	`txnId` means "what's there is right". Confirmed fields are never
-	overwritten by a proposal. Member; refuses another kind.
-	"""
-	confirmHouseholdEnrichment(instanceId: ID!, confirmations: [HouseholdEnrichmentConfirmation!]!): [HouseholdEnrichmentResult!]!
 	"""
 	Flag up to 50 transactions for follow-up: the caller wants to be
 	asked about them before anything more is decided (`note` says what,
@@ -4886,6 +5214,33 @@ type MutationRoot {
 	"""
 	updateHouseholdReceipt(instanceId: ID!, receiptId: ID!, details: HouseholdReceiptDetailsInput!): HouseholdReceipt!
 	"""
+	Take a receipt off its transaction. Nothing is deleted: the row and
+	the file are kept, out of every listing and search. Member; refuses
+	another kind.
+	"""
+	removeHouseholdReceipt(instanceId: ID!, receiptId: ID!): Boolean!
+	"""
+	Replace a receipt's item list: every line that makes up its total,
+	in order. The lines must add up to `totalCents` exactly (a discount
+	is a negative line; tax, a tip or a surcharge is a line only when
+	it is added on top), and that becomes the receipt's total. At most
+	200 lines. Member; refuses another kind.
+	"""
+	setHouseholdReceiptItems(instanceId: ID!, receiptId: ID!, items: [HouseholdReceiptItemInput!]!, totalCents: Int!): HouseholdReceipt!
+	"""
+	Split a transaction by the lines of one of its receipts: each group
+	of lines becomes a part carrying the group's values, and the product
+	lines no group names become one more part with the transaction's
+	own. Lines that aren't products (tax, a tip, a discount, shipping)
+	are shared over the products in proportion unless a group names
+	them. The parts add up to the transaction's amount exactly; where
+	the receipt's total differs from it, they are scaled to it only
+	with `allowScaling`. Otherwise exactly `splitHouseholdTransaction`:
+	a proposal with a confidence, leaving a confirmed split alone.
+	Member; refuses another kind.
+	"""
+	splitHouseholdTransactionByItems(instanceId: ID!, txnId: ID!, receiptId: ID!, groups: [HouseholdItemGroupInput!]!, remainderNote: String, allowScaling: Boolean! = false, confidence: Int!): HouseholdItemSplitResult!
+	"""
 	Enter a purchase from its receipt before the bank's export has it:
 	a **provisional** transaction. It counts as spending like any
 	other, takes enrichment, a split, a spread and receipts, and is
@@ -4937,48 +5292,6 @@ type MutationRoot {
 	"""
 	voidHouseholdProvisionalTransaction(instanceId: ID!, txnId: ID!, reason: String): HouseholdTransaction!
 	"""
-	Take a receipt off its transaction. Nothing is deleted: the row and
-	the file are kept, out of every listing and search. Member; refuses
-	another kind.
-	"""
-	removeHouseholdReceipt(instanceId: ID!, receiptId: ID!): Boolean!
-	"""
-	Replace a receipt's item list: every line that makes up its total,
-	in order. The lines must add up to `totalCents` exactly (a discount
-	is a negative line; tax, a tip or a surcharge is a line only when
-	it is added on top), and that becomes the receipt's total. At most
-	200 lines. Member; refuses another kind.
-	"""
-	setHouseholdReceiptItems(instanceId: ID!, receiptId: ID!, items: [HouseholdReceiptItemInput!]!, totalCents: Int!): HouseholdReceipt!
-	"""
-	Split a transaction by the lines of one of its receipts: each group
-	of lines becomes a part carrying the group's values, and the product
-	lines no group names become one more part with the transaction's
-	own. Lines that aren't products (tax, a tip, a discount, shipping)
-	are shared over the products in proportion unless a group names
-	them. The parts add up to the transaction's amount exactly; where
-	the receipt's total differs from it, they are scaled to it only
-	with `allowScaling`. Otherwise exactly `splitHouseholdTransaction`:
-	a proposal with a confidence, leaving a confirmed split alone.
-	Member; refuses another kind.
-	"""
-	splitHouseholdTransactionByItems(instanceId: ID!, txnId: ID!, receiptId: ID!, groups: [HouseholdItemGroupInput!]!, remainderNote: String, allowScaling: Boolean! = false, confidence: Int!): HouseholdItemSplitResult!
-	"""
-	Record an account's closing balance on a day, as a statement shows
-	it (`balanceCents` signed from the account's perspective: money owed
-	is negative), and report whether the imported transactions agree.
-	One per account per day — recording the day again replaces it. Not in
-	the future. Any member; `NOT_FOUND` for an account that's missing or
-	not yours.
-	"""
-	recordHouseholdBalance(accountId: ID!, date: String!, balanceCents: Int!, note: String): HouseholdBalanceCheck!
-	"""
-	Delete a recorded balance (a mistyped amount or day); returns its id.
-	Transactions are untouched. Any member; `NOT_FOUND` for one that's
-	missing or not yours.
-	"""
-	removeHouseholdBalanceCheck(id: ID!): ID!
-	"""
 	Add a holding: one security owned by one person, or jointly in equal
 	shares. It starts empty; `addHouseholdHoldingEvents` records its
 	history. Member; refuses another kind.
@@ -5026,319 +5339,6 @@ type MutationRoot {
 	(under `exports/`, expired after a day). Member; refuses another kind.
 	"""
 	downloadHouseholdInvestmentWorkbook(instanceId: ID!, financialYear: Int!, personId: ID): String!
-	"""
-	Create a client in a finance instance. Member, like `createProject`;
-	rejects a support instance. See `ClientInput`.
-	"""
-	createClient(instanceId: ID!, input: ClientInput!): Client!
-	"""
-	Update a client — full replace, including `archived`. Id-only,
-	authorised like `updateProject` (`NOT_FOUND` for missing or not
-	yours). A change reaches its projects' drafts; a finalized invoice
-	froze its bill-to.
-	"""
-	updateClient(id: ID!, input: ClientInput!, archived: Boolean! = false): Client!
-	"""
-	Create a project in a finance instance. Member (owner or agent) —
-	managing projects/items/draft invoices is day-to-day work, not an
-	owner-only setting, per CLAUDE.md's "Finance" house rule. Rejects a
-	support instance.
-	"""
-	createProject(instanceId: ID!, input: CreateProjectInput!): Project!
-	"""
-	Update a project — full replace, including `archived`. Takes only
-	`id`; the instance it belongs to is a fact of the record, so
-	authorization happens in the body after fetching the row (mirroring
-	`require_ticket_member`) rather than a static `#[graphql(guard)]`. A
-	project that doesn't exist, or whose instance the caller isn't a
-	member of, is `NOT_FOUND` either way — no probing.
-	"""
-	updateProject(id: ID!, input: UpdateProjectInput!): Project!
-	"""
-	Record a billable item against a project. Any member of the project's
-	(finance) instance — authorised through the project, like
-	`updateProject`: `NOT_FOUND` for a missing project and a non-member
-	alike, and a superuser without a membership is a non-member. An
-	archived project takes no new items (un-archive it first). See
-	`BillableItemInput` for the validation rules.
-	"""
-	createBillableItem(projectId: ID!, input: BillableItemInput!): BillableItem!
-	"""
-	Full-replace a billable item's date/description/quantity/unit price.
-	Id-only, authorised like `updateProject` (`NOT_FOUND` for missing or
-	not yours). An unbilled item is a plain conditional update, unchanged
-	from before invoices existed. An item on a *draft* invoice stays
-	editable — the write also bumps that invoice's `version` in the same
-	transaction (`db::Handler::update_billable_item`), conditioned on it
-	still being a draft. An item on a *finalized* invoice is refused —
-	checked up front here for a clear message, and again atomically in
-	the write's condition, so a concurrent finalize is never silently
-	edited around.
-	"""
-	updateBillableItem(id: ID!, input: BillableItemInput!): BillableItem!
-	"""
-	Delete a billable item, returning its id (for the client's store).
-	Unbilled only, regardless of the item's invoice's own status — see
-	CLAUDE.md's "Finance" house rule. Deleting an item `rebillExpense`
-	made frees its expense to be re-billed again (same transaction).
-	"""
-	deleteBillableItem(id: ID!): ID!
-	"""
-	Record an expense in a finance instance, optionally against one
-	of its projects. Any member (owner or agent); superusers without a
-	membership get nothing. Rejects a support instance. See
-	`ExpenseInput` for which fields a purchase and a vehicle trip take.
-	"""
-	createExpense(instanceId: ID!, input: ExpenseInput!): Expense!
-	"""
-	Full-replace an expense — including its category (a purchase can
-	become a trip and vice versa) and its project (omit `projectId` to
-	detach it). Id-only, `NOT_FOUND` for missing or not yours. A trip's
-	rate is looked up again from its (possibly new) date.
-	"""
-	updateExpense(id: ID!, input: ExpenseInput!): Expense!
-	"""
-	Delete an expense, returning its id. Refused (`CONFLICT`) while it
-	is re-billed — delete the billable item `rebillExpense` made first.
-	"""
-	deleteExpense(id: ID!): ID!
-	"""
-	Create a draft invoice for a project, in one transaction
-	(`db::Handler::create_invoice`), from the project's unbilled items
-	(`itemIds`), lines entered directly on it (`newItems`), or both.
-	Authorised through the project like `createBillableItem` —
-	`NOT_FOUND` for a missing project or a non-member alike; an archived
-	project is allowed for `itemIds` alone (you may be finance final
-	work on a job you've since archived) but takes no `newItems`, like
-	`createBillableItem`. Every id in `itemIds` must belong to this
-	project and be currently unbilled (`CONFLICT`/`NOT_FOUND`
-	otherwise), no duplicates. Each of `newItems` is validated exactly as
-	`createBillableItem` validates its input (an omitted price takes the
-	project's default rate) and is created already on this draft — it
-	never sits in the project's unbilled pool. 1–50 items in all
-	(`MAX_INVOICE_ITEMS`). `reference` (a PO number, printed in place of
-	the project's) and `notes` are optional — see `updateInvoiceDetails`.
-	"""
-	createInvoice(projectId: ID!, itemIds: [ID!]! = [], newItems: [BillableItemInput!]! = [], reference: String, notes: String): Invoice!
-	"""
-	Set a draft's own `reference` (a PO number, printed in place of its
-	project's) and `notes` (printed above the payment details) — a full
-	replace: blank or omitted clears one. `CONFLICT` once finalized, or
-	if it changed concurrently; bumps `version`, so a finalize that read
-	the draft before this fails rather than freezing stale details.
-	"""
-	updateInvoiceDetails(invoiceId: ID!, reference: String, notes: String): Invoice!
-	"""
-	Add to a draft invoice — the project's unbilled items (`itemIds`),
-	lines entered directly on it (`newItems`), or both — in one
-	transaction (`db::Handler::add_invoice_items`) that also bumps the
-	invoice's `version`. `NOT_FOUND`/`CONFLICT` and the `newItems` rules
-	(validated like `createBillableItem`, refused for an archived
-	project) are `createInvoice`'s; `CONFLICT` if the invoice is already
-	finalized, or changed concurrently (a stale `version`).
-	"""
-	addInvoiceItems(invoiceId: ID!, itemIds: [ID!]! = [], newItems: [BillableItemInput!]! = []): Invoice!
-	"""
-	Remove items from a draft invoice, in one transaction
-	(`db::Handler::remove_invoice_items`) that also bumps the invoice's
-	`version`. Removing every item (an empty draft) is allowed —
-	finalizing one is not. `CONFLICT` if the invoice is finalized, an id
-	isn't currently on it, or the invoice changed concurrently.
-	"""
-	removeInvoiceItems(invoiceId: ID!, itemIds: [ID!]!): Invoice!
-	"""
-	Delete a draft invoice, returning its id. Draft only — a `Delete` on
-	the invoice plus `REMOVE invoice_id` on each of its items, in one
-	transaction (`db::Handler::delete_invoice`) conditioned on the
-	`version` this resolver just read.
-	"""
-	deleteInvoice(invoiceId: ID!): ID!
-	"""
-	Finalize a draft invoice — CLAUDE.md's "finalize algorithm", steps
-	1–6: re-read the items this resolver's `require_invoice_member`
-	fetch named (consistently, so this sees each item's just-attached
-	`invoice_id`), read the project and instance (requiring
-	`businessName` to be set), allocate the next number from the
-	per-instance counter, build the frozen snapshot, and write it all in
-	one conditional transaction with the number's reservation row
-	(`db::Handler::finalize_invoice`). Strictly final — no void, no
-	un-finalize; only `setInvoicePaid` may touch a finalized invoice
-	afterward. `CONFLICT` if the draft changed concurrently (a stale
-	`version`, checked both up front — via the consistent items read —
-	and in the final write's own condition).
-	
-	`issueDate` may be any valid date, past or future — backdating is how
-	an existing invoice is imported as it was issued. `number`, when given,
-	replaces step 4's counter allocation with exactly that number — for
-	importing an invoice under its original number. Owner-only, like
-	`setNextInvoiceNumber`, since it can move the same counter. Any number
-	no invoice in the instance already has is accepted, lower than the
-	counter or not; a used one is `CONFLICT`, and the invoice stays a
-	draft. A number above the counter moves the counter up to it first,
-	so automatic numbering never runs into it. The guarantee against a
-	duplicate is the number's reservation row, written in the same
-	transaction as the finalize (`db::Handler::finalize_invoice`).
-	
-	`dueDate` (`YYYY-MM-DD`, on or after `issueDate`) defaults to
-	`issueDate` + the project's payment terms (else the instance's, else
-	14 days); it is frozen onto the row and printed on the invoice.
-	"""
-	finalizeInvoice(invoiceId: ID!, issueDate: String!, number: Int, dueDate: String): Invoice!
-	"""
-	Mark a finalized invoice paid in full on `paidDate` — a shortcut for
-	`recordInvoicePayment` of its whole remaining balance — or, with
-	`null`, remove every payment recorded against it. `CONFLICT` on a
-	draft, when `paidDate` is given but nothing is owed, or if the
-	invoice changed concurrently.
-	"""
-	setInvoicePaid(invoiceId: ID!, paidDate: String): Invoice!
-	"""
-	Record a payment received against a finalized invoice: `amountCents`
-	(GST-inclusive, > 0, no more than the balance owing) on `date`. When
-	it settles the balance the invoice becomes PAID, dated by the latest
-	payment. `CONFLICT` on a draft, an already-settled invoice, or a
-	concurrent change.
-	"""
-	recordInvoicePayment(invoiceId: ID!, input: RecordPaymentInput!): Invoice!
-	"""
-	Remove one recorded payment (a mistake, a bounced transfer). The
-	invoice goes back to UNPAID if that leaves anything owing.
-	`NOT_FOUND` for a payment id not on this invoice.
-	"""
-	deleteInvoicePayment(invoiceId: ID!, paymentId: ID!): Invoice!
-	"""
-	**Sends email.** Mail a finalized invoice to the client with its PDF
-	attached: to `input.to` (default: the project's client email) and
-	`input.cc`, at most 10 in total, with an optional covering
-	`message`. Sent from the system sender under the business name, with
-	`Reply-To` the business email — see `finance::send`. Sending is
-	this mutation's whole point, so a send failure fails it (nothing is
-	recorded); on success `sentAt`/`sentTo` are updated. Can be sent
-	again (a reminder). `CONFLICT` on a draft.
-	"""
-	sendInvoice(invoiceId: ID!, input: SendDocumentInput! = {to: [], cc: [], message: null}): Invoice!
-	"""
-	Download an invoice's PDF: a presigned URL with
-	`Content-Disposition: attachment; filename="Invoice-{displayNumber}.pdf"`
-	(`storage::Handler::presign_get_download`, filename sanitised there).
-	
-	A draft gets `Invoice-DRAFT.pdf` instead: its live content (what the
-	preview shows), rendered with "DRAFT" stamped across every page
-	(`finance::pdf::render_draft_invoice_pdf`) so a copy forwarded to a
-	client can't pass for an issued invoice. It's rendered afresh on
-	every call — a draft keeps changing — and stored under
-	`invoice-drafts/`, which the bucket expires after a day; nothing is
-	written to the invoice row.
-	
-	This is a mutation, not a query, because the *first* call for a
-	given invoice writes: it renders the frozen `snapshot` (the only input
-	`finance::pdf::render_invoice_pdf` reads), stores it, and caches the
-	key on the row (`db::Handler::set_invoice_pdf_key`). Every later call
-	presigns the cached key. Rendering is deterministic from the snapshot,
-	so two callers racing the first render each store a correct PDF of
-	the same invoice — see `finance::pdf`'s doc comment.
-	"""
-	downloadInvoicePdf(invoiceId: ID!): String!
-	"""
-	The tax-year workbook for a sole trader's accountant: one financial
-	year (`financialYear` is the year it starts in — `2025` is 1 July
-	2025 – 30 June 2026) as an `.xlsx` — a Summary by the lines of the
-	ATO's Business and professional items schedule, then the sales,
-	payments, credit notes, debtors, expenses, assets and vehicle km
-	behind it (`finance::tax_year`, `finance::workbook`). `basis`
-	(default `CASH`) decides how income is counted. Returns a presigned
-	download URL.
-	
-	Member; a support instance is rejected. Never filtered by brand —
-	one ABN, one return; rows carry a brand column instead when the
-	instance has more than one. A mutation, like `downloadInvoicePdf`,
-	because it writes: the file is rendered afresh on every call and
-	stored under `exports/`, which the bucket expires after a day.
-	"""
-	downloadTaxWorkbook(instanceId: ID!, financialYear: Int!, basis: ReportBasisType! = CASH): String!
-	"""
-	**Irreversible.** Issue a credit note (an adjustment note, when the
-	invoice was a tax invoice) against a finalized invoice: numbered from
-	its own `CN-` sequence, frozen at once, and never editable or
-	deletable — the correction for a finalized invoice, which itself can
-	never change. `input.lines` are GST-exclusive amounts to credit;
-	omit them to credit the whole invoice (only while nothing has been
-	credited against it). The credit note's total (with GST, at the
-	invoice's own GST registration) can't exceed what's left
-	uncredited. The invoice's balance drops by that total, and if that
-	settles it, it becomes PAID as of the credit note's date. Any member;
-	sends no email (see `sendCreditNote`). `CONFLICT` on a draft or a
-	concurrent change.
-	"""
-	issueCreditNote(invoiceId: ID!, input: CreditNoteInput!): CreditNote!
-	"""
-	Download a credit note's PDF — `downloadInvoicePdf`'s twin: rendered
-	from the frozen snapshot on first call, cached after.
-	"""
-	downloadCreditNotePdf(creditNoteId: ID!): String!
-	"""
-	**Sends email.** `sendInvoice` for a credit note: mails it with its
-	PDF to `input.to` (default: the project's client email) and `cc`.
-	"""
-	sendCreditNote(creditNoteId: ID!, input: SendDocumentInput! = {to: [], cc: [], message: null}): CreditNote!
-	"""
-	Re-bill an expense to its project's client: create an UNBILLED
-	billable item for its cost (what was paid less the GST claimed back
-	— `db::Expense::cost_cents`; the full amount for a business not
-	registered for GST) plus `markupPercent`
-	(default 0, at most 1000, 2 dp), dated like the expense, linked to it
-	so it can't be billed twice. `description` defaults to the
-	expense's category and supplier. `gstFree` (default `false`) marks
-	the new line GST-free. Refused for an expense with no project, on an
-	archived project, or already re-billed (`CONFLICT`). Deleting the
-	item frees the expense to be re-billed again.
-	"""
-	rebillExpense(expenseId: ID!, markupPercent: String, description: String, gstFree: Boolean! = false): BillableItem!
-	"""
-	Mint a presigned PUT for an expense's receipt, at
-	`receipts/{instanceId}/{expenseId}/{random}/{filename}`. Upload the
-	file there, then call `attachExpenseReceipt` with the returned key.
-	"""
-	createExpenseReceiptUpload(expenseId: ID!, filename: String!, contentType: String!): AttachmentUpload!
-	"""
-	Attach an uploaded receipt (a key from `createExpenseReceiptUpload`
-	for this same expense) to the expense, after any earlier ones (at most
-	`db::MAX_EXPENSE_RECEIPTS`). Refused for a key belonging to another
-	expense, a file that wasn't uploaded, one over 20 MB, or one already
-	attached.
-	"""
-	attachExpenseReceipt(expenseId: ID!, key: String!, contentType: String!): Expense!
-	"""
-	Detach one of an expense's receipts. The file stays in storage, like
-	every receipt: it may back a tax claim.
-	"""
-	removeExpenseReceipt(expenseId: ID!, receiptId: ID!): Expense!
-	"""
-	A presigned download URL for one of an expense's receipts.
-	`NOT_FOUND` when it has no such receipt.
-	"""
-	downloadExpenseReceipt(expenseId: ID!, receiptId: ID!): String!
-	"""
-	Owner-or-superuser: set the next invoice number to be assigned by
-	`finalizeInvoice` (`db::Handler::set_last_invoice_number` writes
-	`next - 1` to the counter). Forward-only — `CONFLICT` if `next`
-	would move the counter backward. `next` must be at least 1.
-	"""
-	setNextInvoiceNumber(instanceId: ID!, next: Int!): Instance!
-	"""
-	Owner-or-superuser: the credit-note counterpart of
-	`setNextInvoiceNumber` — forward-only, `next` at least 1.
-	"""
-	setNextCreditNoteNumber(instanceId: ID!, next: Int!): Instance!
-	"""
-	Owner-or-superuser: how invoice and credit-note numbers print — a
-	prefix for each (≤ 12 characters of letters, digits, spaces and
-	`. _ -`; the invoice prefix may be blank, the credit-note one may
-	not, so the two sequences can't be confused) and a zero-padding
-	width (`1..=8`). Applies to documents issued from now on: each
-	document's number is frozen as it was printed.
-	"""
-	setNumberFormat(instanceId: ID!, invoicePrefix: String!, creditNotePrefix: String!, padding: Int!): Instance!
 }
 
 """
@@ -5516,6 +5516,10 @@ type PublicInstance {
 
 type QueryRoot {
 	"""
+	API build version — the git commit this server was built from.
+	"""
+	version: String!
+	"""
 	Look up an OAuth client + redirect URI before showing the consent
 	screen. Deliberately returns nothing about the client beyond its
 	(self-claimed, since registration is unauthenticated) name and the
@@ -5525,10 +5529,6 @@ type QueryRoot {
 	"""
 	oauthAuthorizationRequest(clientId: String!, redirectUri: String!): OauthAuthorizationRequest!
 	"""
-	API build version — the git commit this server was built from.
-	"""
-	version: String!
-	"""
 	The authenticated caller's own user record. Guarded on `Authenticated`
 	(the only requirement Toolbox's guard enum offers that fits a "must
 	have *some* credential" query), but only a `User` principal actually has
@@ -5536,6 +5536,19 @@ type QueryRoot {
 	error below rather than some confusing "not found".
 	"""
 	me: User!
+	"""
+	Every user, sorted by email — the admin user list. Superuser-only.
+	"""
+	adminUsers: [User!]!
+	"""
+	One user by id; `null` if no user has that id. Superuser-only. The
+	returned `User`'s `memberships` field is how the admin user page
+	shows which instances this user belongs to and in what role — see
+	[`User::memberships`]'s doc comment for why that field, not a
+	separate superuser-only one, is reused here. `passkeys` stays
+	self-only even when reached this way — see that field's doc comment.
+	"""
+	adminUser(id: ID!): User
 	"""
 	Resolve a slug (from a URL: `/app/:slug`) to the full instance record.
 	Requires *some* authenticated user (checked here, not via a static
@@ -5548,13 +5561,23 @@ type QueryRoot {
 	"""
 	instance(slug: String!): Instance
 	"""
-	Every instance with public ticket submission enabled — the bare
-	`/submit` list. Unauthenticated by design (this is how an anonymous
-	visitor finds which organisations accept public tickets), and
-	deliberately exposes only `name`/`slug`: see [`PublicInstance`]'s doc
-	comment for why nothing else about a tenant may leak here.
+	Every instance, **including soft-deleted ones**, sorted by name — the
+	admin instance list. Superuser-only; unlike every other way an
+	`Instance` is reached, this deliberately does not filter `deleted`
+	out, since restoring a deleted instance is exactly what this list is
+	for. A superuser reaching an instance this way still gets no ticket
+	access to it — see `CLAUDE.md`'s superuser boundary house rule; this
+	query and `adminInstance` expose settings-shaped data only
+	(`Instance`'s own fields, `inboundAddresses`, `members`), never a
+	`tickets`/`ticket` path, because `Instance` has none.
 	"""
-	publicInstances: [PublicInstance!]!
+	adminInstances: [Instance!]!
+	"""
+	One instance by id, including a soft-deleted one; `null` if no
+	instance has that id at all. Superuser-only — see
+	[`Self::admin_instances`]'s doc comment.
+	"""
+	adminInstance(id: ID!): Instance
 	"""
 	One of the four ticket listing views, as a Relay connection ordered
 	newest-activity-first. `status` defaults to `OPEN`; `DELETED` is
@@ -5590,6 +5613,25 @@ type QueryRoot {
 	"""
 	ticket(id: ID!): Ticket
 	"""
+	Every instance with public ticket submission enabled — the bare
+	`/submit` list. Unauthenticated by design (this is how an anonymous
+	visitor finds which organisations accept public tickets), and
+	deliberately exposes only `name`/`slug`: see [`PublicInstance`]'s doc
+	comment for why nothing else about a tenant may leak here.
+	"""
+	publicInstances: [PublicInstance!]!
+	"""
+	Every client of a finance instance, sorted by name
+	case-insensitively. Unpaginated, like `projects`, with the same
+	guard and kind check.
+	"""
+	clients(instanceId: ID!, includeArchived: Boolean! = false): [Client!]!
+	"""
+	Fetch a single client by id — `null` for one that doesn't exist or
+	that the caller can't see, exactly like `project`.
+	"""
+	client(id: ID!): Client
+	"""
 	Every project for a finance instance, sorted by name
 	case-insensitively — the projects list page's data source.
 	Unpaginated, like `Instance.inboundAddresses` (see
@@ -5608,6 +5650,119 @@ type QueryRoot {
 	[`Self::ticket`]'s no-probing posture.
 	"""
 	project(id: ID!): Project
+	"""
+	Billable items in a finance instance — every project's, or one
+	project's when `projectId` is given — as a Relay connection, newest
+	`date` first (see `db::Handler::list_billable_items`). Forward-only
+	(`first`/`after`). Member of `instanceId`; a support instance is
+	rejected with a plain validation error (like `projects`), and a
+	`projectId` that doesn't exist or belongs to another instance is
+	`NOT_FOUND` either way. Superusers get nothing — they don't pass
+	`Member`.
+	"""
+	billableItems(instanceId: ID!, projectId: ID, filter: BillableItemFilterType! = ALL, first: Int, after: String): BillableItemConnection!
+	"""
+	Invoices in a finance instance — every project's, or one
+	project's when `projectId` is given — as a Relay connection, newest
+	`createdAt` first (see `db::Handler::list_invoices`). Same posture as
+	[`Self::billable_items`]: member of `instanceId`, support instance
+	rejected with a plain validation error, `projectId` from another
+	instance is `NOT_FOUND`, superusers get nothing.
+	"""
+	invoices(		instanceId: ID!,		projectId: ID,		filter: InvoiceFilterType! = ALL,
+		"""
+		Only this brand's (`"default"` for the default brand).
+		"""
+		brandId: ID,		first: Int,		after: String
+	): InvoiceConnection!
+	"""
+	Fetch a single invoice by id. Reachable only by a member of its
+	(finance) instance — missing, wrong instance, and belonging to a
+	support instance are all reported identically — `null` — mirroring
+	[`Self::project`]'s no-probing posture. A strongly consistent
+	`GetItem` (`get_invoice_consistent`), not the dataloader path: the web
+	app navigates straight here right after `createInvoice`/
+	`finalizeInvoice`, so an eventually consistent read could still show
+	"not found" for an invoice this same request just created.
+	"""
+	invoice(id: ID!): Invoice
+	"""
+	Credit notes in a finance instance — all of them, or one
+	invoice's when `invoiceId` is given — as a Relay connection, newest
+	first. Same posture as [`Self::invoices`].
+	"""
+	creditNotes(		instanceId: ID!,		invoiceId: ID,
+		"""
+		Only this brand's (`"default"` for the default brand).
+		"""
+		brandId: ID,		first: Int,		after: String
+	): CreditNoteConnection!
+	"""
+	One credit note by id — `null` for missing, not-yours and a support
+	instance alike, like [`Self::invoice`].
+	"""
+	creditNote(id: ID!): CreditNote
+	"""
+	Expenses in a finance instance — all of them, or one project's
+	when `projectId` is given — as a Relay connection, newest `date`
+	first. Same posture as [`Self::billable_items`]: member of
+	`instanceId`, support instance rejected with a plain validation
+	error, `projectId` from another instance is `NOT_FOUND`, superusers
+	get nothing. `category` narrows to one category.
+	"""
+	expenses(		instanceId: ID!,		projectId: ID,		category: ExpenseCategoryType,
+		"""
+		Only this brand's (`"default"` for the default brand).
+		"""
+		brandId: ID,		first: Int,		after: String
+	): ExpenseConnection!
+	"""
+	The caller's own cents-per-km trips in `instanceId` for one
+	financial year (`financialYear` is the year it starts in; defaults to
+	the current one, by UTC date) against the ATO's 5,000 km cap.
+	Self-only by construction — it only ever sums the caller's trips,
+	since the cap applies per person. Member; support instance rejected
+	like `expenses`.
+	"""
+	vehicleKmSummary(instanceId: ID!, financialYear: Int): VehicleKmSummary!
+	"""
+	The BAS figures for `from..=to` (`YYYY-MM-DD`, at most 2 years
+	apart): sales and GST on sales (G1/1A) from finalized invoices,
+	credit notes and payments on the chosen `basis`, and purchases and
+	GST on purchases (1B) from expenses by their date. See
+	`finance::report::gst_summary` for exactly how each basis counts.
+	Member; a support instance is rejected.
+	"""
+	gstReport(		instanceId: ID!,		from: String!,		to: String!,		basis: ReportBasisType!,
+		"""
+		Only this brand's (`"default"` for the default brand).
+		"""
+		brandId: ID
+	): GstReport!
+	"""
+	Aged receivables: every finalized invoice with a balance owing,
+	bucketed by days past due as of today (UTC). Member; a support
+	instance is rejected.
+	"""
+	receivables(		instanceId: ID!,
+		"""
+		Only this brand's (`"default"` for the default brand).
+		"""
+		brandId: ID
+	): ReceivablesReport!
+	"""
+	A CSV export for `from..=to` (`YYYY-MM-DD`, at most 2 years apart):
+	finalized invoices by issue date, credit notes by issue date,
+	payments by payment date, or expenses by date. Returned as the CSV
+	text itself; the web app saves it as a file. Member; a support
+	instance is rejected. See `finance::csv`.
+	"""
+	financeExport(		instanceId: ID!,		kind: CsvExportType!,		from: String!,		to: String!,
+		"""
+		Only this brand's (`"default"` for the default brand).
+		"""
+		brandId: ID
+	): String!
 	"""
 	The people of a household instance (account holders and who
 	spending is for), by name. Archived ones are hidden unless
@@ -5668,10 +5823,52 @@ type QueryRoot {
 	"""
 	householdImportChecklist(instanceId: ID!, dueAfterDays: Int): HouseholdImportChecklist!
 	"""
+	Balances read off statements, each with what the imported
+	transactions say about it (`status`, worked out on every read) —
+	every account's, grouped by account and oldest first, or one's.
+	Member; refuses another kind.
+	"""
+	householdBalanceChecks(instanceId: ID!, accountId: ID): [HouseholdBalanceCheck!]!
+	"""
+	The instance's transactions with these ids (at most 100), in the
+	order asked — how a client reads the other side of a link
+	(`transferTxnId`, `refundOfTxnId`). An id that is missing or belongs
+	to another instance is left out. Member; refuses another kind.
+	"""
+	householdTransactionsById(instanceId: ID!, ids: [ID!]!): [HouseholdTransaction!]!
+	"""
+	A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
+	at most two years), oldest first — every account's, or one's —
+	optionally narrowed by `filter` (a search, amount, merchant, receipt…).
+	Member; refuses another kind.
+	"""
+	householdTransactions(instanceId: ID!, accountId: ID, from: String!, to: String!, filter: HouseholdTransactionFilter): [HouseholdTransaction!]!
+	"""
+	The receipt lines that make a household instance's transactions
+	dated `from..=to` match `householdTransactions(filter: { search })`
+	— why each is in the list. None for a transaction whose own text
+	(description, merchant, tags…) already has every word, and none at
+	all without a `search`. Member; refuses another kind.
+	"""
+	householdTransactionSearchLines(instanceId: ID!, accountId: ID, from: String!, to: String!, search: String): [HouseholdSearchLine!]!
+	"""
+	How many of a household instance's transactions dated `from..=to`
+	(at most two years; every account's, or one's) need each kind of
+	attention — every issue listed, zeros included. List them with
+	`householdTransactions(filter: { issue })`. Member; refuses another
+	kind.
+	"""
+	householdTransactionIssueCounts(instanceId: ID!, accountId: ID, from: String!, to: String!): [HouseholdTxnIssueCount!]!
+	"""
 	The household category list — fixed in code, the same for every
 	household. A transaction's `category` is one of these ids.
 	"""
 	householdCategories: [HouseholdCategory!]!
+	"""
+	Every change to one transaction's enrichment, newest first. Any
+	member; `NOT_FOUND` for a transaction that's missing or not yours.
+	"""
+	householdEnrichmentHistory(txnId: ID!): [HouseholdEnrichmentEvent!]!
 	"""
 	A household instance's merchants, by name. Member; refuses another
 	kind.
@@ -5684,25 +5881,6 @@ type QueryRoot {
 	"""
 	householdEvents(instanceId: ID!, includeArchived: Boolean! = false): [HouseholdEvent!]!
 	"""
-	A household's investments as they stand: each holding's units, cost
-	base, parcels, history and return, worked out from what was recorded,
-	with totals per set of owners. `personId` keeps only holdings that
-	person owns or part-owns. Figures are AUD. Member; refuses another
-	kind.
-	"""
-	householdPortfolio(instanceId: ID!, personId: ID): HouseholdPortfolio!
-	"""
-	One holding. `null` when it's missing or not yours.
-	"""
-	householdHolding(id: ID!): HouseholdHoldingInfo
-	"""
-	Capital gains and dividends for one Australian financial year
-	(`financialYear` is the year it starts in), per person; a joint
-	holding's are shared equally. A guide for an accountant, not advice.
-	Member; refuses another kind.
-	"""
-	householdInvestmentTaxYear(instanceId: ID!, financialYear: Int!, personId: ID): HouseholdInvestmentTaxYear!
-	"""
 	A household instance's rules, in the order they run. Member; refuses
 	another kind.
 	"""
@@ -5714,6 +5892,25 @@ type QueryRoot {
 	"""
 	householdRuleMatches(instanceId: ID!, match: HouseholdRuleMatchInput!, limit: Int! = 20): HouseholdRuleMatches!
 	"""
+	The review queue: transactions with no kind yet, or with a field
+	proposed below `belowConfidence` that nobody has confirmed — oldest
+	first, at most `limit` (≤ 200), with the total and the number of open
+	import conflicts. Member; refuses another kind.
+	"""
+	householdNeedsReview(instanceId: ID!, accountId: ID, belowConfidence: Int! = 80, limit: Int! = 50): HouseholdReviewQueue!
+	"""
+	Every transaction with a value nobody has confirmed yet, oldest
+	first — what the web's review page works through. Member; refuses
+	another kind.
+	"""
+	householdUnconfirmedTransactions(instanceId: ID!): [HouseholdTransaction!]!
+	"""
+	The transactions a person flagged for follow-up
+	(`flagHouseholdFollowUp`), oldest first: they are waiting to be asked
+	about each. Member; refuses another kind.
+	"""
+	householdFollowUps(instanceId: ID!): [HouseholdTransaction!]!
+	"""
 	Pairs that look like one transfer between two of the household's
 	accounts, among the transactions dated `from` to `to` (at most two
 	years): equal and opposite amounts in the same currency, in
@@ -5724,6 +5921,47 @@ type QueryRoot {
 	`linkHouseholdTransfer`. Member; refuses another kind.
 	"""
 	householdTransferSuggestions(instanceId: ID!, from: String!, to: String!, maxDaysApart: Int! = 3, limit: Int! = 50): HouseholdTransferSuggestions!
+	"""
+	The receipts attached to these transactions (at most 100), each with
+	its item list — files, what they say, and the lines on them. A
+	transaction of another instance simply has none. Member; refuses
+	another kind.
+	"""
+	householdReceipts(instanceId: ID!, txnIds: [ID!]!): [HouseholdReceipt!]!
+	"""
+	Every transaction of the instance that has a receipt, with how many
+	— for marking them in a list without asking about each. Removed
+	receipts aren't counted. Member; refuses another kind.
+	"""
+	householdReceiptCounts(instanceId: ID!): [HouseholdReceiptCount!]!
+	"""
+	One receipt with its item list. `NOT_FOUND` for a receipt that's
+	missing, removed or another instance's. Member; refuses another kind.
+	"""
+	householdReceipt(instanceId: ID!, receiptId: ID!): HouseholdReceipt!
+	"""
+	A short-lived download link for a receipt's file and, with `inline`,
+	the file itself as base64 when it is at most 3 MB. `NOT_FOUND` for a
+	receipt that's missing, removed or another instance's. Member;
+	refuses another kind.
+	"""
+	householdReceiptFile(instanceId: ID!, receiptId: ID!, inline: Boolean! = false): HouseholdReceiptFile!
+	"""
+	Search the lines of every attached receipt by name: a line matches
+	when its name contains every word of `query` (ignoring case), dated
+	`from..=to` — at most two years, by default the two years to today —
+	newest first, at most `limit` (50; 200 at most). Member; refuses
+	another kind.
+	"""
+	householdReceiptItems(instanceId: ID!, query: String!, from: String, to: String, limit: Int): HouseholdReceiptItemMatches!
+	"""
+	Provisional transactions still waiting for their bank transaction
+	(entered from a receipt by `createHouseholdProvisionalTransaction`,
+	not yet matched or voided), oldest first — each with whether it is
+	`stale` and the imported transactions that could be its bank side.
+	Member; refuses another kind.
+	"""
+	householdProvisionalTransactions(instanceId: ID!): [HouseholdProvisionalItem!]!
 	"""
 	What the household spent from `from` to `to` (at most two years),
 	in AUD cents, grouped one way. Only kind `SPEND`, net of `REFUND`,
@@ -5757,262 +5995,24 @@ type QueryRoot {
 	"""
 	householdSpendingLines(instanceId: ID!, from: String!, to: String!, accountId: ID, basis: HouseholdSpendingBasis! = SPREAD): HouseholdSpendingLines!
 	"""
-	The review queue: transactions with no kind yet, or with a field
-	proposed below `belowConfidence` that nobody has confirmed — oldest
-	first, at most `limit` (≤ 200), with the total and the number of open
-	import conflicts. Member; refuses another kind.
-	"""
-	householdNeedsReview(instanceId: ID!, accountId: ID, belowConfidence: Int! = 80, limit: Int! = 50): HouseholdReviewQueue!
-	"""
-	Every transaction with a value nobody has confirmed yet, oldest
-	first — what the web's review page works through. Member; refuses
-	another kind.
-	"""
-	householdUnconfirmedTransactions(instanceId: ID!): [HouseholdTransaction!]!
-	"""
-	The transactions a person flagged for follow-up
-	(`flagHouseholdFollowUp`), oldest first: they are waiting to be asked
-	about each. Member; refuses another kind.
-	"""
-	householdFollowUps(instanceId: ID!): [HouseholdTransaction!]!
-	"""
-	The instance's transactions with these ids (at most 100), in the
-	order asked — how a client reads the other side of a link
-	(`transferTxnId`, `refundOfTxnId`). An id that is missing or belongs
-	to another instance is left out. Member; refuses another kind.
-	"""
-	householdTransactionsById(instanceId: ID!, ids: [ID!]!): [HouseholdTransaction!]!
-	"""
-	The receipts attached to these transactions (at most 100), each with
-	its item list — files, what they say, and the lines on them. A
-	transaction of another instance simply has none. Member; refuses
-	another kind.
-	"""
-	householdReceipts(instanceId: ID!, txnIds: [ID!]!): [HouseholdReceipt!]!
-	"""
-	Every transaction of the instance that has a receipt, with how many
-	— for marking them in a list without asking about each. Removed
-	receipts aren't counted. Member; refuses another kind.
-	"""
-	householdReceiptCounts(instanceId: ID!): [HouseholdReceiptCount!]!
-	"""
-	One receipt with its item list. `NOT_FOUND` for a receipt that's
-	missing, removed or another instance's. Member; refuses another kind.
-	"""
-	householdReceipt(instanceId: ID!, receiptId: ID!): HouseholdReceipt!
-	"""
-	A short-lived download link for a receipt's file and, with `inline`,
-	the file itself as base64 when it is at most 3 MB. `NOT_FOUND` for a
-	receipt that's missing, removed or another instance's. Member;
-	refuses another kind.
-	"""
-	householdReceiptFile(instanceId: ID!, receiptId: ID!, inline: Boolean! = false): HouseholdReceiptFile!
-	"""
-	Provisional transactions still waiting for their bank transaction
-	(entered from a receipt by `createHouseholdProvisionalTransaction`,
-	not yet matched or voided), oldest first — each with whether it is
-	`stale` and the imported transactions that could be its bank side.
-	Member; refuses another kind.
-	"""
-	householdProvisionalTransactions(instanceId: ID!): [HouseholdProvisionalItem!]!
-	"""
-	Search the lines of every attached receipt by name: a line matches
-	when its name contains every word of `query` (ignoring case), dated
-	`from..=to` — at most two years, by default the two years to today —
-	newest first, at most `limit` (50; 200 at most). Member; refuses
-	another kind.
-	"""
-	householdReceiptItems(instanceId: ID!, query: String!, from: String, to: String, limit: Int): HouseholdReceiptItemMatches!
-	"""
-	Every change to one transaction's enrichment, newest first. Any
-	member; `NOT_FOUND` for a transaction that's missing or not yours.
-	"""
-	householdEnrichmentHistory(txnId: ID!): [HouseholdEnrichmentEvent!]!
-	"""
-	Balances read off statements, each with what the imported
-	transactions say about it (`status`, worked out on every read) —
-	every account's, grouped by account and oldest first, or one's.
-	Member; refuses another kind.
-	"""
-	householdBalanceChecks(instanceId: ID!, accountId: ID): [HouseholdBalanceCheck!]!
-	"""
-	A household instance's transactions dated `from..=to` (`YYYY-MM-DD`,
-	at most two years), oldest first — every account's, or one's —
-	optionally narrowed by `filter` (a search, amount, merchant, receipt…).
-	Member; refuses another kind.
-	"""
-	householdTransactions(instanceId: ID!, accountId: ID, from: String!, to: String!, filter: HouseholdTransactionFilter): [HouseholdTransaction!]!
-	"""
-	The receipt lines that make a household instance's transactions
-	dated `from..=to` match `householdTransactions(filter: { search })`
-	— why each is in the list. None for a transaction whose own text
-	(description, merchant, tags…) already has every word, and none at
-	all without a `search`. Member; refuses another kind.
-	"""
-	householdTransactionSearchLines(instanceId: ID!, accountId: ID, from: String!, to: String!, search: String): [HouseholdSearchLine!]!
-	"""
-	How many of a household instance's transactions dated `from..=to`
-	(at most two years; every account's, or one's) need each kind of
-	attention — every issue listed, zeros included. List them with
-	`householdTransactions(filter: { issue })`. Member; refuses another
+	A household's investments as they stand: each holding's units, cost
+	base, parcels, history and return, worked out from what was recorded,
+	with totals per set of owners. `personId` keeps only holdings that
+	person owns or part-owns. Figures are AUD. Member; refuses another
 	kind.
 	"""
-	householdTransactionIssueCounts(instanceId: ID!, accountId: ID, from: String!, to: String!): [HouseholdTxnIssueCount!]!
+	householdPortfolio(instanceId: ID!, personId: ID): HouseholdPortfolio!
 	"""
-	Every client of a finance instance, sorted by name
-	case-insensitively. Unpaginated, like `projects`, with the same
-	guard and kind check.
+	One holding. `null` when it's missing or not yours.
 	"""
-	clients(instanceId: ID!, includeArchived: Boolean! = false): [Client!]!
+	householdHolding(id: ID!): HouseholdHoldingInfo
 	"""
-	Fetch a single client by id — `null` for one that doesn't exist or
-	that the caller can't see, exactly like `project`.
+	Capital gains and dividends for one Australian financial year
+	(`financialYear` is the year it starts in), per person; a joint
+	holding's are shared equally. A guide for an accountant, not advice.
+	Member; refuses another kind.
 	"""
-	client(id: ID!): Client
-	"""
-	Billable items in a finance instance — every project's, or one
-	project's when `projectId` is given — as a Relay connection, newest
-	`date` first (see `db::Handler::list_billable_items`). Forward-only
-	(`first`/`after`). Member of `instanceId`; a support instance is
-	rejected with a plain validation error (like `projects`), and a
-	`projectId` that doesn't exist or belongs to another instance is
-	`NOT_FOUND` either way. Superusers get nothing — they don't pass
-	`Member`.
-	"""
-	billableItems(instanceId: ID!, projectId: ID, filter: BillableItemFilterType! = ALL, first: Int, after: String): BillableItemConnection!
-	"""
-	Expenses in a finance instance — all of them, or one project's
-	when `projectId` is given — as a Relay connection, newest `date`
-	first. Same posture as [`Self::billable_items`]: member of
-	`instanceId`, support instance rejected with a plain validation
-	error, `projectId` from another instance is `NOT_FOUND`, superusers
-	get nothing. `category` narrows to one category.
-	"""
-	expenses(		instanceId: ID!,		projectId: ID,		category: ExpenseCategoryType,
-		"""
-		Only this brand's (`"default"` for the default brand).
-		"""
-		brandId: ID,		first: Int,		after: String
-	): ExpenseConnection!
-	"""
-	The caller's own cents-per-km trips in `instanceId` for one
-	financial year (`financialYear` is the year it starts in; defaults to
-	the current one, by UTC date) against the ATO's 5,000 km cap.
-	Self-only by construction — it only ever sums the caller's trips,
-	since the cap applies per person. Member; support instance rejected
-	like `expenses`.
-	"""
-	vehicleKmSummary(instanceId: ID!, financialYear: Int): VehicleKmSummary!
-	"""
-	Invoices in a finance instance — every project's, or one
-	project's when `projectId` is given — as a Relay connection, newest
-	`createdAt` first (see `db::Handler::list_invoices`). Same posture as
-	[`Self::billable_items`]: member of `instanceId`, support instance
-	rejected with a plain validation error, `projectId` from another
-	instance is `NOT_FOUND`, superusers get nothing.
-	"""
-	invoices(		instanceId: ID!,		projectId: ID,		filter: InvoiceFilterType! = ALL,
-		"""
-		Only this brand's (`"default"` for the default brand).
-		"""
-		brandId: ID,		first: Int,		after: String
-	): InvoiceConnection!
-	"""
-	Fetch a single invoice by id. Reachable only by a member of its
-	(finance) instance — missing, wrong instance, and belonging to a
-	support instance are all reported identically — `null` — mirroring
-	[`Self::project`]'s no-probing posture. A strongly consistent
-	`GetItem` (`get_invoice_consistent`), not the dataloader path: the web
-	app navigates straight here right after `createInvoice`/
-	`finalizeInvoice`, so an eventually consistent read could still show
-	"not found" for an invoice this same request just created.
-	"""
-	invoice(id: ID!): Invoice
-	"""
-	Credit notes in a finance instance — all of them, or one
-	invoice's when `invoiceId` is given — as a Relay connection, newest
-	first. Same posture as [`Self::invoices`].
-	"""
-	creditNotes(		instanceId: ID!,		invoiceId: ID,
-		"""
-		Only this brand's (`"default"` for the default brand).
-		"""
-		brandId: ID,		first: Int,		after: String
-	): CreditNoteConnection!
-	"""
-	One credit note by id — `null` for missing, not-yours and a support
-	instance alike, like [`Self::invoice`].
-	"""
-	creditNote(id: ID!): CreditNote
-	"""
-	The BAS figures for `from..=to` (`YYYY-MM-DD`, at most 2 years
-	apart): sales and GST on sales (G1/1A) from finalized invoices,
-	credit notes and payments on the chosen `basis`, and purchases and
-	GST on purchases (1B) from expenses by their date. See
-	`finance::report::gst_summary` for exactly how each basis counts.
-	Member; a support instance is rejected.
-	"""
-	gstReport(		instanceId: ID!,		from: String!,		to: String!,		basis: ReportBasisType!,
-		"""
-		Only this brand's (`"default"` for the default brand).
-		"""
-		brandId: ID
-	): GstReport!
-	"""
-	Aged receivables: every finalized invoice with a balance owing,
-	bucketed by days past due as of today (UTC). Member; a support
-	instance is rejected.
-	"""
-	receivables(		instanceId: ID!,
-		"""
-		Only this brand's (`"default"` for the default brand).
-		"""
-		brandId: ID
-	): ReceivablesReport!
-	"""
-	A CSV export for `from..=to` (`YYYY-MM-DD`, at most 2 years apart):
-	finalized invoices by issue date, credit notes by issue date,
-	payments by payment date, or expenses by date. Returned as the CSV
-	text itself; the web app saves it as a file. Member; a support
-	instance is rejected. See `finance::csv`.
-	"""
-	financeExport(		instanceId: ID!,		kind: CsvExportType!,		from: String!,		to: String!,
-		"""
-		Only this brand's (`"default"` for the default brand).
-		"""
-		brandId: ID
-	): String!
-	"""
-	Every instance, **including soft-deleted ones**, sorted by name — the
-	admin instance list. Superuser-only; unlike every other way an
-	`Instance` is reached, this deliberately does not filter `deleted`
-	out, since restoring a deleted instance is exactly what this list is
-	for. A superuser reaching an instance this way still gets no ticket
-	access to it — see `CLAUDE.md`'s superuser boundary house rule; this
-	query and `adminInstance` expose settings-shaped data only
-	(`Instance`'s own fields, `inboundAddresses`, `members`), never a
-	`tickets`/`ticket` path, because `Instance` has none.
-	"""
-	adminInstances: [Instance!]!
-	"""
-	One instance by id, including a soft-deleted one; `null` if no
-	instance has that id at all. Superuser-only — see
-	[`Self::admin_instances`]'s doc comment.
-	"""
-	adminInstance(id: ID!): Instance
-	"""
-	Every user, sorted by email — the admin user list. Superuser-only.
-	"""
-	adminUsers: [User!]!
-	"""
-	One user by id; `null` if no user has that id. Superuser-only. The
-	returned `User`'s `memberships` field is how the admin user page
-	shows which instances this user belongs to and in what role — see
-	[`User::memberships`]'s doc comment for why that field, not a
-	separate superuser-only one, is reused here. `passkeys` stays
-	self-only even when reached this way — see that field's doc comment.
-	"""
-	adminUser(id: ID!): User
+	householdInvestmentTaxYear(instanceId: ID!, financialYear: Int!, personId: ID): HouseholdInvestmentTaxYear!
 }
 
 type ReceivablesReport {

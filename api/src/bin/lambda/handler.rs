@@ -25,10 +25,10 @@ use crate::errors::{ClientError, ServerError};
 type GraphQlSchema<H, M, S, Q> = graphql::ToolboxSchema<app::MyApp<H, M, S, Q>>;
 
 pub struct Handler<
-    H: db::Handler + Send + Sync,
-    M: mail::Handler + Send + Sync,
-    S: storage::Handler + Send + Sync,
-    Q: queue::Handler + Send + Sync,
+    H: db::Handler + Send + Sync + 'static,
+    M: mail::Handler + Send + Sync + 'static,
+    S: storage::Handler + Send + Sync + 'static,
+    Q: queue::Handler + Send + Sync + 'static,
 > {
     app: Arc<app::MyApp<H, M, S, Q>>,
     schema: GraphQlSchema<H, M, S, Q>,
