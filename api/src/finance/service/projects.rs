@@ -166,18 +166,16 @@ pub async fn get(
     Ok(is_finance.then_some(project))
 }
 
-/// A client's projects, archived ones included, by name ignoring case. For a
-/// client the caller has already been allowed to read.
-pub async fn of_client(app: &(impl HasDb + Sync), client: &db::Client) -> Result<Vec<db::Project>> {
-    let mut projects: Vec<db::Project> = app
-        .db()
-        .list_projects_by_instance(&client.instance_id)
-        .await?
-        .into_iter()
+/// A client's projects out of all its instance's, archived ones included, by
+/// name ignoring case. For a client the caller has already been allowed to read.
+pub fn of_client(client: &db::Client, instance_projects: &[db::Project]) -> Vec<db::Project> {
+    let mut projects: Vec<db::Project> = instance_projects
+        .iter()
         .filter(|p| p.client_id == client.id)
+        .cloned()
         .collect();
     projects.sort_by_key(|p| p.name.to_lowercase());
-    Ok(projects)
+    projects
 }
 
 /// What a project has invoiced, been paid, and cost, from every finalized

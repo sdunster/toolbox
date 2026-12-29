@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow};
 use async_graphql::connection::{Connection, EmptyFields};
 use async_graphql::dataloader::DataLoader;
 use async_graphql::{Context, Enum, ID, Object, SimpleObject};
+use tokio::sync::OnceCell;
 
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::finance::report;
@@ -153,6 +154,8 @@ impl From<finance::snapshot::InvoiceSnapshotLine> for InvoiceLineInfo {
 pub struct Invoice<A: App + HasDb + Send + Sync> {
     _marker: PhantomData<A>,
     rec: db::Invoice,
+    /// What it prints, once a field has asked — see [`Self::effective`].
+    printed: OnceCell<finance::snapshot::InvoiceSnapshot>,
 }
 
 impl<A: App + HasDb + Send + Sync> Invoice<A> {
@@ -160,6 +163,7 @@ impl<A: App + HasDb + Send + Sync> Invoice<A> {
         Self {
             _marker: PhantomData,
             rec,
+            printed: OnceCell::new(),
         }
     }
 }
@@ -169,6 +173,7 @@ impl<A: App + HasDb + Send + Sync> Clone for Invoice<A> {
         Self {
             _marker: PhantomData,
             rec: self.rec.clone(),
+            printed: self.printed.clone(),
         }
     }
 }
@@ -177,14 +182,14 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
     /// This invoice's printable content: the frozen snapshot for a
     /// finalized invoice (a JSON parse, no I/O), or a live
     /// `finance::snapshot::build_snapshot` for a draft (fetches the
-    /// project, instance, and current items). Called independently by each
-    /// content-bearing field below — for a draft, that means each such
-    /// field re-fetches/rebuilds rather than sharing one result, which is
-    /// simple and correct but not the cheapest possible query plan; fine at
-    /// this feature's v1 scale (see CLAUDE.md's "Finance" house rule).
-    async fn effective(&self, ctx: &Context<'_>) -> Result<finance::snapshot::InvoiceSnapshot> {
+    /// project, instance, client and current items). Built once for the
+    /// object and shared by the content-bearing fields below, which resolve
+    /// together: a draft's preview asks for a dozen of them.
+    async fn effective(&self, ctx: &Context<'_>) -> Result<&finance::snapshot::InvoiceSnapshot> {
         let app = ctx.data_unchecked::<Arc<A>>();
-        invoices::snapshot(&**app, &self.rec).await
+        self.printed
+            .get_or_try_init(|| invoices::snapshot(&**app, &self.rec))
+            .await
     }
 }
 
@@ -313,14 +318,14 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
     }
     /// "Tax Invoice" or "Invoice" — see [`Self::effective`].
     async fn title(&self, ctx: &Context<'_>) -> Result<String> {
-        Ok(self.effective(ctx).await?.title)
+        Ok(self.effective(ctx).await?.title.clone())
     }
     async fn bill_to(&self, ctx: &Context<'_>) -> Result<InvoiceBillToInfo> {
-        Ok(self.effective(ctx).await?.bill_to.into())
+        Ok(self.effective(ctx).await?.bill_to.clone().into())
     }
     /// The reference printed: the invoice's own, else its project's.
     async fn reference(&self, ctx: &Context<'_>) -> Result<Option<String>> {
-        Ok(self.effective(ctx).await?.reference)
+        Ok(self.effective(ctx).await?.reference.clone())
     }
     /// The invoice's own reference (a PO number) as set on the draft —
     /// `null` when it prints its project's. Editable only on a draft
@@ -339,17 +344,18 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
         if self.rec.status == db::InvoiceStatus::Finalized {
             return Ok(None);
         }
-        Ok(finance::snapshot::check_discounts(&self.effective(ctx).await?).err())
+        Ok(finance::snapshot::check_discounts(self.effective(ctx).await?).err())
     }
     async fn seller(&self, ctx: &Context<'_>) -> Result<InvoiceSellerInfo> {
-        Ok(self.effective(ctx).await?.seller.into())
+        Ok(self.effective(ctx).await?.seller.clone().into())
     }
     async fn lines(&self, ctx: &Context<'_>) -> Result<Vec<InvoiceLineInfo>> {
         Ok(self
             .effective(ctx)
             .await?
             .lines
-            .into_iter()
+            .iter()
+            .cloned()
             .map(InvoiceLineInfo::from)
             .collect())
     }
@@ -363,13 +369,13 @@ impl<A: App + HasDb + Send + Sync + 'static> Invoice<A> {
         Ok(self.effective(ctx).await?.total_cents)
     }
     async fn currency(&self, ctx: &Context<'_>) -> Result<String> {
-        Ok(self.effective(ctx).await?.currency)
+        Ok(self.effective(ctx).await?.currency.clone())
     }
     async fn gst_registered(&self, ctx: &Context<'_>) -> Result<bool> {
         Ok(self.effective(ctx).await?.gst_registered)
     }
     async fn payment_details(&self, ctx: &Context<'_>) -> Result<Option<String>> {
-        Ok(self.effective(ctx).await?.payment_details)
+        Ok(self.effective(ctx).await?.payment_details.clone())
     }
     async fn created_at(&self) -> i64 {
         self.rec.created_at as i64

@@ -909,7 +909,8 @@ async fn a_client_and_its_project_are_edited_and_archived() {
     let project = projects::create(app, who, id, project_input(&client.id, "New Job"))
         .await
         .unwrap();
-    let of_client = projects::of_client(app, &client).await.unwrap();
+    let all = app.db.list_projects_by_instance(id).await.unwrap();
+    let of_client = projects::of_client(&client, &all);
     assert_eq!(of_client.len(), 1);
     assert_eq!(of_client[0], project);
 

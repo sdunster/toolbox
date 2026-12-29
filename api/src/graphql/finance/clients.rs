@@ -13,6 +13,7 @@ use crate::finance::service::{clients, projects};
 use crate::graphql::auth::{AuthGuard, AuthRequirement, actor};
 use crate::graphql::dataloader::{DatabaseLoader, InstanceId};
 
+use super::loaders::InstanceProjectsKey;
 use super::projects::Project;
 
 /// `createClient`/`updateClient`'s argument (update is a full replace).
@@ -104,8 +105,13 @@ impl<A: App + HasDb + Send + Sync + 'static> Client<A> {
     }
     /// The client's projects, archived ones included, by name.
     async fn projects(&self, ctx: &Context<'_>) -> Result<Vec<Project<A>>> {
-        let app = ctx.data_unchecked::<Arc<A>>();
-        let projects = projects::of_client(&**app, &self.rec).await?;
+        let loader = ctx.data_unchecked::<DataLoader<DatabaseLoader<A>>>();
+        let all = loader
+            .load_one(InstanceProjectsKey(ID(self.rec.instance_id.clone())))
+            .await
+            .map_err(|e| anyhow!("Failed to load projects via DataLoader: {}", e))?
+            .unwrap_or_default();
+        let projects = projects::of_client(&self.rec, &all);
         Ok(projects.into_iter().map(Project::new).collect())
     }
     async fn archived(&self) -> bool {

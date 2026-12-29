@@ -11,7 +11,6 @@ use async_graphql::{Context, Enum, ID, InputObject, Object, SimpleObject};
 
 use crate::app::{App, HasDb, HasMail, HasQueue, HasStorage};
 use crate::db;
-use crate::db::prelude::*;
 use crate::finance::service::expenses;
 use crate::finance::vehicle;
 use crate::graphql::account::users::User;
@@ -22,7 +21,7 @@ use crate::graphql::upload::AttachmentUpload;
 use crate::page::PageRequest;
 
 use super::items::BillableItem;
-use super::loaders::ProjectId;
+use super::loaders::{BillableItemId, ProjectId};
 use super::projects::Project;
 use super::settings::{Brand, instance_gst_registered, load_brand};
 
@@ -358,15 +357,12 @@ impl<A: App + HasDb + Send + Sync + 'static> Expense<A> {
         let Some(item_id) = &self.rec.billable_item_id else {
             return Ok(None);
         };
-        let app = ctx.data_unchecked::<Arc<A>>();
-        Ok(app
-            .db()
-            .get_billable_items(&[item_id.as_str()])
-            .await?
-            .into_iter()
-            .next()
-            .flatten()
-            .map(BillableItem::new))
+        let loader = ctx.data_unchecked::<DataLoader<DatabaseLoader<A>>>();
+        let item = loader
+            .load_one(BillableItemId(ID(item_id.clone())))
+            .await
+            .map_err(|e| anyhow!("Failed to load billable item via DataLoader: {}", e))?;
+        Ok(item.map(BillableItem::new))
     }
     /// The uploaded receipt files, oldest first — download one with
     /// `downloadExpenseReceipt`.
