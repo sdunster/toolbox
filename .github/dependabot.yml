@@ -1,0 +1,77 @@
+# Weekly dependency update PRs. Minor and patch updates come as one PR per directory. A
+# major update gets its own PR, so one that breaks something doesn't hold up the rest;
+# packages that only work at matching versions share one. The
+# cooldown skips releases less than a week old, which is when a bad or hijacked one is
+# usually found. Terraform providers are left out: CI doesn't plan against them.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /api
+    schedule:
+      interval: weekly
+      day: monday
+      time: '07:00'
+      timezone: Australia/Sydney
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    groups:
+      cargo:
+        patterns: ['*']
+        # Always its own PR: a new version can change how invoices look, which no test
+        # sees. Compare the PDFs before and after by hand.
+        exclude-patterns: ['printpdf']
+        update-types: ['minor', 'patch']
+      async-graphql-major:
+        patterns: ['async-graphql*']
+        update-types: ['major']
+      aws-major:
+        patterns: ['aws-config', 'aws-sdk-*']
+        update-types: ['major']
+      lambda-major:
+        patterns: ['lambda_http', 'lambda_runtime']
+        update-types: ['major']
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+      day: monday
+      time: '07:00'
+      timezone: Australia/Sydney
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    groups:
+      web:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
+      react-major:
+        patterns: ['react', 'react-dom', '@types/react', '@types/react-dom']
+        update-types: ['major']
+      relay-major:
+        patterns: ['react-relay', 'relay-runtime', 'relay-compiler']
+        update-types: ['major']
+      tailwind-major:
+        patterns: ['tailwindcss', '@tailwindcss/*']
+        update-types: ['major']
+      eslint-major:
+        patterns: ['eslint', '@eslint/js']
+        update-types: ['major']
+      babel-major:
+        patterns: ['@babel/core', '@types/babel__core']
+        update-types: ['major']
+
+  # Actions are pinned to major versions, so a major update is the only kind there is.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '07:00'
+      timezone: Australia/Sydney
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']
