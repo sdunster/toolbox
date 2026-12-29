@@ -209,6 +209,46 @@ describe("LoginPage — passkey", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(onNewTokenReceived).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [
+      "a refused passkey",
+      { data: { finishPasskeyLogin: null } },
+      "That passkey wasn't accepted. Try another, or sign in with your email.",
+    ],
+    [
+      "a fault of the server's",
+      {
+        data: { finishPasskeyLogin: null },
+        errors: [{ message: "Database error" }],
+      },
+      "Something went wrong signing you in. Please try again.",
+    ],
+  ])("tells %s from the other", async (_name, answer, message) => {
+    const webauthn = await import("@simplewebauthn/browser");
+    vi.mocked(webauthn.browserSupportsWebAuthn).mockReturnValue(true);
+    vi.mocked(webauthn.startAuthentication).mockResolvedValue({
+      id: "cred-1",
+    } as Awaited<ReturnType<typeof webauthn.startAuthentication>>);
+    server.use(
+      relayEndpoint.mutation("BeginPasskeyLogin", () =>
+        HttpResponse.json({
+          data: {
+            beginPasskeyLogin: { challengeId: "chal-1", optionsJson: "{}" },
+          },
+        }),
+      ),
+      relayEndpoint.mutation("FinishPasskeyLogin", () =>
+        HttpResponse.json(answer),
+      ),
+    );
+
+    render(<LoginPage onNewTokenReceived={vi.fn()} />);
+    await UserEvent.setup().click(
+      screen.getByRole("button", { name: /passkey/i }),
+    );
+    expect(await screen.findByText(message)).toBeInTheDocument();
+  });
 });
 
 describe("LoginPage — Turnstile", () => {

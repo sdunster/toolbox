@@ -13,14 +13,16 @@ export { browserSupportsWebAuthn, browserSupportsWebAuthnAutofill };
  * - `cancelled`: the user dismissed/aborted the browser prompt (or an
  *   autofill ceremony was superseded by another one). Callers should stay
  *   silent — this isn't an error, it's someone declining to use a passkey.
- * - `failed`: a real failure (couldn't get a challenge from the server, or
- *   the server rejected the assertion — e.g. the credential was deleted).
- *   Callers should surface a generic error.
+ * - `refused`: the server didn't accept the passkey — it was deleted, say, or
+ *   the challenge expired. Another passkey, or another way in, may work.
+ * - `error`: the server couldn't answer, which says nothing about the
+ *   passkey. Trying again may work.
  */
 export type PasskeyLoginResult =
   | { status: "ok"; token: string }
   | { status: "cancelled" }
-  | { status: "failed" };
+  | { status: "refused" }
+  | { status: "error" };
 
 /**
  * Attempt a discoverable (usernameless) passkey login, via raw `fetch` —
@@ -47,7 +49,7 @@ export async function loginWithPasskey(opts?: {
       "[passkey] beginPasskeyLogin returned no challenge",
       beginResp,
     );
-    return { status: "failed" };
+    return { status: "error" };
   }
 
   const optionsJSON = JSON.parse(challenge.optionsJson);
@@ -78,11 +80,15 @@ export async function loginWithPasskey(opts?: {
   if (token) {
     return { status: "ok", token };
   }
+  if (finishResp.errors?.length) {
+    console.warn("[passkey] finishPasskeyLogin failed", finishResp);
+    return { status: "error" };
+  }
   // The assertion was produced but the server didn't issue a token — e.g.
   // the credential was deleted server-side, or verification failed.
   console.warn(
     "[passkey] finishPasskeyLogin returned no token (verification failed or unknown credential)",
     finishResp,
   );
-  return { status: "failed" };
+  return { status: "refused" };
 }

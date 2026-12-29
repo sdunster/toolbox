@@ -95,9 +95,10 @@ impl<A: App + HasDb + HasMail + HasStorage + HasQueue + Send + Sync + 'static> P
     }
 
     /// Finish passkey login: verify the browser response and return an opaque
-    /// `mtu_` token. `Ok(None)` for anything that means "this credential doesn't
-    /// authenticate" (expired challenge, unknown credential, disabled user) — an
-    /// `Err` is reserved for the request itself being malformed.
+    /// `mtu_` token. `null` when the passkey is refused (an unknown, used or
+    /// expired challenge, an unknown credential, an answer that doesn't verify, a
+    /// disabled user). An error is a fault of the server's and says nothing about
+    /// the passkey.
     async fn finish_passkey_login(
         &self,
         ctx: &Context<'_>,

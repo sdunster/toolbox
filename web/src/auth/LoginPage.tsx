@@ -18,6 +18,13 @@ interface LoginPageProps {
   onNewTokenReceived: (token: string) => void;
 }
 
+/** What to say when a passkey was used and didn't sign anyone in. */
+function passkeyErrorMessage(status: "refused" | "error"): string {
+  return status === "refused"
+    ? "That passkey wasn't accepted. Try another, or sign in with your email."
+    : "Something went wrong signing you in. Please try again.";
+}
+
 /**
  * Email + 6-digit code, and passkey login. Both run via raw `fetch`
  * (`rawGraphQL`) rather than a Relay environment — there's no session token
@@ -81,8 +88,8 @@ export default function LoginPage({
         if (!mountedRef.current) return;
         if (result.status === "ok") {
           onNewTokenReceivedRef.current(result.token);
-        } else if (result.status === "failed") {
-          setPasskeyError("Passkey login failed.");
+        } else if (result.status !== "cancelled") {
+          setPasskeyError(passkeyErrorMessage(result.status));
         }
         // "cancelled" → stay silent (the user dismissed the autofill prompt).
       } catch (err) {
@@ -102,8 +109,8 @@ export default function LoginPage({
       const result = await loginWithPasskey({ useAutofill: false });
       if (result.status === "ok") {
         onNewTokenReceived(result.token);
-      } else if (result.status === "failed") {
-        setPasskeyError("Passkey login failed.");
+      } else if (result.status !== "cancelled") {
+        setPasskeyError(passkeyErrorMessage(result.status));
       } else {
         // "cancelled" — the user dismissed the prompt or has no passkey.
         setPasskeyError(

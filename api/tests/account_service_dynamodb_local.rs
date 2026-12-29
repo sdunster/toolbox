@@ -696,14 +696,64 @@ async fn a_passkey_challenge_is_for_one_user_and_one_purpose() {
     let answered = finish(agent, &registering.id).await;
     assert!(answered.starts_with("Failed to parse credential"));
 
-    let sign_in = async |id: &str| {
+    // Refusals, not errors. Only a sign-in's own challenge is used up by one.
+    for (id, kept) in [
+        (registering.id.as_str(), true),
+        (signing_in.id.as_str(), false),
+        ("none", false),
+    ] {
         let done = passkeys::finish_login(app, webauthn, id, "{}").await;
-        done.unwrap_err().to_string()
-    };
-    assert_eq!(sign_in(&registering.id).await, "Invalid challenge kind");
-    assert_eq!(sign_in(&signing_in.id).await, "Failed to parse credential");
-    let not_found = "Login challenge not found or expired";
-    assert_eq!(sign_in("none").await, not_found);
+        assert_eq!(done.unwrap(), None, "{id}");
+        let left = app.db.get_webauthn_state(id).await.unwrap();
+        assert_eq!(left.is_some(), kept, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_passkey_answer_that_doesnt_verify_is_refused_and_uses_up_its_challenge() {
+    let Some(w) = setup().await else { return };
+    let (app, webauthn) = (&w.app, &w.webauthn);
+    let cred_id = nanoid::nanoid!(32);
+    let zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let passkey = json!({ "cred": {
+        "cred_id": cred_id,
+        "cred": { "type_": "ES256", "key": { "EC_EC2": {
+            "curve": "SECP256R1", "x": zeros, "y": zeros } } },
+        "counter": 0, "transports": null, "user_verified": true,
+        "backup_eligible": true, "backup_state": true, "registration_policy": "preferred",
+        "extensions": {}, "attestation": { "data": "None", "metadata": "None" },
+        "attestation_format": "none" } });
+    app.db
+        .create_webauthn_credential(&cred_id, &w.agent.id, "Phone", &passkey.to_string())
+        .await
+        .unwrap();
+    let answer = json!({
+        "id": cred_id, "rawId": cred_id, "type": "public-key", "extensions": {},
+        "response": {
+            "authenticatorData": "AAAA", "clientDataJSON": "e30", "signature": "AAAA",
+            "userHandle": "AAAAAAAAAAAAAAAAAAAAAA" } });
+    let begun = passkeys::begin_login(app, webauthn).await.unwrap();
+    let done = passkeys::finish_login(app, webauthn, &begun.id, &answer.to_string()).await;
+    assert_eq!(done.unwrap(), None);
+    assert_eq!(app.db.get_webauthn_state(&begun.id).await.unwrap(), None);
+    // It got as far as the signature: the passkey is known, and wasn't used.
+    let stored = app.db.get_webauthn_credential(&cred_id).await.unwrap();
+    assert_eq!(stored.unwrap().last_used_at, None);
+}
+
+/// A failed read is an error, so the page doesn't blame the passkey.
+#[tokio::test]
+async fn a_database_failure_is_not_a_refused_passkey() {
+    let failing = app::new(
+        toolbox::mockdb::Handler::new(),
+        mockmail::Handler::new(),
+        mockstorage::Storage::new(),
+        mockqueue::Queue::new(),
+        0,
+    );
+    let webauthn = app::build_webauthn().unwrap();
+    let done = passkeys::finish_login(&failing, &webauthn, "any", "{}").await;
+    assert!(done.is_err());
 }
 
 #[tokio::test]

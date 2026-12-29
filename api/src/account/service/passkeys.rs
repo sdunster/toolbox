@@ -206,57 +206,67 @@ pub async fn begin_login(app: &(impl HasDb + Sync), webauthn: &Webauthn) -> Resu
 }
 
 /// Finish signing in: check the browser's answer and return a new `mtu_`
-/// session token. **Takes no caller.** `None` when the credential doesn't
-/// authenticate anyone (an expired challenge, an unknown credential, a disabled
-/// user); an error when the request itself is wrong, a challenge never issued
-/// or a signature that doesn't verify included.
+/// session token. **Takes no caller.** `None` is a refusal, logged with its
+/// reason: a challenge that is unknown, used or expired, a credential this
+/// server doesn't know, an answer that is malformed or doesn't verify, or a
+/// disabled user. An error is a fault of ours, such as a failed database read,
+/// and says nothing about the passkey.
+///
+/// The challenge is used up whatever the outcome.
 pub async fn finish_login(
     app: &(impl App + HasDb + Sync),
     webauthn: &Webauthn,
     challenge_id: &str,
     credential_json: &str,
 ) -> Result<Option<String>> {
-    let state_record = app
-        .db()
-        .get_webauthn_state(challenge_id)
-        .await?
-        .ok_or_else(|| anyhow!("Login challenge not found or expired"))?;
-
+    let Some(state_record) = app.db().get_webauthn_state(challenge_id).await? else {
+        info!("passkey login: refused, challenge not found");
+        return Ok(None);
+    };
     if state_record.kind != "auth" {
-        return Err(anyhow!("Invalid challenge kind"));
+        info!("passkey login: refused, not a login challenge");
+        return Ok(None);
     }
-
-    let now = crate::clock::now_sec();
-    if now >= state_record.expires_at {
-        let _ = app.db().delete_webauthn_state(challenge_id).await;
+    let _ = app.db().delete_webauthn_state(challenge_id).await;
+    if crate::clock::now_sec() >= state_record.expires_at {
+        info!("passkey login: refused, challenge expired");
         return Ok(None);
     }
 
     let auth_state: DiscoverableAuthentication = serde_json::from_str(&state_record.state_json)
         .map_err(|e| anyhow!("Failed to deserialize auth state: {e}"))?;
-    let auth_credential: PublicKeyCredential =
-        serde_json::from_str(credential_json).map_err(|_| anyhow!("Failed to parse credential"))?;
+    let Ok(auth_credential) = serde_json::from_str::<PublicKeyCredential>(credential_json) else {
+        info!("passkey login: refused, malformed credential");
+        return Ok(None);
+    };
 
-    let (_user_handle, cred_id_bytes) = webauthn
-        .identify_discoverable_authentication(&auth_credential)
-        .map_err(|e| anyhow!("Failed to identify credential: {e}"))?;
-
-    let cred_id_str = URL_SAFE_NO_PAD.encode(cred_id_bytes);
-    let stored = match app.db().get_webauthn_credential(&cred_id_str).await? {
-        Some(c) => c,
-        None => {
-            info!("finish_passkey_login: unknown credential {}", cred_id_str);
-            let _ = app.db().delete_webauthn_state(challenge_id).await;
+    let cred_id_bytes = match webauthn.identify_discoverable_authentication(&auth_credential) {
+        Ok((_user_handle, cred_id_bytes)) => cred_id_bytes,
+        Err(e) => {
+            info!("passkey login: refused, can't identify the credential: {e}");
             return Ok(None);
         }
+    };
+    let cred_id_str = URL_SAFE_NO_PAD.encode(cred_id_bytes);
+    let Some(stored) = app.db().get_webauthn_credential(&cred_id_str).await? else {
+        info!("passkey login: refused, unknown credential {cred_id_str}");
+        return Ok(None);
     };
 
     let mut passkey: Passkey = serde_json::from_str(&stored.passkey_json)
         .map_err(|e| anyhow!("Failed to deserialize stored passkey: {e}"))?;
 
-    let auth_result = webauthn
-        .finish_discoverable_authentication_v2(&auth_credential, auth_state, &passkey)
-        .map_err(|e| anyhow!("Passkey authentication failed: {e}"))?;
+    let auth_result = match webauthn.finish_discoverable_authentication_v2(
+        &auth_credential,
+        auth_state,
+        &passkey,
+    ) {
+        Ok(result) => result,
+        Err(e) => {
+            info!("passkey login: refused, credential {cred_id_str} doesn't verify: {e}");
+            return Ok(None);
+        }
+    };
 
     // Always record last_used_at on a successful login. The counter bump is
     // conditional (needs_update() only fires when the signature counter
@@ -278,13 +288,11 @@ pub async fn finish_login(
         )
         .await;
 
-    let _ = app.db().delete_webauthn_state(challenge_id).await;
-
     match one(app.db().get_users(&[&stored.user_id]).await?) {
         Some(user) if user.enabled => {}
         _ => {
             info!(
-                "finish_passkey_login: user disabled or missing id={}",
+                "passkey login: refused, user disabled or missing id={}",
                 stored.user_id
             );
             return Ok(None);
