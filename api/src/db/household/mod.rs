@@ -236,16 +236,6 @@ pub trait HouseholdStore: Sync {
         enrichment: &TxnEnrichment,
         event: &HouseholdEnrichmentEvent,
     ) -> impl Future<Output = Result<bool>> + Send;
-    /// Replace a transaction's enrichment **without a history row**,
-    /// conditioned on `expected_version` like the above. For a data
-    /// migration that changes how values are stored, not what they are
-    /// (`cli household migrate-events`) — never for a change of meaning.
-    fn rewrite_household_txn_enrichment(
-        &self,
-        txn_id: &str,
-        expected_version: u32,
-        enrichment: &TxnEnrichment,
-    ) -> impl Future<Output = Result<bool>> + Send;
     /// The same for several transactions at once, all or nothing — what a
     /// link between two transactions needs. `false` when any has moved on.
     fn update_household_txn_enrichments(

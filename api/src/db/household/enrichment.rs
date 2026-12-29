@@ -211,9 +211,9 @@ pub struct TxnEnrichment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
     /// Before events had ids, a transaction stored its event's *name* under
-    /// `event`. Read (and written back unchanged) so rows and history from
-    /// then still load; nothing but `household::event::migrate_names` —
-    /// `cli household migrate-events` — looks at it, and no write sets it.
+    /// `event`. The rows have been migrated; the history never is, so this is
+    /// read (and written back unchanged) for it to load. Nothing else looks at
+    /// it, and no write sets it.
     #[serde(rename = "event", skip_serializing_if = "Option::is_none")]
     pub legacy_event_name: Option<String>,
     /// The days it covers, when that isn't just the day it was paid

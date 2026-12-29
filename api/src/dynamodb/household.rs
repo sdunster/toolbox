@@ -915,16 +915,10 @@ fn spread_end(e: &db::TxnEnrichment) -> Option<String> {
 
 /// The `SET … REMOVE …` of an enrichment write, and the values it names
 /// beside `:next`: the JSON and `spread_end` when present, removed when
-/// not (the omit-optional-attributes house rule).
+/// not (the omit-optional-attributes house rule). `extra_sets` and
+/// `extra_removes` go in the same expression; their values are the caller's to
+/// bind.
 fn enrichment_update(
-    e: &db::TxnEnrichment,
-) -> db::Result<(String, Vec<(&'static str, AttributeValue)>)> {
-    enrichment_update_with(e, &[], &[])
-}
-
-/// The same, with further `SET` assignments and `REMOVE`d attributes in the
-/// one expression (their values are the caller's to bind).
-fn enrichment_update_with(
     e: &db::TxnEnrichment,
     extra_sets: &[&'static str],
     extra_removes: &[&'static str],
@@ -1014,8 +1008,7 @@ impl Handler {
                 ":next",
                 AttributeValue::N((w.expected_version + 1).to_string()),
             );
-        let (expression, values) =
-            enrichment_update_with(&w.enrichment, &extras.sets, &extras.removes)?;
+        let (expression, values) = enrichment_update(&w.enrichment, &extras.sets, &extras.removes)?;
         update = update.update_expression(expression);
         for (alias, name) in &extras.names {
             update = update.expression_attribute_names(*alias, *name);
@@ -1865,45 +1858,6 @@ impl db::HouseholdStore for Handler {
             event: event.clone(),
         }])
         .await
-    }
-
-    async fn rewrite_household_txn_enrichment(
-        &self,
-        txn_id: &str,
-        expected_version: u32,
-        enrichment: &db::TxnEnrichment,
-    ) -> db::Result<bool> {
-        self.ensure_writable()?;
-        let mut req = self
-            .client
-            .update_item()
-            .table_name(self.table_name("household_txn"))
-            .key("id", AttributeValue::S(txn_id.to_string()))
-            .expression_attribute_values(
-                ":next",
-                AttributeValue::N((expected_version + 1).to_string()),
-            );
-        let (expression, values) = enrichment_update(enrichment)?;
-        req = req.update_expression(expression);
-        for (name, value) in values {
-            req = req.expression_attribute_values(name, value);
-        }
-        req = if expected_version == 0 {
-            req.condition_expression(
-                "attribute_exists(id) AND attribute_not_exists(enrichment_version)",
-            )
-        } else {
-            req.condition_expression("enrichment_version = :cur")
-                .expression_attribute_values(
-                    ":cur",
-                    AttributeValue::N(expected_version.to_string()),
-                )
-        };
-        let resp = req
-            .return_consumed_capacity(ReturnConsumedCapacity::Total)
-            .send()
-            .await;
-        conditional_write_result("rewrite_household_txn_enrichment", resp)
     }
 
     async fn update_household_txn_enrichments(

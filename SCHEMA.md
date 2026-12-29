@@ -778,7 +778,7 @@ were posted, and checks where each starts from the row itself.
   its own (`enrichment.spread.to`) or a split part's, whichever is latest. Derived from the
   enrichment and written (or `REMOVE`d) by every enrichment write, never on its own.
 - `enrichment` (S, JSON, absent while empty) — what the transaction means: `kind`, `category`,
-  `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `spread` (`{from, to}`, the inclusive days the payment covers — `household::spread`; a split part may carry its own), `event_id` (a `household_events` id; a row written before events had ids has the event's name under `event` instead, until `cli household migrate-events` moves it), and `prov`
+  `merchant_id`, `tags`, `beneficiary_person_id`, `essential`, `business`, `spread` (`{from, to}`, the inclusive days the payment covers — `household::spread`; a split part may carry its own), `event_id` (a `household_events` id; history from before events had ids has the event's name under `event` instead), and `prov`
   (per field: `source` `rule`|`llm`|`human`, `confidence` 0–100, `confirmed`, and `rule_id` when a
   rule set it). It also holds the row's links (`household::links`), each absent when unset:
   `transfer_txn_id` (the other side of a transfer; that row names this one), `refund_of_txn_id`

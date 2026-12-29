@@ -966,13 +966,10 @@ credited_cents` (plus `settled_date` when it settles it) are one transaction con
     member's; MCP `list_household_events`, `create_household_event` (only with the user's
     agreement), `update_household_event`.
     **Before events had ids a transaction stored its event's name** under `event` in the
-    enrichment JSON. `TxnEnrichment::legacy_event_name` still reads that key (and writes it
-    back unchanged) so old rows and the append-only history load; nothing else looks at it.
-    `cli household migrate-events --instance …` (`event::migrate_stored_names`) moves every
-    such row onto the id, creating an event for a name with no record, through
-    `rewrite_household_txn_enrichment` — a versioned write with **no history row**, for
-    exactly this kind of change of representation and nothing else. Don't reuse the JSON key
-    `event` for anything new.
+    enrichment JSON. Every row has been moved onto the id, but the append-only history is never
+    rewritten, so `TxnEnrichment::legacy_event_name` still reads that key (and writes it back
+    unchanged) for it to load; nothing else looks at it. Don't reuse the JSON key `event` for
+    anything new.
   - **Spreads (`household/spread.rs`): a payment counted over the days it covers.** A year's
     insurance, a two-year licence, a quarter's power paid in arrears: `spread` in the enrichment
     is two inclusive dates (`db::TxnSpread`), **independent of the posted date**, so it runs
